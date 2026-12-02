@@ -65,7 +65,59 @@ type RecordedLimit = {
 	source: string;
 };
 
-const recordedLimits = JSON.parse(readFileSync(join(root, "tests", "fixtures", "usage-limits.json"), "utf8")) as Array<RecordedLimit>;
+/** Whether a value is a JSON object the tests can read named fields from. */
+const isJsonObject = (value: unknown): value is object =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Whether a value carries the reset time a recorded usage-limit message names. */
+const isRecordedReset = (value: unknown): value is RecordedLimit["reset"] => {
+	if (!isJsonObject(value) || !("kind" in value)) {return false;}
+
+	if (value.kind === "one-hour") {return true;}
+
+	if (value.kind !== "clock") {return false;}
+
+	if (!("hour" in value) || typeof value.hour !== "number") {return false;}
+
+	if (!("minute" in value) || typeof value.minute !== "number") {return false;}
+
+	return "timeZone" in value && typeof value.timeZone === "string";
+};
+
+/** Whether a value is one recorded usage-limit message with where it came from. */
+const isRecordedLimit = (value: unknown): value is RecordedLimit => {
+	if (!isJsonObject(value)) {return false;}
+
+	if (!("id" in value) || typeof value.id !== "string") {return false;}
+
+	if (!("account" in value) || typeof value.account !== "string") {return false;}
+
+	if (!("model" in value) || typeof value.model !== "string") {return false;}
+
+	if (!("fallback" in value) || !isJsonObject(value.fallback)) {return false;}
+
+	if (!("account" in value.fallback) || typeof value.fallback.account !== "string") {return false;}
+
+	if (!("model" in value.fallback) || typeof value.fallback.model !== "string") {return false;}
+
+	if (!("message" in value) || typeof value.message !== "string") {return false;}
+
+	if (!("source" in value) || typeof value.source !== "string") {return false;}
+
+	return "reset" in value && isRecordedReset(value.reset);
+};
+
+const recordedLimitsRaw: unknown = JSON.parse(readFileSync(join(root, "tests", "fixtures", "usage-limits.json"), "utf8"));
+
+if (!Array.isArray(recordedLimitsRaw)) {
+	throw new Error("tests/fixtures/usage-limits.json must hold a list of recorded usage-limit messages");
+}
+
+const recordedLimits: Array<RecordedLimit> = recordedLimitsRaw.filter(isRecordedLimit);
+
+if (recordedLimits.length !== recordedLimitsRaw.length) {
+	throw new Error("tests/fixtures/usage-limits.json must hold only recorded usage-limit messages");
+}
 
 /** One recorded usage-limit message by id; the fixtures file holds where each came from. */
 const limitFor = (id: string): RecordedLimit => {
@@ -176,13 +228,20 @@ const sessionFiles = (dir: string): Array<string> =>
 				.map((entry) => join(entry.parentPath, entry.name))
 		: [];
 
+/** Whether a parsed JSON line is one of the records the tests read back: an object or a list. */
+const isRecord = <T>(value: unknown): value is T => isJsonObject(value) || Array.isArray(value);
+
 /** Read a file of one JSON value a line, as pi writes a session and the test provider its log. */
 const readJsonLines = <T>(path: string): Array<T> =>
 	existsSync(path)
 		? readFileSync(path, "utf8")
 				.split("\n")
 				.filter(Boolean)
-				.map((line) => JSON.parse(line) as T)
+				.flatMap((line): Array<T> => {
+					const value: unknown = JSON.parse(line);
+
+					return isRecord<T>(value) ? [value] : [];
+				})
 		: [];
 
 const makeWorkspace = (options: Options = {}): Workspace => {
@@ -268,7 +327,9 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 const readSeatTurns = (path: string): number | undefined => {
 	if (!existsSync(path)) {return undefined;}
 
-	const parsed = JSON.parse(readFileSync(path, "utf8")) as { seatTurns?: unknown };
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	if (!isJsonObject(parsed) || !("seatTurns" in parsed)) {return undefined;}
 
 	return typeof parsed.seatTurns === "number" ? parsed.seatTurns : undefined;
 };
@@ -276,12 +337,24 @@ const readSeatTurns = (path: string): number | undefined => {
 const readMarks = (path: string): SharedMarks => {
 	if (!existsSync(path)) {return {};}
 
-	const parsed = JSON.parse(readFileSync(path, "utf8")) as { accounts?: Record<string, { resetsAt?: unknown }> };
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	if (!isJsonObject(parsed) || !("accounts" in parsed) || !isJsonObject(parsed.accounts)) {return {};}
 
 	return Object.fromEntries(
-		Object.entries(parsed.accounts ?? {}).flatMap(([account, mark]) =>
-			typeof mark?.resetsAt === "string" ? [[account, mark as SharedMarks[string]] as [string, SharedMarks[string]]] : [],
-		),
+		Object.entries(parsed.accounts).flatMap(([account, mark]): Array<[string, SharedMarks[string]]> => {
+			if (!isJsonObject(mark) || !("resetsAt" in mark) || typeof mark.resetsAt !== "string") {return [];}
+
+			if ("triedAt" in mark && typeof mark.triedAt === "string") {
+				const retried: [string, SharedMarks[string]] = [account, { resetsAt: mark.resetsAt, triedAt: mark.triedAt }];
+
+				return [retried];
+			}
+
+			const fresh: [string, SharedMarks[string]] = [account, { resetsAt: mark.resetsAt }];
+
+			return [fresh];
+		}),
 	);
 };
 
