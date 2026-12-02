@@ -281,7 +281,8 @@ const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
 /** Whether a used-up account is due a retry: it has not been tried in the last RETRY_AFTER. */
 const isDue = (marks: Marks, account: string, now: number): boolean => {
 	const mark = marks[account];
-	return isUsedUp(marks, account, now) && (mark.triedAt === undefined || now - mark.triedAt >= RETRY_AFTER);
+	if (mark === undefined || mark.resetsAt <= now) return false;
+	return mark.triedAt === undefined || now - mark.triedAt >= RETRY_AFTER;
 };
 
 /** Whether a request may go to an account now: it has usage, or it is used up but due a retry. */
