@@ -13,6 +13,9 @@
  * makes every request to that model fail with that message; {message, times} makes only the
  * first `times` requests fail, for a transient error pi retries; {message, after} lets the
  * first `after` requests answer, for an account that runs out mid-session.
+ *
+ * CHAINS_TEST_ACCOUNTS names the Mac's shared accounts file. Each logged request carries the marks
+ * that file held when the request arrived, so a test can see a retry's claim before its request was sent.
  */
 import { appendFileSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -26,6 +29,7 @@ import {
 
 const api = "chains-test";
 const log = process.env.CHAINS_TEST_LOG ?? "/dev/null";
+const accountsFile = process.env.CHAINS_TEST_ACCOUNTS;
 
 type Failure = string | { message: string; times?: number; after?: number };
 
@@ -38,6 +42,16 @@ const failures: Record<string, Failure> = (() => {
 		return {};
 	}
 })();
+
+/** The marks in the Mac's shared accounts file as this request finds them. */
+const sharedAccounts = (): Record<string, unknown> => {
+	if (!accountsFile) return {};
+	try {
+		return (JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> }).accounts ?? {};
+	} catch {
+		return {};
+	}
+};
 
 /** How many requests each model has had in this process, so a transient failure can pass. */
 const attempts = new Map<string, number>();
@@ -90,7 +104,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 	const streamSimple = (requested: Model<Api>, _context: unknown, options?: SimpleStreamOptions) => {
 		appendFileSync(
 			log,
-			`${JSON.stringify({ provider: requested.provider, model: requested.id, reasoning: options?.reasoning ?? null })}\n`,
+			`${JSON.stringify({ provider: requested.provider, model: requested.id, reasoning: options?.reasoning ?? null, accounts: sharedAccounts() })}\n`,
 		);
 		const errorMessage = failureFor(requested);
 		const stream = createAssistantMessageEventStream();
