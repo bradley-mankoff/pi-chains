@@ -40,8 +40,8 @@
  *
  * Every role's model is registered once, when pi loads this extension, and never from a
  * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). The settle handler
- * reads the handler's ctx and the shared file only. So a Run's nodes share the Chains its
+ * shares one loaded extension between its nodes (pi-agent/README.md). The settle and turn-end
+ * handlers read the handler's ctx and the shared file only. So a Run's nodes share the Chains its
  * extension loaded, and a role added to the file is selectable from the next pi process,
  * which is the next Run.
  *
@@ -72,6 +72,7 @@ import type {
 	AgentBeforeSettleEventResult,
 	ExtensionAPI,
 	ExtensionContext,
+	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
 // The levels are copied from pi-ai's ModelThinkingLevel rather than imported: it lives in
@@ -583,17 +584,20 @@ const fallFromError = (
 };
 
 /**
- * A turn that completed proves its account has usage, so a mark on the account that answered is out of
- * date: it was the retry that just answered, and the mark goes. A turn that failed or was aborted clears nothing.
+ * An assistant message that finished without an error proves its account has usage, so a mark on the
+ * account that answered is out of date: it was the retry that just answered, and the mark goes. This runs
+ * at the end of each message's turn, not when the session settles: a turn with a tool call sends its next
+ * request to the same account once the tool has run, and that request must already see the account as having
+ * usage. A message that failed or was aborted clears nothing.
  */
-const clearAnsweringMark = (event: AgentBeforeSettleEvent, ctx: ExtensionContext, registered: Chains): void => {
+const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
 	const model = ctx.model;
 	if (!model || model.provider !== "chain") return;
 	const entries = registered[model.id];
 	if (!entries) return;
-	const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
-	if (!last || last.role !== "assistant") return;
-	const seat = seatRefOf(entries, last);
+	const { message } = event;
+	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return;
+	const seat = seatRefOf(entries, message);
 	if (!seat) return;
 	try {
 		clearMark(accountAt(entries, seat));
@@ -615,10 +619,6 @@ const onBeforeSettle = (
 	ctx: ExtensionContext,
 	registered: Chains,
 ): AgentBeforeSettleEventResult | undefined => {
-	if (event.outcome === "completed") {
-		clearAnsweringMark(event, ctx, registered);
-		return undefined;
-	}
 	if (event.outcome !== "error") return undefined;
 	const model = ctx.model;
 	if (!model || model.provider !== "chain") return undefined;
@@ -663,5 +663,6 @@ export default function chains(pi: ExtensionAPI): void {
 	for (const [role, entries] of Object.entries(chains)) register(pi, path, role, entries);
 	for (const error of errors) console.error(error);
 
+	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
 }

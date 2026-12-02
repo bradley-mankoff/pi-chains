@@ -16,6 +16,10 @@
  *
  * CHAINS_TEST_ACCOUNTS names the Mac's shared accounts file. Each logged request carries the marks
  * that file held when the request arrived, so a test can see a retry's claim before its request was sent.
+ *
+ * A user message that says "probe" makes the model call the probe tool, and the request that follows the
+ * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
+ * another request, which is the continuation pi routes after each tool call.
  */
 import { appendFileSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -51,6 +55,15 @@ const sharedAccounts = (): Record<string, unknown> => {
 	} catch {
 		return {};
 	}
+};
+
+/** The messages a request carries, as pi's provider hands them over. */
+type RequestContext = { messages: { role: string; content: unknown }[] };
+
+/** A turn asks for the probe tool when its user message says "probe" and no tool result has come back yet. */
+const asksForProbe = (context: RequestContext): boolean => {
+	const last = context.messages.at(-1);
+	return last?.role === "user" && JSON.stringify(last.content).includes("probe");
 };
 
 /** How many requests each model has had in this process, so a transient failure can pass. */
@@ -101,7 +114,7 @@ const failureFor = (requested: Model<Api>): string | undefined => {
 };
 
 export default function testProvider(pi: ExtensionAPI): void {
-	const streamSimple = (requested: Model<Api>, _context: unknown, options?: SimpleStreamOptions) => {
+	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
 		appendFileSync(
 			log,
 			`${JSON.stringify({ provider: requested.provider, model: requested.id, reasoning: options?.reasoning ?? null, accounts: sharedAccounts() })}\n`,
@@ -111,6 +124,13 @@ export default function testProvider(pi: ExtensionAPI): void {
 		queueMicrotask(() => {
 			if (errorMessage !== undefined) {
 				stream.push({ type: "error", reason: "error", error: message(requested, { stopReason: "error", errorMessage }) });
+				return;
+			}
+			if (asksForProbe(context)) {
+				const call = { type: "toolCall" as const, id: `probe-${requested.id}`, name: "probe", arguments: {} };
+				const calling = message(requested, { content: [call], stopReason: "toolUse" });
+				stream.push({ type: "start", partial: calling });
+				stream.push({ type: "done", reason: "toolUse", message: calling });
 				return;
 			}
 			const text = `answered by ${requested.id}`;
@@ -123,6 +143,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		});
 		return stream;
 	};
+
+	pi.registerTool({
+		name: "probe",
+		label: "Probe",
+		description: "Returns a fixed word, so a test can see a turn continue after a tool call.",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "probed" }], details: {} }),
+	});
 
 	// One provider per account, so a mark on one account cannot hide another's models. The
 	// opencode-go and claude-bridge lists hold the models the personal Mac's Chains name, with

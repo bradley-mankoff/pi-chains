@@ -670,6 +670,19 @@ test("a retried account that answers loses its mark, and the session's next requ
 	assert.deepEqual(run.accounts, {});
 });
 
+test("a retried account that answers a turn with a tool call keeps the turn on that account, and its mark is gone", () => {
+	const limit = limitFor("codex-a");
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
+	});
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.account, limit.model, "high"],
+	]);
+	assert.deepEqual(run.accounts, {});
+});
+
 test("a retried account that runs out again gets a fresh mark naming the reset time its message gives, and the same turn moves on", () => {
 	const limit = limitFor("claude-bridge");
 	const startedAt = Date.now();
