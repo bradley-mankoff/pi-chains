@@ -3,8 +3,25 @@
   "version": "0.1.0",
   "description": "Chains for pi: one model per role that falls back through an ordered list of models when a request fails, marking an account used up when it runs out of usage.",
   "license": "MIT",
-  "keywords": ["pi-package"],
-  "pi": { "extensions": ["./extensions"] },
-  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" },
-  "scripts": { "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts" }
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "lint": "oxlint extensions/ tests/",
+    "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
+    "@oxlint/plugins": "1.96.0",
+    "oxlint": "1.96.0",
+    "tsrs": "7.1.0-beta.tsrs8"
+  }
 }
