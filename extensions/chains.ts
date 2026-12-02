@@ -100,6 +100,21 @@ type Mark = { resetsAt: number; triedAt?: number };
 
 type Marks = Record<string, Mark>;
 
+/** One JSON value the extension reads or writes: the files hold only JSON. */
+type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
+
+/** One JSON object from a file the extension reads: field values are JSON, never functions. */
+type JsonObject = { [key: string]: JsonValue };
+
+/** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
+type SharedFile = JsonObject;
+
+/** One read of the Chains file: the Chains by role, and the report for each malformed role. */
+type ChainsRead = { chains: Chains; errors: Array<string> };
+
+/** The wall clock a time zone shows at an instant, in pieces. */
+type ZoneParts = { year: number; month: number; day: number; hour: number; minute: number; second: number };
+
 /** A retry a session claimed: its account, and the triedAt it wrote to the shared file. */
 type Claim = { account: string; triedAt: number };
 
@@ -152,7 +167,7 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
 ];
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
+const isObject = (value: unknown): value is JsonObject =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Whether a string names a thinking level the Chains file may use: membership in THINKING_LEVELS. */
@@ -241,7 +256,7 @@ const readChain = (role: string, value: unknown): { entries: Chain } | { problem
  * Read a file of one JSON object, or the reason it is not one. A missing file is an empty
  * object: before a Mac has the file, it runs on its defaults.
  */
-const readJsonObject = (path: string): { file: Record<string, unknown> } | { problem: string } => {
+const readJsonObject = (path: string): { file: JsonObject } | { problem: string } => {
 	let text: string;
 
 	try {
@@ -263,7 +278,7 @@ const readJsonObject = (path: string): { file: Record<string, unknown> } | { pro
 	return isObject(parsed) ? { file: parsed } : { problem: `${path} must be a JSON object` };
 };
 
-const readChains = (path: string): { chains: Chains; errors: Array<string> } => {
+const readChains = (path: string): ChainsRead => {
 	const read = readJsonObject(path);
 
 	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`] };}
@@ -297,7 +312,7 @@ const reportOnce = (problem: string): void => {
 };
 
 /** Read the accounts file's unparsed contents, so a write keeps any other fields in it. */
-const readAccountsFile = (): Record<string, unknown> => {
+const readAccountsFile = (): SharedFile => {
 	const read = readJsonObject(accountsPath());
 
 	if (!("problem" in read)) {return read.file;}
@@ -323,15 +338,15 @@ const readMark = (value: unknown): Mark | undefined => {
 	return { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
 };
 
-const marksOf = (file: Record<string, unknown>): Marks => {
-	if (!isObject(file.accounts)) {return {};}
-
+const marksOf = (file: SharedFile) => {
 	const marks: Marks = {};
 
-	for (const [account, value] of Object.entries(file.accounts)) {
-		const mark = readMark(value);
+	if (isObject(file.accounts)) {
+		for (const [account, value] of Object.entries(file.accounts)) {
+			const mark = readMark(value);
 
-		if (mark !== undefined) {marks[account] = mark;}
+			if (mark !== undefined) {marks[account] = mark;}
+		}
 	}
 
 	return marks;
@@ -354,7 +369,7 @@ const isAvailable = (marks: Marks, account: string, now: number): boolean =>
 	!isUsedUp(marks, account, now) || isDue(marks, account, now);
 
 /** Replace the shared file in one move, so another agent never reads half of it. */
-const writeSharedFile = (file: Record<string, unknown>): void => {
+const writeSharedFile = (file: SharedFile): void => {
 	const path = accountsPath();
 	mkdirSync(dirname(path), { recursive: true });
 	const temp = `${path}.${process.pid}.tmp`;
@@ -440,10 +455,7 @@ const takeTurn = (): number => {
 };
 
 /** The wall clock a time zone shows at an instant, in pieces. */
-const zoneParts = (
-	date: Date,
-	timeZone: string,
-): { year: number; month: number; day: number; hour: number; minute: number; second: number } => {
+const zoneParts = (date: Date, timeZone: string): ZoneParts => {
 	const parts = new Intl.DateTimeFormat("en-US", {
 		timeZone,
 		hourCycle: "h23",
