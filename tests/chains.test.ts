@@ -158,11 +158,15 @@ const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTu
 
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
 
+	let body: { seatTurns?: number; accounts: SharedMarks };
+
 	if (seatTurns === undefined) {
-		writeFileSync(path, JSON.stringify({ accounts: marks }));
+		body = { accounts: marks };
 	} else {
-		writeFileSync(path, JSON.stringify({ seatTurns, accounts: marks }));
+		body = { seatTurns, accounts: marks };
 	}
+
+	writeFileSync(path, JSON.stringify(body));
 };
 
 const sessionFiles = (dir: string): Array<string> =>
