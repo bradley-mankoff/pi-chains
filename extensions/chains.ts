@@ -79,21 +79,30 @@ import type {
 // the package's providers/model-schema subpath, not its root, and an extension that fails to
 // load breaks every node of a Run. A pi upgrade that adds a level must add it here too.
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
 /**
  * One entry of a Chain (GLOSSARY.md): one model at one thinking level, reached through one or
  * more seats. A plain entry has one seat, its provider; a seat group has one login per seat.
  */
-type Entry = { model: string; thinking: ThinkingLevel; seats: string[] };
-type Chain = Entry[];
+type Entry = { model: string; thinking: ThinkingLevel; seats: Array<string> };
+
+type Chain = Array<Entry>;
+
 type Chains = Record<string, Chain>;
+
 /** Where one seat sits in a Chain: the entry, and the seat within it. */
 type SeatRef = { entry: number; seat: number };
+
 /** When an account's usage comes back, and when a session last tried it, in epoch milliseconds. */
 type Mark = { resetsAt: number; triedAt?: number };
+
 type Marks = Record<string, Mark>;
+
 /** A retry a session claimed: its account, and the triedAt it wrote to the shared file. */
 type Claim = { account: string; triedAt: number };
+
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
@@ -105,8 +114,10 @@ const HOUR = 60 * 60 * 1000;
  * request, and a transient failure is retried soon after.
  */
 const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
+
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
  * early reset is noticed within that time, and a trial that runs out again waits as long before the next.
@@ -119,6 +130,7 @@ const RETRY_AFTER = 15 * 60 * 1000;
  */
 const chainsPath = (): string =>
 	join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "chains.json");
+
 /** The Mac's used-up account marks: one file for every pi session, whatever its agent folder. */
 const accountsPath = (): string =>
 	join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-chains", "accounts.json");
@@ -129,7 +141,7 @@ const accountsPath = (): string =>
  * "Claude subscription rate limit reached (five_hour) — resets at 7:30:00 PM" is not here:
  * the bridge sends it before the account is used up, and pi retries it normally.
  */
-const USAGE_LIMIT_MESSAGES: RegExp[] = [
+const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	// Codex's "The usage limit has been reached", and OpenCode Go's "Monthly usage limit reached".
 	/usage limit/i,
 	// claude-bridge's final message.
@@ -149,23 +161,33 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
  * provider.
  */
 const readEntry = (value: unknown): Entry | undefined => {
-	if (!isObject(value)) return undefined;
+	if (!isObject(value)) {return undefined;}
+
 	const { model, thinking, seats } = value;
-	if (typeof model !== "string" || typeof thinking !== "string") return undefined;
-	if (!(THINKING_LEVELS as readonly string[]).includes(thinking)) return undefined;
+
+	if (typeof model !== "string" || typeof thinking !== "string") {return undefined;}
+
+	if (!(THINKING_LEVELS as ReadonlyArray<string>).includes(thinking)) {return undefined;}
+
 	if (seats === undefined) {
 		const slash = model.indexOf("/");
-		if (slash <= 0 || slash === model.length - 1) return undefined;
+
+		if (slash <= 0 || slash === model.length - 1) {return undefined;}
+
 		return {
 			seats: [model.slice(0, slash)],
 			model: model.slice(slash + 1),
 			thinking: thinking as ThinkingLevel,
 		};
 	}
-	if (model.includes("/") || !Array.isArray(seats)) return undefined;
+
+	if (model.includes("/") || !Array.isArray(seats)) {return undefined;}
+
 	const named = seats.filter((seat): seat is string => typeof seat === "string" && seat.length > 0);
 	const unique = [...new Set(named)];
-	if (unique.length < 2 || unique.length !== seats.length) return undefined;
+
+	if (unique.length < 2 || unique.length !== seats.length) {return undefined;}
+
 	return { seats: unique, model, thinking: thinking as ThinkingLevel };
 };
 
@@ -176,8 +198,10 @@ const readEntry = (value: unknown): Entry | undefined => {
 const seatRefOf = (entries: Chain, answered: { provider: string; model: string }): SeatRef | undefined => {
 	for (const [entry, item] of entries.entries()) {
 		const seat = item.seats.indexOf(answered.provider);
-		if (seat >= 0 && item.model === answered.model) return { entry, seat };
+
+		if (seat >= 0 && item.model === answered.model) {return { entry, seat };}
 	}
+
 	return undefined;
 };
 
@@ -186,16 +210,22 @@ const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].sea
 
 /** Read one role's Chain, or the reason it is not one: the role's value and each entry fail differently. */
 const readChain = (role: string, value: unknown): { entries: Chain } | { problem: string } => {
-	const entryShape = `{model: "provider/model", thinking: one of ${THINKING_LEVELS.join(", ")}} or {model: "model", thinking: one of ${THINKING_LEVELS.join(", ")}, seats: ["account", "account"]}`;
+	const entryFormat = `{model: "provider/model", thinking: one of ${THINKING_LEVELS.join(", ")}} or {model: "model", thinking: one of ${THINKING_LEVELS.join(", ")}, seats: ["account", "account"]}`;
+
 	if (!Array.isArray(value) || value.length === 0) {
-		return { problem: `"${role}" is not a non-empty list; a Chain is a list of ${entryShape}` };
+		return { problem: `"${role}" is not a non-empty list; a Chain is a list of ${entryFormat}` };
 	}
+
 	const entries: Chain = [];
+
 	for (const [index, item] of value.entries()) {
 		const entry = readEntry(item);
-		if (!entry) return { problem: `entry ${index + 1} of "${role}" is not ${entryShape}` };
+
+		if (!entry) {return { problem: `entry ${index + 1} of "${role}" is not ${entryFormat}` };}
+
 		entries.push(entry);
 	}
+
 	return { entries };
 };
 
@@ -205,42 +235,55 @@ const readChain = (role: string, value: unknown): { entries: Chain } | { problem
  */
 const readJsonObject = (path: string): { file: Record<string, unknown> } | { problem: string } => {
 	let text: string;
+
 	try {
 		text = readFileSync(path, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { file: {} };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {return { file: {} };}
+
 		return { problem: `cannot read ${path}: ${(error as Error).message}` };
 	}
+
 	let parsed: unknown;
+
 	try {
 		parsed = JSON.parse(text);
 	} catch (error) {
 		return { problem: `${path} is not valid JSON: ${(error as Error).message}` };
 	}
+
 	return isObject(parsed) ? { file: parsed } : { problem: `${path} must be a JSON object` };
 };
 
-const readChains = (path: string): { chains: Chains; errors: string[] } => {
+const readChains = (path: string): { chains: Chains; errors: Array<string> } => {
 	const read = readJsonObject(path);
-	if ("problem" in read) return { chains: {}, errors: [`chains: ${read.problem}`] };
+
+	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`] };}
+
 	const chains: Chains = {};
-	const errors: string[] = [];
+	const errors: Array<string> = [];
+
 	for (const [role, value] of Object.entries(read.file)) {
 		// One bad role does not take the other Chains with it.
 		const chain = readChain(role, value);
+
 		if ("problem" in chain) {
 			errors.push(`chains: ${path} ${chain.problem}`);
 			continue;
 		}
+
 		chains[role] = chain.entries;
 	}
+
 	return { chains, errors };
 };
 
 // One report per process, so a broken file does not fill a Run's log on every request.
 const reported = new Set<string>();
+
 const reportOnce = (problem: string): void => {
-	if (reported.has(problem)) return;
+	if (reported.has(problem)) {return;}
+
 	reported.add(problem);
 	console.error(problem);
 };
@@ -248,8 +291,11 @@ const reportOnce = (problem: string): void => {
 /** Read the accounts file's unparsed contents, so a write keeps any other fields in it. */
 const readAccountsFile = (): Record<string, unknown> => {
 	const read = readJsonObject(accountsPath());
-	if (!("problem" in read)) return read.file;
+
+	if (!("problem" in read)) {return read.file;}
+
 	reportOnce(`chains: ${read.problem}; treating every account as having usage`);
+
 	return {};
 };
 
@@ -258,20 +304,28 @@ const readAccountsFile = (): Record<string, unknown> => {
  * whose triedAt is missing or unreadable has no triedAt, so it counts as tried long ago.
  */
 const readMark = (value: unknown): Mark | undefined => {
-	if (!isObject(value) || typeof value.resetsAt !== "string") return undefined;
+	if (!isObject(value) || typeof value.resetsAt !== "string") {return undefined;}
+
 	const resetsAt = Date.parse(value.resetsAt);
-	if (!Number.isFinite(resetsAt)) return undefined;
+
+	if (!Number.isFinite(resetsAt)) {return undefined;}
+
 	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
+
 	return { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
 };
 
 const marksOf = (file: Record<string, unknown>): Marks => {
-	if (!isObject(file.accounts)) return {};
+	if (!isObject(file.accounts)) {return {};}
+
 	const marks: Marks = {};
+
 	for (const [account, value] of Object.entries(file.accounts)) {
 		const mark = readMark(value);
-		if (mark !== undefined) marks[account] = mark;
+
+		if (mark !== undefined) {marks[account] = mark;}
 	}
+
 	return marks;
 };
 
@@ -281,7 +335,9 @@ const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
 /** Whether a used-up account is due a retry: it has not been tried in the last RETRY_AFTER. */
 const isDue = (marks: Marks, account: string, now: number): boolean => {
 	const mark = marks[account];
-	if (mark === undefined || mark.resetsAt <= now) return false;
+
+	if (mark === undefined || mark.resetsAt <= now) {return false;}
+
 	return mark.triedAt === undefined || now - mark.triedAt >= RETRY_AFTER;
 };
 
@@ -306,10 +362,13 @@ const markUsedUp = (account: string, resetsAt: number): void => {
 	const file = readAccountsFile();
 	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
 	const now = Date.now();
+
 	for (const [key, value] of Object.entries(accounts)) {
 		const mark = readMark(value);
-		if (mark === undefined || mark.resetsAt <= now) delete accounts[key];
+
+		if (mark === undefined || mark.resetsAt <= now) {delete accounts[key];}
 	}
+
 	accounts[account] = { resetsAt: new Date(resetsAt).toISOString(), triedAt: new Date(now).toISOString() };
 	writeSharedFile({ ...file, accounts });
 };
@@ -317,7 +376,9 @@ const markUsedUp = (account: string, resetsAt: number): void => {
 /** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
 const clearMark = (account: string): void => {
 	const file = readAccountsFile();
-	if (!isObject(file.accounts) || file.accounts[account] === undefined) return;
+
+	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return;}
+
 	const accounts = { ...file.accounts };
 	delete accounts[account];
 	writeSharedFile({ ...file, accounts });
@@ -333,11 +394,15 @@ const claimRetry = (account: string, now: number): Claim | undefined => {
 		const file = readAccountsFile();
 		const accounts = isObject(file.accounts) ? file.accounts : {};
 		const mark = accounts[account];
-		if (!isObject(mark)) return undefined;
+
+		if (!isObject(mark)) {return undefined;}
+
 		writeSharedFile({ ...file, accounts: { ...accounts, [account]: { ...mark, triedAt: new Date(now).toISOString() } } });
+
 		return { account, triedAt: now };
 	} catch (error) {
 		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${(error as Error).message}`);
+
 		return undefined;
 	}
 };
@@ -356,11 +421,13 @@ const readTurn = (value: unknown): number | undefined =>
 const takeTurn = (): number => {
 	const file = readAccountsFile();
 	const turns = readTurn(file.seatTurns) ?? 0;
+
 	try {
 		writeSharedFile({ ...file, seatTurns: turns + 1 });
 	} catch (error) {
 		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${(error as Error).message}`);
 	}
+
 	return turns;
 };
 
@@ -379,7 +446,9 @@ const zoneParts = (
 		minute: "2-digit",
 		second: "2-digit",
 	}).formatToParts(date);
+
 	const part = (type: string): number => Number(parts.find((piece) => piece.type === type)?.value);
+
 	return {
 		year: part("year"),
 		month: part("month"),
@@ -393,6 +462,7 @@ const zoneParts = (
 /** How far the zone's clock is from UTC at an instant, in milliseconds. */
 const zoneOffset = (date: Date, timeZone: string): number => {
 	const parts = zoneParts(date, timeZone);
+
 	return (
 		Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) -
 		Math.floor(date.getTime() / 1000) * 1000
@@ -405,6 +475,7 @@ const zonedTime = (year: number, month: number, day: number, hour: number, minut
 	let at = wall - zoneOffset(new Date(wall), timeZone);
 	// A second pass lands the right side of a daylight-saving change.
 	at = wall - zoneOffset(new Date(at), timeZone);
+
 	return new Date(at);
 };
 
@@ -415,9 +486,12 @@ const zonedTime = (year: number, month: number, day: number, hour: number, minut
 const zoneOf = (message: string): string => {
 	const local = Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
 	const named = /\(([A-Za-z]+\/[A-Za-z_+-]+)\)/.exec(message)?.[1];
-	if (!named) return local;
+
+	if (!named) {return local;}
+
 	try {
 		new Intl.DateTimeFormat("en-US", { timeZone: named });
+
 		return named;
 	} catch {
 		return local;
@@ -427,13 +501,17 @@ const zoneOf = (message: string): string => {
 /** When usage comes back: the time the provider's message names, else one hour from now. */
 const resetAfter = (message: string, now: number): number => {
 	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
-	if (!clock) return now + HOUR;
+
+	if (!clock) {return now + HOUR;}
+
 	const timeZone = zoneOf(message);
 	const today = zoneParts(new Date(now), timeZone);
 	const hour = (Number(clock[1]) % 12) + (clock[3].toLowerCase() === "pm" ? 12 : 0);
 	const minute = Number(clock[2]);
 	let at = zonedTime(today.year, today.month, today.day, hour, minute, timeZone);
-	if (at.getTime() <= now) at = zonedTime(today.year, today.month, today.day + 1, hour, minute, timeZone);
+
+	if (at.getTime() <= now) {at = zonedTime(today.year, today.month, today.day + 1, hour, minute, timeZone);}
+
 	return at.getTime();
 };
 
@@ -451,8 +529,10 @@ const turnOf = (state: unknown): number | undefined => (isObject(state) ? readTu
 
 /** The retry a session claimed, when the state pi keeps on its branch names one. */
 const claimOf = (state: unknown): Claim | undefined => {
-	if (!isObject(state) || !isObject(state.claim)) return undefined;
+	if (!isObject(state) || !isObject(state.claim)) {return undefined;}
+
 	const { account, triedAt } = state.claim;
+
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
@@ -472,14 +552,17 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			const now = Date.now();
 			const marks = marksOf(readAccountsFile());
 			const claim = claimOf(request.state);
+
 			// Whether the account behind one seat may take this request: it has usage, or it is due a retry. A pi
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other
 			// failure does; the mark still carries this session's claim, so no other session has taken it since.
 			const hasUsage = (at: SeatRef): boolean => {
 				const account = accountAt(entries, at);
 				const ownRetry = request.reason === "retry" && claim?.account === account && marks[account]?.triedAt === claim.triedAt;
+
 				return isAvailable(marks, account, now) || ownRetry;
 			};
+
 			// A seat that failed with a non-usage error is skipped until its cooldown ends, unless no other seat is left.
 			const cooling = (at: SeatRef): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
 			// The model that answered last, or the one a retry failed on. Staying on it keeps the
@@ -491,43 +574,57 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			// shared file the first time the session reaches an entry with more than one seat.
 			const taken = turnOf(request.state);
 			let turn = taken;
+
 			const seatToStart = (entry: number): number => {
-				if (entries[entry].seats.length === 1) return 0;
+				if (entries[entry].seats.length === 1) {return 0;}
+
 				turn ??= takeTurn();
+
 				return turn % entries[entry].seats.length;
 			};
+
 			// Stay on the seat that answered last while its account has usage: switching costs the
 			// prompt cache. Once it runs out, try the entry's other seats, which keep the same
 			// model, then the Chain's later entries, then round the Chain again in case a mark expired.
 			let chosen = previous && hasUsage(previous) && !cooling(previous) ? previous : undefined;
+
 			if (chosen === undefined) {
-				const order: SeatRef[] = [];
+				const order: Array<SeatRef> = [];
 				const first = previous ? previous.entry : 0;
+
 				for (let i = 0; i < entries.length; i++) {
 					const entry = (first + i) % entries.length;
 					const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
+
 					for (let j = 0; j < entries[entry].seats.length; j++) {
 						order.push({ entry, seat: (from + j) % entries[entry].seats.length });
 					}
 				}
+
 				chosen = order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
 			}
-			if (chosen === undefined) throw new Error(usedUpMessage(marks));
+
+			if (chosen === undefined) {throw new Error(usedUpMessage(marks));}
+
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
 			const model = ctx.modelRegistry.find(account, entry.model);
+
 			if (!model) {
 				throw new Error(
 					`chains: ${path} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
+
 			// A due account is claimed before the request goes out, so the sessions that read the file next skip
 			// it for RETRY_AFTER.
 			const claimed = isDue(marks, account, now) ? claimRetry(account, now) : undefined;
+
 			// Store the turn and the claim only when this request takes them: every later request of the session
 			// reads them back from the branch, and a request that already had them leaves the state alone.
 			const state =
 				claimed !== undefined || (turn !== undefined && turn !== taken) ? { turn, claim: claimed ?? claim } : undefined;
+
 			return { model, thinkingLevel: entry.thinking, state };
 		},
 	});
@@ -546,31 +643,42 @@ const fallFromError = (
 	error: string,
 ): AgentBeforeSettleEventResult | undefined => {
 	const model = ctx.model;
-	if (!model) return undefined;
+
+	if (!model) {return undefined;}
+
 	// Every failure of this turn, back to the user's message: a retry of one seat counts once.
 	const failedThisTurn = new Set<string>();
+
 	for (const message of [...event.context.contextMessages].reverse()) {
-		if (message.role === "user") break;
-		if (message.role === "assistant" && message.stopReason === "error") failedThisTurn.add(`${message.provider}/${message.model}`);
+		if (message.role === "user") {break;}
+
+		if (message.role === "assistant" && message.stopReason === "error") {failedThisTurn.add(`${message.provider}/${message.model}`);}
 	}
-	if (failedThisTurn.size >= distinctSeats(entries)) return undefined;
+
+	if (failedThisTurn.size >= distinctSeats(entries)) {return undefined;}
+
 	// When every seat whose account has usage already failed in this turn, the router could only
 	// send the next request back to a failed seat, so the turn ends here. Without this a Chain
 	// whose other accounts were used up retried its one live seat without end (2026-11-18).
 	const marks = marksOf(readAccountsFile());
 	const now = Date.now();
+
 	const fresh = entries.some((item, entry) =>
 		item.seats.some(
 			(account, index) => isAvailable(marks, account, now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
 		),
 	);
-	if (!fresh) return undefined;
+
+	if (!fresh) {return undefined;}
+
 	const key = seatKey(entries, seat);
 	failedUntil.set(key, Date.now() + FAILED_SEAT_COOLDOWN);
 	const reason = error.split("\n")[0].slice(0, 200);
+
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${key} failed (${reason}); skipping it for ${FAILED_SEAT_COOLDOWN / 60000} minutes, continuing on chain/${model.id}`);
+		console.error(`chains: ${key} failed (${reason}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id}`);
 	}
+
 	return {
 		entries: [
 			{
@@ -593,13 +701,21 @@ const fallFromError = (
  */
 const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
 	const model = ctx.model;
-	if (!model || model.provider !== "chain") return;
+
+	if (!model || model.provider !== "chain") {return;}
+
 	const entries = registered[model.id];
-	if (!entries) return;
+
+	if (!entries) {return;}
+
 	const { message } = event;
-	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return;
+
+	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {return;}
+
 	const seat = seatRefOf(entries, message);
-	if (!seat) return;
+
+	if (!seat) {return;}
+
 	try {
 		clearMark(accountAt(entries, seat));
 	} catch (error) {
@@ -620,18 +736,29 @@ const onBeforeSettle = (
 	ctx: ExtensionContext,
 	registered: Chains,
 ): AgentBeforeSettleEventResult | undefined => {
-	if (event.outcome !== "error") return undefined;
+	if (event.outcome !== "error") {return undefined;}
+
 	const model = ctx.model;
-	if (!model || model.provider !== "chain") return undefined;
+
+	if (!model || model.provider !== "chain") {return undefined;}
+
 	const entries = registered[model.id];
-	if (!entries) return undefined;
+
+	if (!entries) {return undefined;}
+
 	const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
-	if (!last || last.role !== "assistant" || last.stopReason !== "error" || !last.errorMessage) return undefined;
+
+	if (!last || last.role !== "assistant" || last.stopReason !== "error" || !last.errorMessage) {return undefined;}
+
 	const seat = seatRefOf(entries, last);
-	if (!seat) return undefined;
-	if (!isUsageLimit(last.errorMessage)) return fallFromError(event, ctx, entries, seat, last.errorMessage);
+
+	if (!seat) {return undefined;}
+
+	if (!isUsageLimit(last.errorMessage)) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
+
 	const account = accountAt(entries, seat);
 	const mark = resetAfter(last.errorMessage, Date.now());
+
 	try {
 		markUsedUp(account, mark);
 	} catch (error) {
@@ -639,12 +766,16 @@ const onBeforeSettle = (
 		if (ctx.mode !== "tui") {
 			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${(error as Error).message}; stopping`);
 		}
+
 		return undefined;
 	}
+
 	const resetsAt = new Date(mark).toISOString();
+
 	if (ctx.mode !== "tui") {
 		console.error(`chains: ${account} is used up until ${resetsAt}; continuing on chain/${model.id}, on the next seat or the next entry`);
 	}
+
 	return {
 		entries: [
 			{
@@ -661,8 +792,10 @@ const onBeforeSettle = (
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const { chains, errors } = readChains(path);
-	for (const [role, entries] of Object.entries(chains)) register(pi, path, role, entries);
-	for (const error of errors) console.error(error);
+
+	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries);}
+
+	for (const error of errors) {console.error(error);}
 
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
