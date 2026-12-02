@@ -155,6 +155,14 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 const isObject = (value: unknown): value is Record<string, unknown> =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Whether a string names a thinking level the Chains file may use: membership in THINKING_LEVELS. */
+const isThinkingLevel = (value: string): value is ThinkingLevel =>
+	THINKING_LEVELS.some((level) => level === value);
+
+/** What a caught value reports: an Error's message, else the value written out. */
+const errorMessage = (error: unknown): string =>
+	error instanceof Error ? error.message : String(error);
+
 /**
  * Read one entry of the file. A plain entry splits its "provider/model" and rejects an empty
  * side; a seat group names the one model and the seats that share it, so its model carries no
@@ -167,7 +175,7 @@ const readEntry = (value: unknown): Entry | undefined => {
 
 	if (typeof model !== "string" || typeof thinking !== "string") {return undefined;}
 
-	if (!(THINKING_LEVELS as ReadonlyArray<string>).includes(thinking)) {return undefined;}
+	if (!isThinkingLevel(thinking)) {return undefined;}
 
 	if (seats === undefined) {
 		const slash = model.indexOf("/");
@@ -177,7 +185,7 @@ const readEntry = (value: unknown): Entry | undefined => {
 		return {
 			seats: [model.slice(0, slash)],
 			model: model.slice(slash + 1),
-			thinking: thinking as ThinkingLevel,
+			thinking,
 		};
 	}
 
@@ -188,7 +196,7 @@ const readEntry = (value: unknown): Entry | undefined => {
 
 	if (unique.length < 2 || unique.length !== seats.length) {return undefined;}
 
-	return { seats: unique, model, thinking: thinking as ThinkingLevel };
+	return { seats: unique, model, thinking };
 };
 
 /**
@@ -239,9 +247,9 @@ const readJsonObject = (path: string): { file: Record<string, unknown> } | { pro
 	try {
 		text = readFileSync(path, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {return { file: {} };}
+		if (isObject(error) && error.code === "ENOENT") {return { file: {} };}
 
-		return { problem: `cannot read ${path}: ${(error as Error).message}` };
+		return { problem: `cannot read ${path}: ${errorMessage(error)}` };
 	}
 
 	let parsed: unknown;
@@ -249,7 +257,7 @@ const readJsonObject = (path: string): { file: Record<string, unknown> } | { pro
 	try {
 		parsed = JSON.parse(text);
 	} catch (error) {
-		return { problem: `${path} is not valid JSON: ${(error as Error).message}` };
+		return { problem: `${path} is not valid JSON: ${errorMessage(error)}` };
 	}
 
 	return isObject(parsed) ? { file: parsed } : { problem: `${path} must be a JSON object` };
@@ -401,7 +409,7 @@ const claimRetry = (account: string, now: number): Claim | undefined => {
 
 		return { account, triedAt: now };
 	} catch (error) {
-		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${(error as Error).message}`);
+		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${errorMessage(error)}`);
 
 		return undefined;
 	}
@@ -425,7 +433,7 @@ const takeTurn = (): number => {
 	try {
 		writeSharedFile({ ...file, seatTurns: turns + 1 });
 	} catch (error) {
-		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${(error as Error).message}`);
+		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${errorMessage(error)}`);
 	}
 
 	return turns;
@@ -719,7 +727,7 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 	try {
 		clearMark(accountAt(entries, seat));
 	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${(error as Error).message}`);
+		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`);
 	}
 };
 
@@ -764,7 +772,7 @@ const onBeforeSettle = (
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
-			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${(error as Error).message}; stopping`);
+			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${errorMessage(error)}; stopping`);
 		}
 
 		return undefined;
