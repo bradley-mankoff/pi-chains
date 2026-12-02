@@ -32,6 +32,15 @@ const chains = {
 /** The Mac's account marks as the shared file holds them: when each account resets and was last tried. */
 type SharedMarks = Record<string, { resetsAt: string; triedAt?: string }>;
 
+/** One JSON value the test writes to a file: settings and the shared file hold only JSON. */
+type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
+
+/** One JSON object from a file the test reads or writes. */
+type JsonObject = { [key: string]: JsonValue };
+
+/** The shared file's marks and turn count, as an earlier session left them for the next session to read. */
+type AccountsBody = { seatTurns?: number; accounts: SharedMarks };
+
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
 
@@ -179,7 +188,7 @@ type Options = {
 	/** What the test provider fails with, by "provider/model"; a string fails every request. */
 	failures?: Record<string, string | { message: string; times?: number; after?: number }>;
 	/** pi's settings.json, for a test that needs its retry to finish quickly. */
-	settings?: Record<string, unknown>;
+	settings?: JsonObject;
 	/** The test Mac's state folder, relative to its work folder, when a test sets XDG_STATE_HOME. */
 	stateHome?: string;
 	/** The agent folder this session uses, when it differs from the workspace's. */
@@ -210,7 +219,7 @@ const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTu
 
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
 
-	let body: { seatTurns?: number; accounts: SharedMarks };
+	let body: AccountsBody;
 
 	if (seatTurns === undefined) {
 		body = { accounts: marks };
