@@ -21,6 +21,7 @@
   "devDependencies": {
     "@cloudflare/oxlint-config": "0.2.0",
     "@oxlint/plugins": "1.96.0",
+    "@types/node": "26.6.11",
     "oxlint": "1.96.0",
     "tsrs": "7.1.0-beta.tsrs8"
   }

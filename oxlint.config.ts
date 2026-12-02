@@ -3,7 +3,7 @@ import { defineConfig } from "oxlint";
 
 export default defineConfig({
   extends: [cloudflare],
-  env: cloudflare.env,
+  env: { node: true, builtin: true, es2024: true },
   ignorePatterns: [...cloudflare.ignorePatterns, "tests/fixtures/**", "lint/anti-slop/**"],
   jsPlugins: [{ name: "anti-slop", specifier: "./lint/anti-slop/index.ts" }],
   rules: {
