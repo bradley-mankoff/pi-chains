@@ -26,6 +26,12 @@
  * When no entry is left, the request fails with a message naming each account and its reset
  * time.
  *
+ * A mark also records when the account was last tried. A used-up account whose mark is at least
+ * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
+ * its triedAt to now before the request goes out, so other sessions skip it for RETRY_AFTER. A
+ * request that answers removes the mark; one that runs out again marks the account afresh. So a
+ * plan upgrade or an early reset is noticed within RETRY_AFTER, with no step from the person.
+ *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
  * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process and continues on the next
@@ -34,8 +40,8 @@
  *
  * Every role's model is registered once, when pi loads this extension, and never from a
  * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). The settle handler
- * reads the handler's ctx and the shared file only. So a Run's nodes share the Chains its
+ * shares one loaded extension between its nodes (pi-agent/README.md). The settle and turn-end
+ * handlers read the handler's ctx and the shared file only. So a Run's nodes share the Chains its
  * extension loaded, and a role added to the file is selectable from the next pi process,
  * which is the next Run.
  *
@@ -53,9 +59,10 @@
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
  * slashes; an entry with "seats" names the model alone, because every seat serves it. The
- * accounts file is a JSON object whose "accounts" holds each used-up provider and when it
- * resets, { "accounts": { "codex-a": { "resetsAt": "..." } } }, and whose "seatTurns"
- * counts the sessions that have started on a seat.
+ * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
+ * and when it was last tried, { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } },
+ * and whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
+ * was written before triedAt existed, and counts as tried long ago.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -65,6 +72,7 @@ import type {
 	AgentBeforeSettleEventResult,
 	ExtensionAPI,
 	ExtensionContext,
+	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
 // The levels are copied from pi-ai's ModelThinkingLevel rather than imported: it lives in
@@ -81,9 +89,13 @@ type Chain = Entry[];
 type Chains = Record<string, Chain>;
 /** Where one seat sits in a Chain: the entry, and the seat within it. */
 type SeatRef = { entry: number; seat: number };
-/** When an account's usage comes back, in epoch milliseconds. */
-type Mark = number;
+/** When an account's usage comes back, and when a session last tried it, in epoch milliseconds. */
+type Mark = { resetsAt: number; triedAt?: number };
 type Marks = Record<string, Mark>;
+/** A retry a session claimed: its account, and the triedAt it wrote to the shared file. */
+type Claim = { account: string; triedAt: number };
+/** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
+type RouterState = { turn?: number; claim?: Claim };
 
 const HOUR = 60 * 60 * 1000;
 
@@ -95,6 +107,12 @@ const HOUR = 60 * 60 * 1000;
 const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+/**
+ * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
+ * early reset is noticed within that time, and a trial that runs out again waits as long before the next.
+ * Not a setting: the Human chose the number.
+ */
+const RETRY_AFTER = 15 * 60 * 1000;
 
 /**
  * The Chains file: pi's agent folder, PI_CODING_AGENT_DIR when set and ~/.pi/agent otherwise.
@@ -235,11 +253,16 @@ const readAccountsFile = (): Record<string, unknown> => {
 	return {};
 };
 
-/** One account's mark from the file, or undefined when the value is not a readable reset time. */
+/**
+ * One account's mark from the file, or undefined when the value is not a readable reset time. A mark
+ * whose triedAt is missing or unreadable has no triedAt, so it counts as tried long ago.
+ */
 const readMark = (value: unknown): Mark | undefined => {
 	if (!isObject(value) || typeof value.resetsAt !== "string") return undefined;
 	const resetsAt = Date.parse(value.resetsAt);
-	return Number.isFinite(resetsAt) ? resetsAt : undefined;
+	if (!Number.isFinite(resetsAt)) return undefined;
+	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
+	return { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
 };
 
 const marksOf = (file: Record<string, unknown>): Marks => {
@@ -253,7 +276,18 @@ const marksOf = (file: Record<string, unknown>): Marks => {
 };
 
 const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
-	marks[account] !== undefined && marks[account] > now;
+	marks[account] !== undefined && marks[account].resetsAt > now;
+
+/** Whether a used-up account is due a retry: it has not been tried in the last RETRY_AFTER. */
+const isDue = (marks: Marks, account: string, now: number): boolean => {
+	const mark = marks[account];
+	if (mark === undefined || mark.resetsAt <= now) return false;
+	return mark.triedAt === undefined || now - mark.triedAt >= RETRY_AFTER;
+};
+
+/** Whether a request may go to an account now: it has usage, or it is used up but due a retry. */
+const isAvailable = (marks: Marks, account: string, now: number): boolean =>
+	!isUsedUp(marks, account, now) || isDue(marks, account, now);
 
 /** Replace the shared file in one move, so another agent never reads half of it. */
 const writeSharedFile = (file: Record<string, unknown>): void => {
@@ -264,17 +298,48 @@ const writeSharedFile = (file: Record<string, unknown>): void => {
 	renameSync(temp, path);
 };
 
-/** Mark one account used up, keeping the other accounts and fields, and dropping expired marks. */
-const markUsedUp = (account: string, resetsAt: Mark): void => {
+/**
+ * Mark one account used up, keeping the other accounts and fields, and dropping expired marks. The
+ * request that ran out was a try, so the mark's triedAt is now and the next retry waits RETRY_AFTER.
+ */
+const markUsedUp = (account: string, resetsAt: number): void => {
 	const file = readAccountsFile();
 	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
 	const now = Date.now();
 	for (const [key, value] of Object.entries(accounts)) {
 		const mark = readMark(value);
-		if (mark === undefined || mark <= now) delete accounts[key];
+		if (mark === undefined || mark.resetsAt <= now) delete accounts[key];
 	}
-	accounts[account] = { resetsAt: new Date(resetsAt).toISOString() };
+	accounts[account] = { resetsAt: new Date(resetsAt).toISOString(), triedAt: new Date(now).toISOString() };
 	writeSharedFile({ ...file, accounts });
+};
+
+/** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
+const clearMark = (account: string): void => {
+	const file = readAccountsFile();
+	if (!isObject(file.accounts) || file.accounts[account] === undefined) return;
+	const accounts = { ...file.accounts };
+	delete accounts[account];
+	writeSharedFile({ ...file, accounts });
+};
+
+/**
+ * Claim a retry of a due account: its mark's triedAt becomes now, so the sessions that read the file
+ * next skip the account for RETRY_AFTER. A write that fails is reported and the request still goes,
+ * which costs one extra trial and never a session's work: the same trade takeTurn makes.
+ */
+const claimRetry = (account: string, now: number): Claim | undefined => {
+	try {
+		const file = readAccountsFile();
+		const accounts = isObject(file.accounts) ? file.accounts : {};
+		const mark = accounts[account];
+		if (!isObject(mark)) return undefined;
+		writeSharedFile({ ...file, accounts: { ...accounts, [account]: { ...mark, triedAt: new Date(now).toISOString() } } });
+		return { account, triedAt: now };
+	} catch (error) {
+		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${(error as Error).message}`);
+		return undefined;
+	}
 };
 
 /** A turn, or a count of turns, as the shared file and the branch store it: a whole number from zero. */
@@ -384,13 +449,20 @@ const distinctSeats = (entries: Chain): number =>
 /** The turn a session already took, when the state pi keeps on its branch holds one. */
 const turnOf = (state: unknown): number | undefined => (isObject(state) ? readTurn(state.turn) : undefined);
 
+/** The retry a session claimed, when the state pi keeps on its branch names one. */
+const claimOf = (state: unknown): Claim | undefined => {
+	if (!isObject(state) || !isObject(state.claim)) return undefined;
+	const { account, triedAt } = state.claim;
+	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
+};
+
 const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain): void => {
 	const usedUpMessage = (marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
-			.map((account) => `${account} resets at ${new Date(marks[account]).toISOString()}`)
+			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
 
-	pi.registerVirtualModel<{ turn: number }>({
+	pi.registerVirtualModel<RouterState>({
 		provider: "chain",
 		id: role,
 		// The role names the model, so the Chains file stays the one place the roles are listed.
@@ -399,8 +471,15 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 		route(request, ctx) {
 			const now = Date.now();
 			const marks = marksOf(readAccountsFile());
-			// Whether the account behind one seat has usage at this instant.
-			const hasUsage = (at: SeatRef): boolean => !isUsedUp(marks, accountAt(entries, at), now);
+			const claim = claimOf(request.state);
+			// Whether the account behind one seat may take this request: it has usage, or it is due a retry. A pi
+			// retry of the trial this session claimed also goes back to that account, as a retry after any other
+			// failure does; the mark still carries this session's claim, so no other session has taken it since.
+			const hasUsage = (at: SeatRef): boolean => {
+				const account = accountAt(entries, at);
+				const ownRetry = request.reason === "retry" && claim?.account === account && marks[account]?.triedAt === claim.triedAt;
+				return isAvailable(marks, account, now) || ownRetry;
+			};
 			// A seat that failed with a non-usage error is skipped until its cooldown ends, unless no other seat is left.
 			const cooling = (at: SeatRef): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
 			// The model that answered last, or the one a retry failed on. Staying on it keeps the
@@ -442,9 +521,13 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 					`chains: ${path} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
-			// Store the turn only when this request takes it: every later request of the session reads
-			// it back from the branch, and a request that already had it leaves the state alone.
-			const state = turn !== undefined && turn !== taken ? { turn } : undefined;
+			// A due account is claimed before the request goes out, so the sessions that read the file next skip
+			// it for RETRY_AFTER.
+			const claimed = isDue(marks, account, now) ? claimRetry(account, now) : undefined;
+			// Store the turn and the claim only when this request takes them: every later request of the session
+			// reads them back from the branch, and a request that already had them leaves the state alone.
+			const state =
+				claimed !== undefined || (turn !== undefined && turn !== taken) ? { turn, claim: claimed ?? claim } : undefined;
 			return { model, thinkingLevel: entry.thinking, state };
 		},
 	});
@@ -478,7 +561,7 @@ const fallFromError = (
 	const now = Date.now();
 	const fresh = entries.some((item, entry) =>
 		item.seats.some(
-			(account, index) => !isUsedUp(marks, account, now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
+			(account, index) => isAvailable(marks, account, now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
 		),
 	);
 	if (!fresh) return undefined;
@@ -499,6 +582,29 @@ const fallFromError = (
 		],
 		continue: true,
 	};
+};
+
+/**
+ * An assistant message that finished without an error proves its account has usage, so a mark on the
+ * account that answered is out of date: it was the retry that just answered, and the mark goes. This runs
+ * at the end of each message's turn, not when the session settles: a turn with a tool call sends its next
+ * request to the same account once the tool has run, and that request must already see the account as having
+ * usage. A message that failed or was aborted clears nothing.
+ */
+const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
+	const model = ctx.model;
+	if (!model || model.provider !== "chain") return;
+	const entries = registered[model.id];
+	if (!entries) return;
+	const { message } = event;
+	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return;
+	const seat = seatRefOf(entries, message);
+	if (!seat) return;
+	try {
+		clearMark(accountAt(entries, seat));
+	} catch (error) {
+		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${(error as Error).message}`);
+	}
 };
 
 /**
@@ -558,5 +664,6 @@ export default function chains(pi: ExtensionAPI): void {
 	for (const [role, entries] of Object.entries(chains)) register(pi, path, role, entries);
 	for (const error of errors) console.error(error);
 
+	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
 }
