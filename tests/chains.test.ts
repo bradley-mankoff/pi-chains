@@ -228,8 +228,8 @@ const sessionFiles = (dir: string): Array<string> =>
 				.map((entry) => join(entry.parentPath, entry.name))
 		: [];
 
-/** Whether a parsed JSON line is one of the records the tests read back: an object or a list. */
-const isRecord = <T>(value: unknown): value is T => isJsonObject(value) || Array.isArray(value);
+/** Whether a parsed JSON line holds an object the caller reads as its record type: the logs hold one object a line. */
+const isRecordObject = <T extends object>(value: unknown): value is T => isJsonObject(value);
 
 /** Read a file of one JSON value a line, as pi writes a session and the test provider its log. */
 const readJsonLines = <T>(path: string): Array<T> =>
@@ -240,7 +240,7 @@ const readJsonLines = <T>(path: string): Array<T> =>
 				.flatMap((line): Array<T> => {
 					const value: unknown = JSON.parse(line);
 
-					return isRecord<T>(value) ? [value] : [];
+					return isRecordObject<T>(value) ? [value] : [];
 				})
 		: [];
 
