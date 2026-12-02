@@ -14,9 +14,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 
@@ -32,10 +31,13 @@ const chains = {
 
 /** The Mac's account marks as the shared file holds them: when each account resets and was last tried. */
 type SharedMarks = Record<string, { resetsAt: string; triedAt?: string }>;
+
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
+
 /** The marks each request found in the shared file when it arrived, as the provider logged them. */
 type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks };
+
 /** One line of a pi session file. */
 type SessionLine = {
 	type: string;
@@ -62,12 +64,14 @@ type RecordedLimit = {
 	reset: { kind: "one-hour" } | { kind: "clock"; hour: number; minute: number; timeZone: string };
 	source: string;
 };
-const recordedLimits = JSON.parse(readFileSync(join(root, "tests", "fixtures", "usage-limits.json"), "utf8")) as RecordedLimit[];
+
+const recordedLimits = JSON.parse(readFileSync(join(root, "tests", "fixtures", "usage-limits.json"), "utf8")) as Array<RecordedLimit>;
 
 /** One recorded usage-limit message by id; the fixtures file holds where each came from. */
 const limitFor = (id: string): RecordedLimit => {
 	const limit = recordedLimits.find((entry) => entry.id === id);
 	assert.ok(limit, `tests/fixtures/usage-limits.json has no usage-limit message with id "${id}"`);
+
 	return limit;
 };
 
@@ -80,13 +84,16 @@ const chainFor = (limit: RecordedLimit) => [
  * An entry of a Chain that names its seats as a group (GLOSSARY.md, `Seat`): one model,
  * reached through any of the group's logins to the same provider.
  */
-const seatsEntry = (model: string, seats: string[], thinking = "high") => ({ model, seats, thinking });
+const seatsEntry = (model: string, seats: Array<string>, thinking = "high") => ({ model, seats, thinking });
+
 /** The two ChatGPT seats, as the work Mac's Chains name them. */
 const SEATS = ["codex-a", "codex-b"];
 const HOUR_MS = 60 * 60 * 1000;
+
 /** Times relative to now, as the shared file writes them. */
 const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
 const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
+
 /** Both seats failing on one model, each with its own login's recorded usage-limit message. */
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
@@ -96,8 +103,8 @@ type PiOutput = {
 	status: number | null;
 	stdout: string;
 	stderr: string;
-	requests: Request[];
-	session: SessionLine[];
+	requests: Array<Request>;
+	session: Array<SessionLine>;
 	/** The accounts marked used up on this Mac, from the shared file, by provider to reset time. */
 	accounts: Record<string, string>;
 	/** The same marks with the time each account was last tried, as the shared file holds them after the session. */
@@ -145,13 +152,24 @@ const accountsPath = (workspace: Workspace): string =>
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
 	typeof setup === "string" ? { resetsAt: setup, triedAt: new Date().toISOString() } : setup;
+
 const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number): void => {
 	mkdirSync(dirname(path), { recursive: true });
+
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
-	writeFileSync(path, JSON.stringify({ ...(seatTurns === undefined ? {} : { seatTurns }), accounts: marks }));
+
+	let body: { seatTurns?: number; accounts: SharedMarks };
+
+	if (seatTurns === undefined) {
+		body = { accounts: marks };
+	} else {
+		body = { seatTurns, accounts: marks };
+	}
+
+	writeFileSync(path, JSON.stringify(body));
 };
 
-const sessionFiles = (dir: string): string[] =>
+const sessionFiles = (dir: string): Array<string> =>
 	existsSync(dir)
 		? readdirSync(dir, { recursive: true, withFileTypes: true })
 				.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
@@ -159,7 +177,7 @@ const sessionFiles = (dir: string): string[] =>
 		: [];
 
 /** Read a file of one JSON value a line, as pi writes a session and the test provider its log. */
-const readJsonLines = <T>(path: string): T[] =>
+const readJsonLines = <T>(path: string): Array<T> =>
 	existsSync(path)
 		? readFileSync(path, "utf8")
 				.split("\n")
@@ -176,26 +194,33 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0 };
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
+
 	if (options.accounts || options.seatTurns !== undefined) {
 		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns);
 	}
-	if (options.failures) writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));
-	if (options.settings) writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));
+
+	if (options.failures) {writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));}
+
+	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
+
 	return workspace;
 };
 
-const runPiIn = (workspace: Workspace, args: string[], options: Options = {}): PiOutput => {
+const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiOutput => {
 	const requestLog = join(workspace.dir, `requests-${workspace.runs++}.jsonl`);
 	const agentDir = options.agentDir ?? workspace.agentDir;
 	const sessionsBefore = new Set(sessionFiles(join(agentDir, "sessions")));
 	// An AI node of a Run does not pass -e: it loads the extension from its agent
 	// folder's extensions/, the way pi discovers an installed extension.
 	const extensions = options.fromPiFolder ? ["-e", testProvider] : ["-ne", "-e", testProvider, "-e", chainsExtension];
+
 	if (options.fromPiFolder) {
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		const link = join(agentDir, "extensions", "chains.ts");
-		if (!existsSync(link)) symlinkSync(chainsExtension, link);
+
+		if (!existsSync(link)) {symlinkSync(chainsExtension, link);}
 	}
+
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		HOME: workspace.home,
@@ -206,10 +231,13 @@ const runPiIn = (workspace: Workspace, args: string[], options: Options = {}): P
 		CHAINS_TEST_LOG: requestLog,
 		CHAINS_TEST_FAILURES: join(workspace.dir, "failures.json"),
 	};
-	if (options.useDefaultAgentDir) delete env.PI_CODING_AGENT_DIR;
-	else env.PI_CODING_AGENT_DIR = agentDir;
-	if (workspace.stateHome) env.XDG_STATE_HOME = workspace.stateHome;
-	else delete env.XDG_STATE_HOME;
+
+	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
+	else {env.PI_CODING_AGENT_DIR = agentDir;}
+
+	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
+	else {delete env.XDG_STATE_HOME;}
+
 	const result = spawnSync("pi", ["-ns", ...extensions, ...args], {
 		cwd: workspace.dir,
 		encoding: "utf8",
@@ -218,10 +246,13 @@ const runPiIn = (workspace: Workspace, args: string[], options: Options = {}): P
 		// A session that loops on a failing seat never exits; the timeout turns that into a failed test.
 		timeout: 60_000,
 	});
-	if (!options.expectFailure) assert.equal(result.status, 0, result.stderr || result.stdout);
+
+	if (!options.expectFailure) {assert.equal(result.status, 0, result.stderr || result.stdout);}
+
 	const requests = readJsonLines<Request>(requestLog);
 	const created = sessionFiles(join(agentDir, "sessions")).filter((file) => !sessionsBefore.has(file));
 	const session = created[0] ? readJsonLines<SessionLine>(created[0]) : [];
+
 	return {
 		status: result.status,
 		stdout: result.stdout,
@@ -235,14 +266,18 @@ const runPiIn = (workspace: Workspace, args: string[], options: Options = {}): P
 
 /** The Mac's count of sessions that started on a seat, kept in the shared file with the marks. */
 const readSeatTurns = (path: string): number | undefined => {
-	if (!existsSync(path)) return undefined;
+	if (!existsSync(path)) {return undefined;}
+
 	const parsed = JSON.parse(readFileSync(path, "utf8")) as { seatTurns?: unknown };
+
 	return typeof parsed.seatTurns === "number" ? parsed.seatTurns : undefined;
 };
 
 const readMarks = (path: string): SharedMarks => {
-	if (!existsSync(path)) return {};
+	if (!existsSync(path)) {return {};}
+
 	const parsed = JSON.parse(readFileSync(path, "utf8")) as { accounts?: Record<string, { resetsAt?: unknown }> };
+
 	return Object.fromEntries(
 		Object.entries(parsed.accounts ?? {}).flatMap(([account, mark]) =>
 			typeof mark?.resetsAt === "string" ? [[account, mark as SharedMarks[string]] as [string, SharedMarks[string]]] : [],
@@ -253,8 +288,9 @@ const readMarks = (path: string): SharedMarks => {
 const readAccounts = (path: string): Record<string, string> =>
 	Object.fromEntries(Object.entries(readMarks(path)).map(([account, mark]) => [account, mark.resetsAt]));
 
-const runPi = (args: string[], options: Options = {}): PiOutput => {
+const runPi = (args: Array<string>, options: Options = {}): PiOutput => {
 	const workspace = makeWorkspace(options);
+
 	try {
 		return runPiIn(workspace, args, options);
 	} finally {
@@ -263,14 +299,15 @@ const runPi = (args: string[], options: Options = {}): PiOutput => {
 };
 
 /** The roles `pi --list-models chain` offers, read from its table of models. */
-const listedRoles = (stdout: string): string[] =>
+const listedRoles = (stdout: string): Array<string> =>
 	stdout.split("\n").flatMap((line) => {
 		const listed = /^chain\s+(\S+)/.exec(line);
+
 		return listed ? [listed[1]] : [];
 	});
 
 /** The physical model each request reached, in order, as [provider, model, thinking level]. */
-const assertReached = (run: PiOutput, expected: [string, string, string | null][]): void => {
+const assertReached = (run: PiOutput, expected: Array<[string, string, string | null]>): void => {
 	assert.deepEqual(
 		run.requests.map((request) => [request.provider, request.model, request.reasoning]),
 		expected,
@@ -281,17 +318,22 @@ const assertReached = (run: PiOutput, expected: [string, string, string | null][
 const assertReset = (iso: string, reset: RecordedLimit["reset"]): void => {
 	const at = Date.parse(iso);
 	assert.ok(Number.isFinite(at), `${iso} is not a time`);
+
 	if (reset.kind === "one-hour") {
 		const minutes = (at - Date.now()) / 60_000;
 		assert.ok(minutes > 55 && minutes < 65, `the reset in ${iso} is ${minutes.toFixed(1)} minutes away, not about an hour`);
+
 		return;
 	}
+
 	assert.ok(at > Date.now(), `the reset in ${iso} is not in the future`);
+
 	const parts = Object.fromEntries(
 		new Intl.DateTimeFormat("en-US", { timeZone: reset.timeZone, hour: "numeric", minute: "numeric", hour12: true })
 			.formatToParts(new Date(at))
 			.map((part) => [part.type, part.value]),
 	);
+
 	assert.deepEqual(
 		{ hour: Number(parts.hour), minute: Number(parts.minute), dayPeriod: parts.dayPeriod },
 		{ hour: reset.hour % 12 || 12, minute: reset.minute, dayPeriod: reset.hour < 12 ? "AM" : "PM" },
@@ -302,6 +344,7 @@ test("a session reads the Chains file from the agent folder PI_CODING_AGENT_DIR 
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
 	});
+
 	assertReached(run, [["test", "beta", "max"]]);
 });
 
@@ -310,6 +353,7 @@ test("a session with no PI_CODING_AGENT_DIR reads the Chains file from ~/.pi/age
 		chainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
 		useDefaultAgentDir: true,
 	});
+
 	assertReached(run, [["test", "beta", "max"]]);
 });
 
@@ -317,11 +361,13 @@ test("a Chain entry that names its seats as a group runs its model on a seat, at
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
 	});
+
 	assertReached(run, [["codex-a", "terra", "high"]]);
 });
 
 test("consecutive new sessions start on alternate seats, in different processes", () => {
 	const workspace = makeWorkspace({ chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }) });
+
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
@@ -340,6 +386,7 @@ test("a session keeps its seat for every request while that seat has usage, incl
 		failures: { "codex-a/terra": { message: "provider overloaded: the server is busy", times: 1 } },
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 	});
+
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
 		assertReached(run, [
@@ -355,12 +402,14 @@ test("a session keeps its seat for every request while that seat has usage, incl
 
 test("a used-up seat moves the session to the same model on the other seat before it moves down the Chain", () => {
 	const limit = limitFor("codex-a");
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [seatsEntry(limit.model, SEATS), { model: "opencode-go/flash", thinking: "max" }],
 		}),
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
+
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
 		assertReached(run, [
@@ -381,6 +430,7 @@ test("the turn count in the shared file decides which seat the next new session 
 		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
 		seatTurns: 1,
 	});
+
 	assertReached(run, [["codex-b", "terra", "high"]]);
 });
 
@@ -391,6 +441,7 @@ test("only when both seats are used up does the session move down the Chain", ()
 		}),
 		failures: bothSeatsUsedUp("terra"),
 	});
+
 	assertReached(run, [
 		["codex-a", "terra", "high"],
 		["codex-b", "terra", "high"],
@@ -405,13 +456,15 @@ test("when both seats are used up and no entry is left, the session stops naming
 		failures: bothSeatsUsedUp("terra"),
 		expectFailure: true,
 	});
+
 	assertReached(run, [
 		["codex-a", "terra", "high"],
 		["codex-b", "terra", "high"],
 	]);
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /chain\/work is used up/);
-	for (const seat of SEATS) assert.match(run.stderr, new RegExp(`${seat} resets at \\d{4}-`));
+
+	for (const seat of SEATS) {assert.match(run.stderr, new RegExp(`${seat} resets at \\d{4}-`));}
 });
 
 test("a seat that runs out mid-session moves the session to the same model on the other seat, and it stays there", () => {
@@ -421,6 +474,7 @@ test("a seat that runs out mid-session moves the session to the same model on th
 		}),
 		failures: { "codex-a/terra": { message: limitFor("codex-a").message, after: 1 } },
 	});
+
 	assertReached(run, [
 		["codex-a", "terra", "high"],
 		["codex-a", "terra", "high"],
@@ -437,6 +491,7 @@ test("a Chain whose seat group follows another entry takes turns between the sea
 		}),
 		accounts: { "claude-bridge": new Date(Date.now() + 3_600_000).toISOString() },
 	});
+
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
@@ -487,10 +542,13 @@ test("a broken Chains file does not stop a session that is not on a Chain", () =
 test("a malformed role is reported with the cause it has: not a list, or an entry in the wrong shape", () => {
 	const notAList = runPi(["-p", "--model", "test/alpha", "say hello"], { chainsFile: '{"work": "not a Chain"}' });
 	assert.match(notAList.stderr, /chains: .*"work" is not a non-empty list; a Chain is a list of/);
+
 	const badEntry = runPi(["-p", "--model", "test/alpha", "say hello"], {
 		chainsFile: '{"work": [{"model": "test/alpha", "thinking": "turbo"}]}',
 	});
+
 	assert.match(badEntry.stderr, /chains: .*entry 1 of "work" is not \{model: "provider\/model", thinking: one of/);
+
 	// A group is at least two seats, and names its model without a provider.
 	for (const badSeats of [
 		'{"model": "terra", "thinking": "high", "seats": ["codex-a"]}',
@@ -506,6 +564,7 @@ test("a Chain entry naming a model this Mac does not have is reported, and no re
 		chainsFile: JSON.stringify({ work: [{ model: "test/nope", thinking: "high" }] }),
 		expectFailure: true,
 	});
+
 	assert.deepEqual(run.requests, []);
 	assert.match(run.stderr, /chains: .*chains\.json gives "work" the model test\/nope, which this Mac does not have/);
 });
@@ -521,6 +580,7 @@ for (const limit of recordedLimits) {
 			chainsFile: JSON.stringify({ work: chainFor(limit) }),
 			failures: { [`${limit.account}/${limit.model}`]: limit.message },
 		});
+
 		assertReached(run, [
 			[limit.account, limit.model, "high"],
 			[limit.fallback.account, limit.fallback.model, "max"],
@@ -547,10 +607,12 @@ for (const limit of recordedLimits) {
 
 test("a used-up account is marked in ~/.local/state/pi-chains/accounts.json when XDG_STATE_HOME is unset", () => {
 	const limit = limitFor("codex-a");
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
+
 	try {
 		runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const marks = join(workspace.home, ".local", "state", "pi-chains", "accounts.json");
@@ -562,11 +624,13 @@ test("a used-up account is marked in ~/.local/state/pi-chains/accounts.json when
 
 test("a session marks the account in the state folder XDG_STATE_HOME names", () => {
 	const limit = limitFor("codex-a");
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 		stateHome: "state",
 	});
+
 	try {
 		runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const marks = join(workspace.dir, "state", "pi-chains", "accounts.json");
@@ -578,11 +642,14 @@ test("a session marks the account in the state folder XDG_STATE_HOME names", () 
 
 test("sessions in different agent folders share the Mac's account marks", () => {
 	const limit = limitFor("codex-a");
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
+
 	const otherAgentDir = join(workspace.dir, "other-pi-agent");
+
 	try {
 		mkdirSync(otherAgentDir, { recursive: true });
 		writeFileSync(join(otherAgentDir, "chains.json"), JSON.stringify({ work: chainFor(limit) }));
@@ -600,10 +667,12 @@ test("sessions in different agent folders share the Mac's account marks", () => 
 
 test("a second session on the Mac skips an account the first session used up, from its first request", () => {
 	const limit = limitFor("codex-a");
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
+
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [
@@ -620,29 +689,35 @@ test("a second session on the Mac skips an account the first session used up, fr
 
 test("an expired account mark is ignored", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: new Date(Date.now() - 60_000).toISOString() },
 	});
+
 	assertReached(run, [[limit.account, limit.model, "high"]]);
 });
 
 test("a mark with no triedAt, written before triedAt existed, is retried on the next request", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour() } },
 	});
+
 	assertReached(run, [[limit.account, limit.model, "high"]]);
 });
 
 test("a session retries an account marked more than 15 minutes ago, and its claim is in the shared file before the request is sent", () => {
 	const limit = limitFor("codex-a");
 	const startedAt = Date.now();
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
 	});
+
 	assertReached(run, [[limit.account, limit.model, "high"]]);
 	const claimed = Date.parse(run.requests[0].accounts[limit.account]?.triedAt ?? "");
 	assert.ok(claimed >= startedAt, `the account's triedAt was not claimed before its request: ${claimed}`);
@@ -650,19 +725,23 @@ test("a session retries an account marked more than 15 minutes ago, and its clai
 
 test("a mark less than 15 minutes old is still skipped", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(5) } },
 	});
+
 	assertReached(run, [[limit.fallback.account, limit.fallback.model, "max"]]);
 });
 
 test("a retried account that answers loses its mark, and the session's next request stays on it", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
 	});
+
 	assertReached(run, [
 		[limit.account, limit.model, "high"],
 		[limit.account, limit.model, "high"],
@@ -672,10 +751,12 @@ test("a retried account that answers loses its mark, and the session's next requ
 
 test("a retried account that answers a turn with a tool call keeps the turn on that account, and its mark is gone", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
 	});
+
 	assertReached(run, [
 		[limit.account, limit.model, "high"],
 		[limit.account, limit.model, "high"],
@@ -686,11 +767,13 @@ test("a retried account that answers a turn with a tool call keeps the turn on t
 test("a retried account that runs out again gets a fresh mark naming the reset time its message gives, and the same turn moves on", () => {
 	const limit = limitFor("claude-bridge");
 	const startedAt = Date.now();
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
+
 	assertReached(run, [
 		[limit.account, limit.model, "high"],
 		[limit.fallback.account, limit.fallback.model, "max"],
@@ -702,12 +785,14 @@ test("a retried account that runs out again gets a fresh mark naming the reset t
 test("a second session skips an account that a first session claimed for a retry less than 15 minutes ago", () => {
 	const limit = limitFor("codex-a");
 	const startedAt = Date.now();
+
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
 		failures: { [`${limit.account}/${limit.model}`]: "fetch failed: socket reset" },
 		settings: { retry: { enabled: false } },
 	});
+
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [
@@ -726,12 +811,14 @@ test("a pi retry of a claimed account that fails for another reason stays on tha
 	const limit = limitFor("codex-a");
 	const resetsAt = inAnHour();
 	const startedAt = Date.now();
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		accounts: { [limit.account]: { resetsAt, triedAt: minutesAgo(20) } },
 		failures: { [`${limit.account}/${limit.model}`]: "fetch failed: socket reset" },
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 	});
+
 	assertReached(run, [
 		[limit.account, limit.model, "high"],
 		[limit.account, limit.model, "high"],
@@ -744,6 +831,7 @@ test("a pi retry of a claimed account that fails for another reason stays on tha
 test("when every account in a Chain is used up, the session stops with an error naming each account and its reset time", () => {
 	const first = limitFor("codex-a");
 	const second = limitFor("codex-b");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({
 			work: [
@@ -757,26 +845,31 @@ test("when every account in a Chain is used up, the session stops with an error 
 		},
 		expectFailure: true,
 	});
+
 	assertReached(run, [
 		[first.account, first.model, "high"],
 		[second.account, second.model, "max"],
 	]);
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /chain\/work is used up/);
+
 	for (const limit of [first, second]) {
 		assert.match(run.stderr, new RegExp(`${limit.account} resets at \\d{4}-\\d\\d-\\d\\dT`));
 		assertReset(run.accounts[limit.account], limit.reset);
 	}
+
 	assert.doesNotMatch(run.stdout, /answered by/);
 });
 
 test("an error that is not a usage limit keeps pi's normal retry and marks no account", () => {
 	const limit = limitFor("codex-a");
+
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: chainFor(limit) }),
 		failures: { [`${limit.account}/${limit.model}`]: { message: "provider overloaded: the server is busy", times: 1 } },
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 	});
+
 	assertReached(run, [
 		[limit.account, limit.model, "high"],
 		[limit.account, limit.model, "high"],
@@ -791,6 +884,7 @@ test("an error that is not a usage limit moves the session to the next entry, an
 		failures: { "test/alpha": "fetch failed: socket reset" },
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 	});
+
 	// pi retries the failure on the same model; then the session moves to the next entry.
 	assertReached(run, [
 		["test", "alpha", "high"],
@@ -808,6 +902,7 @@ test("a Chain whose every seat fails with a non-usage error ends the turn with a
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 		expectFailure: true,
 	});
+
 	assert.notEqual(run.status, 0);
 	assertReached(run, [
 		["test", "alpha", "high"],
@@ -831,6 +926,7 @@ test("a non-usage error whose Chain has no other seat with usage stops after pi'
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 		expectFailure: true,
 	});
+
 	assert.notEqual(run.status, 0);
 	assertReached(run, [
 		["claude-bridge", "claude-opus-5-5", "medium"],
@@ -845,6 +941,7 @@ test("a Chain with one entry that fails with a non-usage error stops after pi's 
 		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 		expectFailure: true,
 	});
+
 	assert.notEqual(run.status, 0);
 	assertReached(run, [
 		["test", "alpha", "max"],
@@ -855,16 +952,19 @@ test("a Chain with one entry that fails with a non-usage error stops after pi's 
 
 test("a Claude rate-limit warning moves the session to the fallback, and marks no account", () => {
 	const limit = limitFor("claude-bridge");
+
 	const warnings = [
 		"Claude rate limit warning: 98% used (five_hour)",
 		"Claude subscription rate limit reached (five_hour) — resets at 7:30:00 PM",
 	];
+
 	for (const warning of warnings) {
 		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 			chainsFile: JSON.stringify({ work: chainFor(limit) }),
 			failures: { [`${limit.account}/${limit.model}`]: warning },
 			settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
 		});
+
 		// pi retries the warning on the same model, then the session moves to the fallback. The
 		// account is not marked: a warning comes before the account is used up.
 		assertReached(run, [
@@ -887,6 +987,7 @@ test("a used-up account is skipped for every model on it, not only the model tha
 		}),
 		failures: { "codex-a/terra": "Codex error: The usage limit has been reached" },
 	});
+
 	assertReached(run, [
 		["codex-a", "terra", "high"],
 		["codex-b", "sol", "high"],
