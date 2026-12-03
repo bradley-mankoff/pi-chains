@@ -195,7 +195,7 @@ type Options = {
 	agentDir?: string;
 	/** The pane Chains file's contents; when set, PI_CHAINS_FILE points at it. */
 	paneChainsFile?: string;
-	/** The explicit PI_CHAINS_FILE value; takes precedence over paneChainsFile, "" means empty. */
+	/** The explicit PI_CHAINS_FILE value; when absent, the workspace's pane file is used. "" means empty. */
 	piChainsFile?: string;
 };
 
@@ -314,7 +314,7 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
 	else {env.PI_CODING_AGENT_DIR = agentDir;}
 
-	const paneFile = options.piChainsFile !== undefined ? options.piChainsFile : (options.paneChainsFile !== undefined ? join(workspace.dir, "pane-chains.json") : workspace.paneChainsFile);
+	const paneFile = options.piChainsFile ?? workspace.paneChainsFile;
 
 	if (paneFile !== undefined) {env.PI_CHAINS_FILE = paneFile;}
 	else {delete env.PI_CHAINS_FILE;}

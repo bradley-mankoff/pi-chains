@@ -149,9 +149,9 @@ const RETRY_AFTER = 15 * 60 * 1000;
  * path and registers nothing from the agent folder.
  */
 const chainsPath = (): string => {
-	const override = process.env.PI_CHAINS_FILE;
+	const overridePath = process.env.PI_CHAINS_FILE;
 
-	if (override && existsSync(override)) {return override;}
+	if (overridePath && existsSync(overridePath)) {return overridePath;}
 
 	return join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "chains.json");
 };
