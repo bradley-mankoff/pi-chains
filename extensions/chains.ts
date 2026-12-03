@@ -2,8 +2,9 @@
  * chains: one selectable pi model per role, each running on its Chain.
  *
  * A Chain is the ordered list of models one role runs on, each with its thinking level
- * (GLOSSARY.md, fac-qpv.1). This extension reads the Chains file from pi's agent folder,
- * <agent dir>/chains.json, and registers one virtual model per role under the "chain"
+ * (GLOSSARY.md, fac-qpv.1). This extension reads the Chains file from PI_CHAINS_FILE when it
+ * names an existing file, else from pi's agent folder, <agent dir>/chains.json, and registers
+ * one virtual model per role under the "chain"
  * provider, such as chain/pm, chain/spec-review, chain/work and chain/scout. pi records the
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
@@ -64,7 +65,7 @@
  * and whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
  * was written before triedAt existed, and counts as tried long ago.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -141,10 +142,19 @@ const failedUntil = new Map<string, number>();
 const RETRY_AFTER = 15 * 60 * 1000;
 
 /**
- * The Chains file: pi's agent folder, PI_CODING_AGENT_DIR when set and ~/.pi/agent otherwise.
+ * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
+ * PI_CODING_AGENT_DIR when set and ~/.pi/agent otherwise. A PI_CHAINS_FILE that names no
+ * file falls through to the agent folder, so a pane before its first copy still runs on the
+ * Mac-wide Chains; any other problem with the PI_CHAINS_FILE file is reported with that
+ * path and registers nothing from the agent folder.
  */
-const chainsPath = (): string =>
-	join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "chains.json");
+const chainsPath = (): string => {
+	const override = process.env.PI_CHAINS_FILE;
+
+	if (override && existsSync(override)) {return override;}
+
+	return join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "chains.json");
+};
 
 /** The Mac's used-up account marks: one file for every pi session, whatever its agent folder. */
 const accountsPath = (): string =>
