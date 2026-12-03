@@ -193,6 +193,10 @@ type Options = {
 	stateHome?: string;
 	/** The agent folder this session uses, when it differs from the workspace's. */
 	agentDir?: string;
+	/** The pane Chains file's contents; when set, PI_CHAINS_FILE points at it. */
+	paneChainsFile?: string;
+	/** The explicit PI_CHAINS_FILE value; when absent, the workspace's pane file is used. "" means empty. */
+	piChainsFile?: string;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -203,6 +207,8 @@ type Workspace = {
 	chainsFile: string;
 	/** The state folder the session's XDG_STATE_HOME names, when a test sets one. */
 	stateHome?: string;
+	/** The pane Chains file PI_CHAINS_FILE points at, when a test sets one. */
+	paneChainsFile?: string;
 	runs: number;
 };
 
@@ -263,6 +269,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
 
+	if (options.paneChainsFile !== undefined) {
+		workspace.paneChainsFile = join(dir, "pane-chains.json");
+		writeFileSync(workspace.paneChainsFile, options.paneChainsFile);
+	}
+
 	if (options.accounts || options.seatTurns !== undefined) {
 		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns);
 	}
@@ -302,6 +313,11 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 
 	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
 	else {env.PI_CODING_AGENT_DIR = agentDir;}
+
+	const paneFile = options.piChainsFile ?? workspace.paneChainsFile;
+
+	if (paneFile !== undefined) {env.PI_CHAINS_FILE = paneFile;}
+	else {delete env.PI_CHAINS_FILE;}
 
 	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
 	else {delete env.XDG_STATE_HOME;}
@@ -437,6 +453,73 @@ test("a session with no PI_CODING_AGENT_DIR reads the Chains file from ~/.pi/age
 	});
 
 	assertReached(run, [["test", "beta", "max"]]);
+});
+
+test("a session with PI_CHAINS_FILE pointing at an existing file runs on that file's roles", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		paneChainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+	});
+
+	assertReached(run, [["test", "beta", "max"]]);
+});
+
+test("a session with PI_CHAINS_FILE naming no file runs on the agent folder's Chains", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], {
+			piChainsFile: join(workspace.dir, "pane-chains.json"),
+		});
+
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with an empty PI_CHAINS_FILE runs on the agent folder's Chains", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+		piChainsFile: "",
+	});
+
+	assertReached(run, [["test", "beta", "max"]]);
+});
+
+test("invalid JSON in PI_CHAINS_FILE registers nothing from the agent folder and names that path", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+		paneChainsFile: "{ not json",
+	});
+
+	try {
+		const listed = runPiIn(workspace, ["--list-models", "chain"]);
+		assert.deepEqual(listedRoles(listed.stdout), []);
+		assert.match(listed.stderr, new RegExp(`chains: .*${workspace.paneChainsFile} is not valid JSON`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("one bad role in PI_CHAINS_FILE is reported while that file's other roles stand", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		paneChainsFile: JSON.stringify({
+			work: [{ model: "test/beta", thinking: "max" }],
+			broken: "not a Chain",
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["test", "beta", "max"]]);
+		assert.match(run.stderr, new RegExp(`chains: .*${workspace.paneChainsFile}.*"broken" is not a non-empty list`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a Chain entry that names its seats as a group runs its model on a seat, at the entry's thinking level", () => {
