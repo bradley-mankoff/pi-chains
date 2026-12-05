@@ -577,7 +577,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 		id: role,
 		// The role names the model, so the Chains file stays the one place the roles are listed.
 		name: `Chain: ${role}`,
-		thinkingLevels: [entries[0].thinking],
+		// The role offers only off: the virtual thinking level has no referent, because the router
+		// ignores it and returns the Chain entry thinking for the physical request instead.
+		thinkingLevels: ["off"],
 		route(request, ctx) {
 			const now = Date.now();
 			const marks = marksOf(readAccountsFile());
