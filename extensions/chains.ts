@@ -73,6 +73,7 @@ import type {
 	AgentBeforeSettleEventResult,
 	ExtensionAPI,
 	ExtensionContext,
+	ExtensionMode,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -314,7 +315,16 @@ const readChains = (path: string): ChainsRead => {
 // One report per process, so a broken file does not fill a Run's log on every request.
 const reported = new Set<string>();
 
-const reportOnce = (problem: string): void => {
+/**
+ * Report a problem once, unless the session runs in the TUI: a mid-session stderr write lands
+ * where the cursor is, over the input box, until the next render wipes it, while the
+ * display:true chat message already tells the TUI user. Print, json and rpc keep stderr, their
+ * only channel. A skipped TUI report is not marked, so a later session in another mode still
+ * reports it.
+ */
+const reportOnce = (problem: string, mode?: ExtensionMode): void => {
+	if (mode === "tui") {return;}
+
 	if (reported.has(problem)) {return;}
 
 	reported.add(problem);
@@ -322,12 +332,12 @@ const reportOnce = (problem: string): void => {
 };
 
 /** Read the accounts file's unparsed contents, so a write keeps any other fields in it. */
-const readAccountsFile = (): SharedFile => {
+const readAccountsFile = (mode?: ExtensionMode): SharedFile => {
 	const read = readJsonObject(accountsPath());
 
 	if (!("problem" in read)) {return read.file;}
 
-	reportOnce(`chains: ${read.problem}; treating every account as having usage`);
+	reportOnce(`chains: ${read.problem}; treating every account as having usage`, mode);
 
 	return {};
 };
@@ -391,8 +401,8 @@ const writeSharedFile = (file: SharedFile): void => {
  * Mark one account used up, keeping the other accounts and fields, and dropping expired marks. The
  * request that ran out was a try, so the mark's triedAt is now and the next retry waits RETRY_AFTER.
  */
-const markUsedUp = (account: string, resetsAt: number): void => {
-	const file = readAccountsFile();
+const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionMode): void => {
+	const file = readAccountsFile(mode);
 	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
 	const now = Date.now();
 
@@ -407,8 +417,8 @@ const markUsedUp = (account: string, resetsAt: number): void => {
 };
 
 /** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
-const clearMark = (account: string): void => {
-	const file = readAccountsFile();
+const clearMark = (account: string, mode?: ExtensionMode): void => {
+	const file = readAccountsFile(mode);
 
 	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return;}
 
@@ -422,9 +432,9 @@ const clearMark = (account: string): void => {
  * next skip the account for RETRY_AFTER. A write that fails is reported and the request still goes,
  * which costs one extra trial and never a session's work: the same trade takeTurn makes.
  */
-const claimRetry = (account: string, now: number): Claim | undefined => {
+const claimRetry = (account: string, now: number, mode?: ExtensionMode): Claim | undefined => {
 	try {
-		const file = readAccountsFile();
+		const file = readAccountsFile(mode);
 		const accounts = isObject(file.accounts) ? file.accounts : {};
 		const mark = accounts[account];
 
@@ -434,7 +444,7 @@ const claimRetry = (account: string, now: number): Claim | undefined => {
 
 		return { account, triedAt: now };
 	} catch (error) {
-		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${errorMessage(error)}`);
+		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${errorMessage(error)}`, mode);
 
 		return undefined;
 	}
@@ -451,14 +461,14 @@ const readTurn = (value: unknown): number | undefined =>
  * that start at the same instant can take the same turn, which costs a turn's evenness and
  * never a session's work.
  */
-const takeTurn = (): number => {
-	const file = readAccountsFile();
+const takeTurn = (mode?: ExtensionMode): number => {
+	const file = readAccountsFile(mode);
 	const turns = readTurn(file.seatTurns) ?? 0;
 
 	try {
 		writeSharedFile({ ...file, seatTurns: turns + 1 });
 	} catch (error) {
-		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${errorMessage(error)}`);
+		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${errorMessage(error)}`, mode);
 	}
 
 	return turns;
@@ -582,7 +592,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 		thinkingLevels: ["off"],
 		route(request, ctx) {
 			const now = Date.now();
-			const marks = marksOf(readAccountsFile());
+			const marks = marksOf(readAccountsFile(ctx.mode));
 			const claim = claimOf(request.state);
 
 			// Whether the account behind one seat may take this request: it has usage, or it is due a retry. A pi
@@ -610,7 +620,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			const seatToStart = (entry: number): number => {
 				if (entries[entry].seats.length === 1) {return 0;}
 
-				turn ??= takeTurn();
+				turn ??= takeTurn(ctx.mode);
 
 				return turn % entries[entry].seats.length;
 			};
@@ -650,7 +660,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 
 			// A due account is claimed before the request goes out, so the sessions that read the file next skip
 			// it for RETRY_AFTER.
-			const claimed = isDue(marks, account, now) ? claimRetry(account, now) : undefined;
+			const claimed = isDue(marks, account, now) ? claimRetry(account, now, ctx.mode) : undefined;
 
 			// Store the turn and the claim only when this request takes them: every later request of the session
 			// reads them back from the branch, and a request that already had them leaves the state alone.
@@ -692,7 +702,7 @@ const fallFromError = (
 	// When every seat whose account has usage already failed in this turn, the router could only
 	// send the next request back to a failed seat, so the turn ends here. Without this a Chain
 	// whose other accounts were used up retried its one live seat without end (2026-11-18).
-	const marks = marksOf(readAccountsFile());
+	const marks = marksOf(readAccountsFile(ctx.mode));
 	const now = Date.now();
 
 	const fresh = entries.some((item, entry) =>
@@ -749,9 +759,9 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 	if (!seat) {return;}
 
 	try {
-		clearMark(accountAt(entries, seat));
+		clearMark(accountAt(entries, seat), ctx.mode);
 	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`);
+		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
 	}
 };
 
@@ -761,7 +771,9 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
  * only reads ctx and files, never pi.*. Its notice reaches a TUI session as the
  * display:true chat message below, so it stays off stderr there: in the alternate
  * screen a mid-session stderr write lands where the cursor is, over the input box,
- * until the next render wipes it. Other modes keep stderr, their only channel.
+ * until the next render wipes it. Other modes keep stderr, their only channel. The
+ * file helpers take the session's mode for the same reason, so a broken shared file
+ * or a failed write is also silent mid-session in the TUI.
  */
 const onBeforeSettle = (
 	event: AgentBeforeSettleEvent,
@@ -792,7 +804,7 @@ const onBeforeSettle = (
 	const mark = resetAfter(last.errorMessage, Date.now());
 
 	try {
-		markUsedUp(account, mark);
+		markUsedUp(account, mark, ctx.mode);
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
