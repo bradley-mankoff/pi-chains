@@ -47,11 +47,12 @@ type MarkSetup = string | { resetsAt: string; triedAt?: string };
 /** The marks each request found in the shared file when it arrived, as the provider logged them. */
 type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks };
 
-/** One line of a pi session file. */
+/** One line of a pi session file. A thinking_level_change line carries the selected level beside its type. */
 type SessionLine = {
 	type: string;
 	provider?: string;
 	modelId?: string;
+	thinkingLevel?: string;
 	content?: string;
 	message?: {
 		role: string;
@@ -693,6 +694,30 @@ test("the session records the physical model that answered each request", () => 
 			thinkingLevel: answered[0].message?.thinkingLevel,
 		},
 		{ provider: "test", model: "alpha", thinkingLevel: "high" },
+	);
+});
+
+test("a session on chain/pm routes to the first entry's physical model at that entry's thinking", () => {
+	const run = runPi(["-p", "--model", "chain/pm", "say hello"]);
+	assertReached(run, [["test", "alpha", "medium"]]);
+	const answered = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "assistant");
+	assert.equal(answered.length, 1);
+	assert.equal(answered[0].message?.thinkingLevel, "medium");
+});
+
+test("the chain/pm virtual model offers only the off level for selection", () => {
+	const run = runPi(["-p", "--model", "chain/pm", "say hello"]);
+
+	assert.ok(run.requests.length > 0, "the session sent no request");
+
+	const selected = run.session
+		.filter((entry) => entry.type === "thinking_level_change")
+		.map((entry) => entry.thinkingLevel);
+
+	assert.deepEqual(
+		selected.filter((level) => level !== "off"),
+		[],
+		`the virtual selection names a level with no referent: ${selected.join(", ")}`,
 	);
 });
 
