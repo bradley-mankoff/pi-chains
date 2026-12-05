@@ -22,8 +22,9 @@
  * its limit. When a request fails because the account has run out, this extension marks that
  * account used up in ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by
  * every pi session on the Mac, with the reset time the provider's message gives or twenty minutes
- * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). It then continues the session from agent_before_settle, so the next
- * request goes to the next seat or the next entry of the Chain; an expired mark is ignored.
+ * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
+ * It then continues the session from agent_before_settle, so the next request goes to the next
+ * seat or the next entry of the Chain; an expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time.
  *

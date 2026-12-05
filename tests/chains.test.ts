@@ -809,8 +809,7 @@ test("a usage-limit message that names no reset time marks the account for 20 mi
 	// Bead pi-chains-c9r: codex-arivan was marked for the one-hour default at 20:20 UTC and answered
 	// again from 20:40 UTC, so the mark outlived the outage by 40 minutes. Twenty minutes expires
 	// with the observed recovery instead; the 15-minute retry (pi-chains-1tg) still probes sooner.
-	const minutes = (Date.parse(run.accounts[limit.account]) - Date.now()) / 60_000;
-	assert.ok(minutes > 15 && minutes < 25, `the reset is ${minutes.toFixed(1)} minutes away, not about 20 minutes`);
+	assertReset(run.accounts[limit.account], { kind: "minutes", minutes: 20 });
 });
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
