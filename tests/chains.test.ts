@@ -795,6 +795,19 @@ for (const limit of recordedLimits) {
 	});
 }
 
+test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
+	const limit = limitFor("codex-a");
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until`));
+	const recorded = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(recorded.length, 1);
+});
+
 test("a used-up account is marked in ~/.local/state/pi-chains/accounts.json when XDG_STATE_HOME is unset", () => {
 	const limit = limitFor("codex-a");
 
@@ -825,6 +838,22 @@ test("a session marks the account in the state folder XDG_STATE_HOME names", () 
 		runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const marks = join(workspace.dir, "state", "pi-chains", "accounts.json");
 		assert.deepEqual(Object.keys(readAccounts(marks)), [limit.account]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a broken accounts file is reported on stderr in print mode, and the session treats every account as having usage", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
+	});
+
+	try {
+		mkdirSync(dirname(accountsPath(workspace)), { recursive: true });
+		writeFileSync(accountsPath(workspace), "{ not json");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.match(run.stderr, /chains: .*treating every account as having usage/);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
