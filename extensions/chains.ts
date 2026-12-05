@@ -21,8 +21,8 @@
  * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one login share
  * its limit. When a request fails because the account has run out, this extension marks that
  * account used up in ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by
- * every pi session on the Mac, with the reset time the provider's message gives or one hour
- * when it gives none. It then continues the session from agent_before_settle, so the next
+ * every pi session on the Mac, with the reset time the provider's message gives or twenty minutes
+ * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). It then continues the session from agent_before_settle, so the next
  * request goes to the next seat or the next entry of the Chain; an expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time.
@@ -123,7 +123,12 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
-const HOUR = 60 * 60 * 1000;
+/**
+ * How far ahead an account is marked when its usage-limit message names no reset time. Twenty minutes:
+ * Bead pi-chains-c9r saw a Codex seat marked for the one-hour default answer again 20 minutes later,
+ * so an hour outlived the outage by 40 minutes. The 15-minute retry (RETRY_AFTER) still probes sooner.
+ */
+const DEFAULT_RESET = 20 * 60 * 1000;
 
 /**
  * How long a seat that failed with an error other than a usage limit is skipped, in this pi process.
@@ -538,11 +543,11 @@ const zoneOf = (message: string): string => {
 	}
 };
 
-/** When usage comes back: the time the provider's message names, else one hour from now. */
+/** When usage comes back: the time the provider's message names, else DEFAULT_RESET from now. */
 const resetAfter = (message: string, now: number): number => {
 	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
 
-	if (!clock) {return now + HOUR;}
+	if (!clock) {return now + DEFAULT_RESET;}
 
 	const timeZone = zoneOf(message);
 	const today = zoneParts(new Date(now), timeZone);

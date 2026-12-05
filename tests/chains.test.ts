@@ -71,7 +71,7 @@ type RecordedLimit = {
 	model: string;
 	fallback: { account: string; model: string };
 	message: string;
-	reset: { kind: "one-hour" } | { kind: "clock"; hour: number; minute: number; timeZone: string };
+	reset: { kind: "minutes"; minutes: number } | { kind: "clock"; hour: number; minute: number; timeZone: string };
 	source: string;
 };
 
@@ -83,7 +83,7 @@ const isJsonObject = (value: unknown): value is object =>
 const isRecordedReset = (value: unknown): value is RecordedLimit["reset"] => {
 	if (!isJsonObject(value) || !("kind" in value)) {return false;}
 
-	if (value.kind === "one-hour") {return true;}
+	if (value.kind === "minutes") {return "minutes" in value && typeof value.minutes === "number";}
 
 	if (value.kind !== "clock") {return false;}
 
@@ -413,14 +413,17 @@ const assertReached = (run: PiOutput, expected: Array<[string, string, string | 
 	);
 };
 
-/** The marks the provider's message names, or one hour from now when it names none. */
+/** The marks the provider's message names, or a short default when it names none (pi-chains-c9r). */
 const assertReset = (iso: string, reset: RecordedLimit["reset"]): void => {
 	const at = Date.parse(iso);
 	assert.ok(Number.isFinite(at), `${iso} is not a time`);
 
-	if (reset.kind === "one-hour") {
+	if (reset.kind === "minutes") {
 		const minutes = (at - Date.now()) / 60_000;
-		assert.ok(minutes > 55 && minutes < 65, `the reset in ${iso} is ${minutes.toFixed(1)} minutes away, not about an hour`);
+		assert.ok(
+			minutes > reset.minutes - 5 && minutes < reset.minutes + 5,
+			`the reset in ${iso} is ${minutes.toFixed(1)} minutes away, not about ${reset.minutes} minutes`,
+		);
 
 		return;
 	}
@@ -794,6 +797,21 @@ for (const limit of recordedLimits) {
 		assert.match(recorded[0].content ?? "", new RegExp(`${limit.account} .*used up`));
 	});
 }
+
+test("a usage-limit message that names no reset time marks the account for 20 minutes, not an hour (pi-chains-c9r)", () => {
+	const limit = limitFor("codex-a");
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	// Bead pi-chains-c9r: codex-arivan was marked for the one-hour default at 20:20 UTC and answered
+	// again from 20:40 UTC, so the mark outlived the outage by 40 minutes. Twenty minutes expires
+	// with the observed recovery instead; the 15-minute retry (pi-chains-1tg) still probes sooner.
+	const minutes = (Date.parse(run.accounts[limit.account]) - Date.now()) / 60_000;
+	assert.ok(minutes > 15 && minutes < 25, `the reset is ${minutes.toFixed(1)} minutes away, not about 20 minutes`);
+});
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
 	const limit = limitFor("codex-a");
