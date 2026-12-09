@@ -248,6 +248,14 @@ const sessionFiles = (dir: string): Array<string> =>
 				.map((entry) => join(entry.parentPath, entry.name))
 		: [];
 
+/** The session file a workspace's first run left, so a test can resume that session with its next message. */
+const firstSessionFile = (workspace: Workspace): string => {
+	const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
+	assert.ok(session, "the first session left no session file to resume");
+
+	return session;
+};
+
 /** Whether a parsed JSON line holds an object the caller reads as its record type: the logs hold one object a line. */
 const isRecordObject = <T extends object>(value: unknown): value is T => isJsonObject(value);
 
@@ -1252,8 +1260,7 @@ test("a session that fell to a lower entry climbs back to the top entry on the p
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [["opencode-go", "flash", "max"]]);
-		const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
-		assert.ok(session, "the first session left no session file to resume");
+		const session = firstSessionFile(workspace);
 		writeAccounts(accountsPath(workspace), {});
 		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
 		assertReached(second, [["codex-a", "terra", "high"]]);
@@ -1276,8 +1283,7 @@ test("a session that fell to a lower entry climbs to a top entry whose retry pro
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [["opencode-go", "flash", "max"]]);
-		const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
-		assert.ok(session, "the first session left no session file to resume");
+		const session = firstSessionFile(workspace);
 		writeAccounts(accountsPath(workspace), { "codex-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
 		const startedAt = Date.now();
 		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
@@ -1303,8 +1309,7 @@ test("a session that fell to a lower entry stays on the seat that answered last 
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [["opencode-go", "flash", "max"]]);
-		const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
-		assert.ok(session, "the first session left no session file to resume");
+		const session = firstSessionFile(workspace);
 		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
 		assertReached(second, [["opencode-go", "flash", "max"]]);
 	} finally {
@@ -1323,8 +1328,7 @@ test("in a seat group, a user message never moves the session to the group's oth
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(first, [["codex-b", "terra", "high"]]);
-		const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
-		assert.ok(session, "the first session left no session file to resume");
+		const session = firstSessionFile(workspace);
 		writeAccounts(accountsPath(workspace), {});
 		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
 		assertReached(second, [["codex-b", "terra", "high"]]);

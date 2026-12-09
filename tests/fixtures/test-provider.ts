@@ -50,15 +50,18 @@ const failures: Record<string, Failure> = (() => {
 	}
 })();
 
-/** The marks in the Mac's shared accounts file as this request finds them. */
-const sharedAccounts = (): Record<string, unknown> => {
+/** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
+const readSharedFile = (): { accounts?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return (JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> }).accounts ?? {};
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
 };
+
+/** The marks in the Mac's shared accounts file as this request finds them. */
+const sharedAccounts = (): Record<string, unknown> => readSharedFile().accounts ?? {};
 
 /** The messages a request carries, as pi's provider hands them over. */
 type RequestContext = { messages: { role: string; content: unknown }[] };
@@ -155,14 +158,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		execute: async () => {
 			// The account named to gain usage while this tool runs loses its mark, as a reset or an
 			// upgrade made it usable again.
-			const clears = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
+			const accountToClear = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
 
-			if (clears && accountsFile) {
+			if (accountToClear && accountsFile) {
 				try {
-					const file = JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
+					const file = readSharedFile();
 
-					if (file.accounts && file.accounts[clears] !== undefined) {
-						delete file.accounts[clears];
+					if (file.accounts && file.accounts[accountToClear] !== undefined) {
+						delete file.accounts[accountToClear];
 						writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
 					}
 				} catch {

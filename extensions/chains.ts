@@ -14,7 +14,8 @@
  * cache for one request costs less than running on the fallback model for the rest of a long session.
  * Any other request in the turn — a continuation after a tool result, a retry, or a direct request —
  * stays on the seat that answered last while its account has usage, so a session keeps its prompt cache
- * and never changes model mid-turn. An entry names one model on one account, "provider/model", or one model on a group of seats
+ * and never changes model mid-turn. An entry names one model on one account, "provider/model", or one
+ * model on a group of seats
  * (GLOSSARY.md, `Seat`), written with "seats": when a session's seat runs out it moves to
  * the same model on the next seat of the group, and only when every seat is used up does it
  * move down the Chain. A new session starts on the seat its turn names; the turns are
@@ -634,6 +635,10 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 				return turn % entries[entry].seats.length;
 			};
 
+			// One entry's seats in the order a session tries them from a starting seat: that seat first, then round the entry.
+			const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
+				entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
+
 			// On a new message from the person, climb back to the highest entry above the one that
 			// answered last whose account may take the request. A cold cache for that one request costs
 			// less than running on the fallback for the rest of a long session. The climb only ever
@@ -644,21 +649,10 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 
 			if (request.reason === "user" && previous) {
 				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
-					const seats = entries[entry].seats;
-					const usable = seats.map((_, seat) => hasUsage({ entry, seat }) && !cooling({ entry, seat }));
+					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
+					if (!entries[entry].seats.some((_, seat) => hasUsage({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-					if (!usable.some(Boolean)) {continue;}
-
-					const from = seatToStart(entry);
-
-					for (let j = 0; j < seats.length; j++) {
-						const seat = (from + j) % seats.length;
-
-						if (usable[seat]) {
-							chosen = { entry, seat };
-							break;
-						}
-					}
+					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => hasUsage(at) && !cooling(at));
 				}
 			}
 
@@ -675,9 +669,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 					const entry = (first + i) % entries.length;
 					const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
 
-					for (let j = 0; j < entries[entry].seats.length; j++) {
-						order.push({ entry, seat: (from + j) % entries[entry].seats.length });
-					}
+					order.push(...seatsFrom(entry, from));
 				}
 
 				chosen = order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
