@@ -20,8 +20,11 @@
  * A user message that says "probe" makes the model call the probe tool, and the request that follows the
  * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
  * another request, which is the continuation pi routes after each tool call.
+ *
+ * CHAINS_TEST_PROBE_CLEARS_ACCOUNT names an account whose mark the probe tool removes when it runs, so a
+ * test can see an account gain usage again while a turn is running its tool.
  */
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	createAssistantMessageEventStream,
@@ -149,7 +152,26 @@ export default function testProvider(pi: ExtensionAPI): void {
 		label: "Probe",
 		description: "Returns a fixed word, so a test can see a turn continue after a tool call.",
 		parameters: { type: "object", properties: {} },
-		execute: async () => ({ content: [{ type: "text", text: "probed" }], details: {} }),
+		execute: async () => {
+			// The account named to gain usage while this tool runs loses its mark, as a reset or an
+			// upgrade made it usable again.
+			const clears = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
+
+			if (clears && accountsFile) {
+				try {
+					const file = JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
+
+					if (file.accounts && file.accounts[clears] !== undefined) {
+						delete file.accounts[clears];
+						writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
+					}
+				} catch {
+					// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
+				}
+			}
+
+			return { content: [{ type: "text", text: "probed" }], details: {} };
+		},
 	});
 
 	// One provider per account, so a mark on one account cannot hide another's models. The
