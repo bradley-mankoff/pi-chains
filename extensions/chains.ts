@@ -9,9 +9,13 @@
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
  *
- * A request goes to the first entry whose account has usage left, and stays on the seat
- * that answered last while its account has usage, so a session keeps its prompt cache. An
- * entry names one model on one account, "provider/model", or one model on a group of seats
+ * A request goes to the first entry whose account has usage left. A new message from the person goes
+ * back to the highest entry with usage, even when the session fell to a lower entry earlier: a cold
+ * cache for one request costs less than running on the fallback model for the rest of a long session.
+ * Any other request in the turn — a continuation after a tool result, a retry, or a direct request —
+ * stays on the seat that answered last while its account has usage, so a session keeps its prompt cache
+ * and never changes model mid-turn. An entry names one model on one account, "provider/model", or one
+ * model on a group of seats
  * (GLOSSARY.md, `Seat`), written with "seats": when a session's seat runs out it moves to
  * the same model on the next seat of the group, and only when every seat is used up does it
  * move down the Chain. A new session starts on the seat its turn names; the turns are
@@ -631,10 +635,31 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 				return turn % entries[entry].seats.length;
 			};
 
+			// One entry's seats in the order a session tries them from a starting seat: that seat first, then round the entry.
+			const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
+				entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
+
+			// On a new message from the person, climb back to the highest entry above the one that
+			// answered last whose account may take the request. A cold cache for that one request costs
+			// less than running on the fallback for the rest of a long session. The climb only ever
+			// moves to a lower entry index, so moving between seats of the same entry never counts as
+			// climbing, and a session already on the highest entry with usage stays where it is. Within
+			// the entry climbed to, the seat is the session's turn, as for a fresh entry.
+			let chosen: SeatRef | undefined;
+
+			if (request.reason === "user" && previous) {
+				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
+					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
+					if (!entries[entry].seats.some((_, seat) => hasUsage({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+
+					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => hasUsage(at) && !cooling(at));
+				}
+			}
+
 			// Stay on the seat that answered last while its account has usage: switching costs the
 			// prompt cache. Once it runs out, try the entry's other seats, which keep the same
 			// model, then the Chain's later entries, then round the Chain again in case a mark expired.
-			let chosen = previous && hasUsage(previous) && !cooling(previous) ? previous : undefined;
+			chosen ??= previous && hasUsage(previous) && !cooling(previous) ? previous : undefined;
 
 			if (chosen === undefined) {
 				const order: Array<SeatRef> = [];
@@ -644,9 +669,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 					const entry = (first + i) % entries.length;
 					const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
 
-					for (let j = 0; j < entries[entry].seats.length; j++) {
-						order.push({ entry, seat: (from + j) % entries[entry].seats.length });
-					}
+					order.push(...seatsFrom(entry, from));
 				}
 
 				chosen = order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);

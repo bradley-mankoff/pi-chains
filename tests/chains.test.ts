@@ -198,6 +198,8 @@ type Options = {
 	paneChainsFile?: string;
 	/** The explicit PI_CHAINS_FILE value; when absent, the workspace's pane file is used. "" means empty. */
 	piChainsFile?: string;
+	/** The account whose mark the test provider's probe tool removes when it runs, as though its usage came back mid-turn. */
+	probeClearsAccount?: string;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -210,6 +212,8 @@ type Workspace = {
 	stateHome?: string;
 	/** The pane Chains file PI_CHAINS_FILE points at, when a test sets one. */
 	paneChainsFile?: string;
+	/** The account the probe tool clears when it runs, when a test sets one. */
+	probeClearsAccount?: string;
 	runs: number;
 };
 
@@ -244,6 +248,14 @@ const sessionFiles = (dir: string): Array<string> =>
 				.map((entry) => join(entry.parentPath, entry.name))
 		: [];
 
+/** The session file a workspace's first run left, so a test can resume that session with its next message. */
+const firstSessionFile = (workspace: Workspace): string => {
+	const session = sessionFiles(join(workspace.agentDir, "sessions"))[0];
+	assert.ok(session, "the first session left no session file to resume");
+
+	return session;
+};
+
 /** Whether a parsed JSON line holds an object the caller reads as its record type: the logs hold one object a line. */
 const isRecordObject = <T extends object>(value: unknown): value is T => isJsonObject(value);
 
@@ -266,7 +278,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
 	const stateHome = options.stateHome ? join(dir, options.stateHome) : undefined;
-	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0 };
+	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0, probeClearsAccount: options.probeClearsAccount };
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
 
@@ -322,6 +334,9 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 
 	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
 	else {delete env.XDG_STATE_HOME;}
+
+	if (workspace.probeClearsAccount) {env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT = workspace.probeClearsAccount;}
+	else {delete env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;}
 
 	const result = spawnSync("pi", ["-ns", ...extensions, ...args], {
 		cwd: workspace.dir,
@@ -1229,4 +1244,128 @@ test("a used-up account is skipped for every model on it, not only the model tha
 		["codex-b", "sol", "high"],
 	]);
 	assert.deepEqual(Object.keys(run.accounts), ["codex-a"]);
+});
+
+test("a session that fell to a lower entry climbs back to the top entry on the person's next message when its mark is removed", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		const session = firstSessionFile(workspace);
+		writeAccounts(accountsPath(workspace), {});
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(second, [["codex-a", "terra", "high"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that fell to a lower entry climbs to a top entry whose retry probe is due on the person's next message, and claims the probe", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		const session = firstSessionFile(workspace);
+		writeAccounts(accountsPath(workspace), { "codex-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
+		const startedAt = Date.now();
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(second, [["codex-a", "terra", "high"]]);
+		const claimed = Date.parse(second.requests[0].accounts["codex-a"]?.triedAt ?? "");
+		assert.ok(claimed >= startedAt, `the account's triedAt was not claimed before its request: ${claimed}`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that fell to a lower entry stays on the seat that answered last while the top entry is still used up and its retry probe is not due", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		const session = firstSessionFile(workspace);
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(second, [["opencode-go", "flash", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("in a seat group, a user message never moves the session to the group's other seat when its own seat still has usage", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [seatsEntry("terra", SEATS), { model: "opencode-go/flash", thinking: "max" }],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(first, [["codex-b", "terra", "high"]]);
+		const session = firstSessionFile(workspace);
+		writeAccounts(accountsPath(workspace), {});
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(second, [["codex-b", "terra", "high"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a continuation request after a tool result stays on the seat that answered last even when a higher entry has usage again", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		probeClearsAccount: "codex-a",
+	});
+
+	try {
+		const run = runPiIn(workspace, [
+			"-p",
+			"--model",
+			"chain/work",
+			"say hello",
+			"call the probe tool, then say hello",
+		]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.ok(run.requests[1].accounts["codex-a"], "the top entry was still used up when the probe turn began");
+		assert.equal(run.requests[2].accounts["codex-a"], undefined, "the top entry had usage again by the continuation");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
