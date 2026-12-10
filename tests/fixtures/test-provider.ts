@@ -31,6 +31,10 @@
  * CHAINS_TEST_PROBE_CLEARS_ACCOUNT names an account whose mark the probe tool removes when it runs, so a
  * test can see an account gain usage again while a turn is running its tool.
  *
+ * CHAINS_TEST_INPUT_CLEARS_PLANNED names a login whose planned mark the provider removes from the shared
+ * file at each new message, so a test can see the mark cleared (by another session's reading, or by the
+ * reset passing) between one turn settling and the person's next message arriving.
+ *
  * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
  * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
  *
@@ -81,10 +85,10 @@ const responseHeaders: Record<string, HeaderSpec> = (() => {
 })();
 
 /** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
-const readSharedFile = (): { accounts?: Record<string, unknown> } => {
+const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
@@ -164,6 +168,26 @@ const headersFor = (requested: Model<Api>, attempt: number): Record<string, stri
 };
 
 export default function testProvider(pi: ExtensionAPI): void {
+	// At each new message, remove the named login's planned mark from the shared file, as another
+	// session's lower reading or the passing of the reset would while this session sits idle. The
+	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
+	pi.on("input", () => {
+		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
+
+		if (accountToClear && accountsFile) {
+			try {
+				const file = readSharedFile();
+
+				if (file.planned && file.planned[accountToClear] !== undefined) {
+					delete file.planned[accountToClear];
+					writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
+				}
+			} catch {
+				// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
+			}
+		}
+	});
+
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
 		appendFileSync(
 			log,

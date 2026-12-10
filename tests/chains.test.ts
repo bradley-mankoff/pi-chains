@@ -234,6 +234,8 @@ type Options = {
 	piChainsFile?: string;
 	/** The account whose mark the test provider's probe tool removes when it runs, as though its usage came back mid-turn. */
 	probeClearsAccount?: string;
+	/** The login whose planned mark the test provider removes from the shared file at each new message, as though another session's reading or the reset itself cleared it while this session sat idle. */
+	inputClearsPlannedAccount?: string;
 	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
 	routingLog?: string;
 	/** The headers the test provider reports with each response, by "provider/model"; a list gives one set per response. */
@@ -260,6 +262,8 @@ type Workspace = {
 	paneChainsFile?: string;
 	/** The account the probe tool clears when it runs, when a test sets one. */
 	probeClearsAccount?: string;
+	/** The login whose planned mark the test provider clears at each new message, when a test sets one. */
+	inputClearsPlannedAccount?: string;
 	/** The prompt-cache read the test provider reports, when a test sets one. */
 	cacheRead?: number;
 	/** How long the probe tool waits, when a test sets one. */
@@ -349,7 +353,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
 	const stateHome = options.stateHome ? join(dir, options.stateHome) : undefined;
-	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0, probeClearsAccount: options.probeClearsAccount, cacheRead: options.cacheRead, probeDelayMs: options.probeDelayMs };
+	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0, probeClearsAccount: options.probeClearsAccount, inputClearsPlannedAccount: options.inputClearsPlannedAccount, cacheRead: options.cacheRead, probeDelayMs: options.probeDelayMs };
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
 
@@ -425,6 +429,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.probeClearsAccount) {env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT = workspace.probeClearsAccount;}
 	else {delete env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;}
+
+	if (workspace.inputClearsPlannedAccount) {env.CHAINS_TEST_INPUT_CLEARS_PLANNED = workspace.inputClearsPlannedAccount;}
+	else {delete env.CHAINS_TEST_INPUT_CLEARS_PLANNED;}
 
 	if (workspace.cacheRead !== undefined) {env.CHAINS_TEST_CACHE_READ = String(workspace.cacheRead);}
 	else {delete env.CHAINS_TEST_CACHE_READ;}
@@ -2309,6 +2316,33 @@ test("a planned move leaves one note naming the login, its 5-hour reading and wh
 		assert.deepEqual(moves[0].to, { account: "opencode-go", model: "flash" });
 		assert.equal(moves[0].role, "work");
 		assert.ok(Math.abs((moves[0].utilization ?? -1) - 95) < 0.01, `the planned-move line's reading is ${moves[0].utilization}, not 95`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the planned mark is cleared between the settled turn and the person's next message, the session stays on that login and leaves no planned-move note or log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		// Only the first answer reports 95 percent; the second reports no headers, so the cleared
+		// mark is not set again by the answer that follows.
+		headers: { "claude-bridge/opus": [claudeFiveHour(0.95, plannedResetSeconds())] },
+		// The provider removes the login's planned mark from the shared file when the person's next
+		// message arrives, as another session's lower reading or the passing reset would while this
+		// session sat idle after its settled turn.
+		inputClearsPlannedAccount: "claude-bridge",
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		// The cleared login may take the request again, so the next message stays on it; no move
+		// happened, so no note describes one and no planned-move line is written.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 0, JSON.stringify(readRoutingLog(workspace)));
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

@@ -1720,20 +1720,35 @@ const onInput = async (
  * reading and the seat or entry the session continues on, marked as a notice and not a new task.
  * Runs the move was not prepared for — a custom-message run, or a session with no planned move —
  * are left alone.
+ *
+ * The pending move is worked out again here, not only trusted from when the last turn settled or
+ * the input event prepared it: the person's next message may arrive hours later, after the login's
+ * reset has passed or another session's reading has cleared the planned mark, after the destination
+ * has used up its usage, or after the person has switched the session to a model outside the Chain.
+ * In each of those cases there is no move to describe, so no note is left and no line is written;
+ * the router has already kept the message on the seat it could take. When a move is still owed,
+ * the note and line name the fresh destination, keeping only whether the session compacted.
  */
 const onBeforeAgentStart = (
 	event: BeforeAgentStartEvent,
 	ctx: ExtensionContext,
+	registered: Chains,
 	pending: PendingPlannedMoves,
 ): BeforeAgentStartEventResult | undefined => {
 	if (event.messageType !== "user") {return undefined;}
 
 	const key = sessionIdOf(ctx) ?? "";
-	const move = pending.get(key);
+	const prepared = pending.get(key);
 
-	if (!move) {return undefined;}
+	if (!prepared) {return undefined;}
 
 	pending.delete(key);
+
+	const fresh = plannedMoveFor(ctx, registered);
+
+	if (!fresh) {return undefined;}
+
+	const move: PlannedMove = { ...fresh, compacted: prepared.compacted };
 
 	const reading = move.utilization !== undefined ? ` has reached ${Math.round(move.utilization)}% of its 5-hour window` : " is past its 5-hour move threshold";
 
@@ -1848,6 +1863,6 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
 	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
-	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, pendingMoves));
+	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => pendingMoves.delete(sessionIdOf(ctx) ?? ""));
 }
