@@ -42,10 +42,14 @@
  * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
  * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
- * window is the one whose length is 300 minutes, never the one in a named position. A reading at or
- * above the login's threshold (95 percent for a login whose models use a Claude API —
- * anthropic-messages, or claude-bridge through pi-claude-bridge — 90 for one
- * whose models use the Codex API) writes a planned mark for that login into the same shared file,
+ * window is the one whose length is 300 minutes, never the one in a named position. A login's
+ * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
+ * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
+ * its provider's default otherwise: 95 percent for a login whose models use a Claude API —
+ * anthropic-messages, or claude-bridge through pi-claude-bridge — the $100/month plan, 90 for one
+ * whose models use the Codex API, the $20 to $25/month and business plans, and 95 for OpenCode Go,
+ * the $10/month plan, once its reading is wired. A reading at or above that threshold writes a
+ * planned mark for that login into the same shared file,
  * under "planned", with the reset time the reading gives; a later reading below the threshold, or
  * the reset time passing, clears it. The router treats a login with a planned mark as unable to
  * take a request while any other seat or entry of the Chain can — falling, the climb back and
@@ -106,11 +110,19 @@
  * The file is a JSON object from a role to its Chain:
  *
  *   {
+ *     "accounts": { "codex-a": 98, "claude-bridge": 97 },
  *     "pm": [
  *       { "model": "claude-bridge/claude-opus-5-5", "thinking": "medium" },
  *       { "model": "gpt-6.1-sol", "thinking": "high", "seats": ["codex-a", "codex-b"] }
  *     ]
  *   }
+ *
+ * "accounts" is reserved and is therefore never a role: it maps each login to the percent of its
+ * 5-hour window at which sessions leave it on purpose, a number from 1 to 100, for logins on
+ * bigger plans that can run closer to their limit. A login it does not name keeps its provider's
+ * default (Claude 95, Codex 90, OpenCode Go 95 once its reading is wired). An invalid value is
+ * reported like a malformed role, that login gets its default, and no role is unregistered and no
+ * session is stopped by it.
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
  * slashes; an entry with "seats" names the model alone, because every seat serves it. The
@@ -178,8 +190,11 @@ type JsonObject = { [key: string]: JsonValue };
 /** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
 type SharedFile = JsonObject;
 
-/** One read of the Chains file: the Chains by role, and the report for each malformed role. */
-type ChainsRead = { chains: Chains; errors: Array<string> };
+/** One read of the Chains file: the Chains by role, each login's move threshold from "accounts", and the report for each malformed role or accounts entry. */
+type ChainsRead = { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds };
+
+/** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
+type MoveThresholds = Record<string, number>;
 
 /** The wall clock a time zone shows at an instant, in pieces. */
 type ZoneParts = { year: number; month: number; day: number; hour: number; minute: number; second: number };
@@ -275,13 +290,14 @@ const RETRY_AFTER = 15 * 60 * 1000;
  * leave it on purpose. Built-in Anthropic models use anthropic-messages; a login through
  * pi-claude-bridge uses claude-bridge, because the bridge registers its models under that API
  * name and rebuilds the Anthropic rate-limit headers itself. Both report the same unified
- * 5h-utilization and 5h-reset headers, so both take the Claude threshold.
+ * 5h-utilization and 5h-reset headers, so both take the Claude threshold: 95 percent, the default
+ * for the $100/month plan, unless the Chains file's "accounts" names the login's own threshold.
  */
 const ANTHROPIC_API = "anthropic-messages";
 const CLAUDE_BRIDGE_API = "claude-bridge";
 const CLAUDE_MOVE_THRESHOLD = 95;
 
-/** The API a Codex login's models use, and its 5-hour move threshold in percent. */
+/** The API a Codex login's models use, and its default 5-hour move threshold in percent: 90, for the $20 to $25/month and business plans, unless "accounts" names the login's own. */
 const CODEX_API = "openai-codex-responses";
 const CODEX_MOVE_THRESHOLD = 90;
 
@@ -451,12 +467,34 @@ const readJsonObject = (path: string): { file: JsonObject } | { problem: string 
 const readChains = (path: string): ChainsRead => {
 	const read = readJsonObject(path);
 
-	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`] };}
+	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`], moveThresholds: {} };}
 
 	const chains: Chains = {};
+	const moveThresholds: MoveThresholds = {};
 	const errors: Array<string> = [];
 
 	for (const [role, value] of Object.entries(read.file)) {
+		// "accounts" is reserved for the logins' move thresholds, so it is never a role: a bad
+		// entry is reported like a malformed role, that login keeps its provider's default, and
+		// every role still registers.
+		if (role === "accounts") {
+			if (!isObject(value)) {
+				errors.push(`chains: ${path} "accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100`);
+				continue;
+			}
+
+			for (const [login, threshold] of Object.entries(value)) {
+				if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
+					errors.push(`chains: ${path} "accounts" gives "${login}" the threshold ${JSON.stringify(threshold)}; a move threshold is a number from 1 to 100`);
+					continue;
+				}
+
+				moveThresholds[login] = threshold;
+			}
+
+			continue;
+		}
+
 		// One bad role does not take the other Chains with it.
 		const chain = readChain(role, value);
 
@@ -468,7 +506,7 @@ const readChains = (path: string): ChainsRead => {
 		chains[role] = chain.entries;
 	}
 
-	return { chains, errors };
+	return { chains, errors, moveThresholds };
 };
 
 // One report per process, so a broken file does not fill a Run's log on every request.
@@ -861,13 +899,20 @@ const headerReset = (headers: Record<string, string>, name: string, now: number)
 /**
  * The 5-hour reading in one provider answer, for the login the router sent the request to, or
  * undefined when the answer reports no 5-hour window for that login's API. The API decides which
- * headers mean what and which threshold applies, never the login's name: Claude logins speak a
+ * headers mean what and which provider's default threshold applies, never the login's name — the
+ * login's own entry under "accounts" overrides its provider's default: Claude logins speak a
  * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report
  * utilization as a fraction, Codex logins the Codex API and report each
  * window as a percent with its length, of which the 5-hour window is the 300-minute one in either
  * slot. Other windows in the same answer are not read.
  */
-const fiveHourReading = (api: string, rawHeaders: Record<string, string>, now: number): FiveHourReading | undefined => {
+const fiveHourReading = (
+	api: string,
+	account: string,
+	moveThresholds: MoveThresholds,
+	rawHeaders: Record<string, string>,
+	now: number,
+): FiveHourReading | undefined => {
 	const headers: Record<string, string> = {};
 
 	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
@@ -881,7 +926,7 @@ const fiveHourReading = (api: string, rawHeaders: Record<string, string>, now: n
 			// The unified utilization is a fraction spent; a value past 1 is already a percent.
 			percent: utilization > 1 ? utilization : utilization * 100,
 			resetsAt: headerReset(headers, "anthropic-ratelimit-unified-5h-reset", now),
-			threshold: CLAUDE_MOVE_THRESHOLD,
+			threshold: moveThresholds[account] ?? CLAUDE_MOVE_THRESHOLD,
 		};
 	}
 
@@ -893,7 +938,7 @@ const fiveHourReading = (api: string, rawHeaders: Record<string, string>, now: n
 
 			if (percent === undefined) {return undefined;}
 
-			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: CODEX_MOVE_THRESHOLD };
+			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: moveThresholds[account] ?? CODEX_MOVE_THRESHOLD };
 		}
 	}
 
@@ -1340,6 +1385,7 @@ const onProviderResponse = (
 	event: { headers: Record<string, string> },
 	ctx: ExtensionContext,
 	lastRouted: LastRoutedHolder,
+	moveThresholds: MoveThresholds,
 ): void => {
 	const model = ctx.model;
 
@@ -1349,7 +1395,7 @@ const onProviderResponse = (
 
 	if (!routedRequest || routedRequest.role !== model.id) {return;}
 
-	const reading = fiveHourReading(routedRequest.api, event.headers, Date.now());
+	const reading = fiveHourReading(routedRequest.api, routedRequest.account, moveThresholds, event.headers, Date.now());
 
 	if (!reading) {return;}
 
@@ -1856,7 +1902,7 @@ const onBeforeSettle = (
 
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
-	const { chains, errors } = readChains(path);
+	const { chains, errors, moveThresholds } = readChains(path);
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
 
@@ -1866,7 +1912,7 @@ export default function chains(pi: ExtensionAPI): void {
 
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
-	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
+	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, moveThresholds));
 	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
 	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
 	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
