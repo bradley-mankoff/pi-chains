@@ -22,12 +22,21 @@
  * registers its models with that API, not anthropic-messages) and a Codex login's the
  * openai-codex-responses API, as on a real Mac; every other provider here uses a test API of its own.
  *
- * A user message that says "probe" makes the model call the probe tool, and the request that follows the
- * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
+ * A user message that says "probe" makes the model call the probe tool, unless a tool result has
+ * already followed it, and the request that follows the tool's result answers in text. The last user
+ * message with "probe" is the prompt, even when a notice the extension leaves after it is nearer the
+ * end of the context. So a test can see one turn that makes a request, runs a tool, and makes
  * another request, which is the continuation pi routes after each tool call.
  *
  * CHAINS_TEST_PROBE_CLEARS_ACCOUNT names an account whose mark the probe tool removes when it runs, so a
  * test can see an account gain usage again while a turn is running its tool.
+ *
+ * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
+ * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
+ *
+ * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
+ * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
+ * the session is still active, which print mode would otherwise exit past.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -89,8 +98,12 @@ type RequestContext = { messages: { role: string; content: unknown }[] };
 
 /** A turn asks for the probe tool when its user message says "probe" and no tool result has come back yet. */
 const asksForProbe = (context: RequestContext): boolean => {
-	const last = context.messages.at(-1);
-	return last?.role === "user" && JSON.stringify(last.content).includes("probe");
+	const messages = context.messages;
+	const promptAt = messages.findLastIndex((message) => message.role === "user" && JSON.stringify(message.content).includes("probe"));
+
+	if (promptAt < 0) {return false;}
+
+	return !messages.slice(promptAt + 1).some((message) => message.role === "toolResult");
 };
 
 /** How many requests each model has had in this process, so a transient failure can pass. */
@@ -109,24 +122,28 @@ const model = (id: string, thinkingLevelMap: Record<string, string | null> = { m
 	maxTokens: 4096,
 });
 
-const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): AssistantMessage => ({
+const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): AssistantMessage => {
+	const cacheRead = Number(process.env.CHAINS_TEST_CACHE_READ ?? 0) || 0;
+
+	return {
 	role: "assistant",
 	content: [],
 	api: requested.api,
 	provider: requested.provider,
 	model: requested.id,
 	usage: {
-		input: 1,
+		input: 1 + cacheRead,
 		output: 1,
-		cacheRead: 0,
+		cacheRead,
 		cacheWrite: 0,
-		totalTokens: 2,
+		totalTokens: 2 + cacheRead,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	},
 	stopReason: "stop",
 	timestamp: Date.now(),
 	...rest,
-});
+	};
+};
 
 /** The message a model fails with on this attempt, if any. */
 const failureFor = (requested: Model<Api>, attempt: number): string | undefined => {
@@ -195,6 +212,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		description: "Returns a fixed word, so a test can see a turn continue after a tool call.",
 		parameters: { type: "object", properties: {} },
 		execute: async () => {
+			const delayMs = Number(process.env.CHAINS_TEST_PROBE_DELAY_MS ?? 0) || 0;
+
+			if (delayMs > 0) {await new Promise((resolve) => setTimeout(resolve, delayMs));}
+
 			// The account named to gain usage while this tool runs loses its mark, as a reset or an
 			// upgrade made it usable again.
 			const accountToClear = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
