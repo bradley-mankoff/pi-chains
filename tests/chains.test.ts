@@ -38,8 +38,8 @@ type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: s
 /** One JSON object from a file the test reads or writes. */
 type JsonObject = { [key: string]: JsonValue };
 
-/** The shared file's marks and turn count, as an earlier session left them for the next session to read. */
-type AccountsBody = { seatTurns?: number; accounts: SharedMarks };
+/** The shared file's marks, planned marks and turn count, as an earlier session left them for the next session to read. */
+type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Record<string, PlannedMark> };
 
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
@@ -186,6 +186,8 @@ type PiOutput = {
 	accounts: Record<string, string>;
 	/** The same marks with the time each account was last tried, as the shared file holds them after the session. */
 	marks: SharedMarks;
+	/** The Mac's planned marks, from the shared file, by login to reset time and reading. */
+	plannedMarks: Record<string, PlannedMark>;
 };
 
 type Options = {
@@ -217,6 +219,10 @@ type Options = {
 	probeClearsAccount?: string;
 	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
 	routingLog?: string;
+	/** The headers the test provider reports with each response, by "provider/model"; a list gives one set per response. */
+	headers?: Record<string, { headers: Record<string, string> } | Array<{ headers: Record<string, string> }>>;
+	/** Planned marks to put in the shared file before the session starts. */
+	plannedAccounts?: Record<string, PlannedMark>;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -242,6 +248,9 @@ const accountsPath = (workspace: Workspace): string =>
 const routingPath = (workspace: Workspace): string =>
 	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "routing.jsonl");
 
+/** One planned mark's time and reading, as the shared file holds them. */
+type PlannedMark = { resetsAt: string; utilization?: number };
+
 /** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
 const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
 
@@ -249,17 +258,21 @@ const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLin
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
 	typeof setup === "string" ? { resetsAt: setup, triedAt: new Date().toISOString() } : setup;
 
-const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number): void => {
+const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number, planned?: Record<string, PlannedMark>): void => {
 	mkdirSync(dirname(path), { recursive: true });
 
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
 
 	let body: AccountsBody;
 
-	if (seatTurns === undefined) {
+	if (seatTurns === undefined && planned === undefined) {
 		body = { accounts: marks };
 	} else {
-		body = { seatTurns, accounts: marks };
+		body = { accounts: marks };
+
+		if (seatTurns !== undefined) {body.seatTurns = seatTurns;}
+
+		if (planned !== undefined) {body.planned = planned;}
 	}
 
 	writeFileSync(path, JSON.stringify(body));
@@ -311,8 +324,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeFileSync(workspace.paneChainsFile, options.paneChainsFile);
 	}
 
-	if (options.accounts || options.seatTurns !== undefined) {
-		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns);
+	if (options.accounts || options.seatTurns !== undefined || options.plannedAccounts) {
+		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns, options.plannedAccounts);
 	}
 
 	if (options.routingLog !== undefined) {
@@ -321,6 +334,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	}
 
 	if (options.failures) {writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));}
+
+	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
 
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
 
@@ -355,6 +370,7 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		PI_TELEMETRY: "0",
 		CHAINS_TEST_LOG: requestLog,
 		CHAINS_TEST_FAILURES: join(workspace.dir, "failures.json"),
+		CHAINS_TEST_HEADERS: join(workspace.dir, "headers.json"),
 	};
 
 	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
@@ -388,6 +404,7 @@ const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number |
 		session,
 		accounts: readAccounts(accountsPath(workspace)),
 		marks: readMarks(accountsPath(workspace)),
+		plannedMarks: readPlannedMarks(accountsPath(workspace)),
 	};
 };
 
@@ -523,6 +540,27 @@ const readMarks = (path: string): SharedMarks => {
 			const fresh: [string, SharedMarks[string]] = [account, { resetsAt: mark.resetsAt }];
 
 			return [fresh];
+		}),
+	);
+};
+
+/** The Mac's planned marks in the shared file, as written: each login's reset time and reading. */
+const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
+	if (!existsSync(path)) {return {};}
+
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	if (!isJsonObject(parsed) || !("planned" in parsed) || !isJsonObject(parsed.planned)) {return {};}
+
+	return Object.fromEntries(
+		Object.entries(parsed.planned).flatMap(([account, mark]): Array<[string, PlannedMark]> => {
+			if (!isJsonObject(mark) || !("resetsAt" in mark) || typeof mark.resetsAt !== "string") {return [];}
+
+			const planned: PlannedMark = { resetsAt: mark.resetsAt };
+
+			if ("utilization" in mark && typeof mark.utilization === "number") {planned.utilization = mark.utilization;}
+
+			return [[account, planned]];
 		}),
 	);
 };
@@ -1739,4 +1777,258 @@ test("a TUI session writes the routing log and nothing to stderr", async () => {
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+/** The reset time a planned test's headers name, two hours out, in epoch seconds as the providers send it. */
+const plannedResetSeconds = (): number => Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+/** A Claude login's 5-hour headers: utilization as a fraction, and its reset time. */
+const claudeFiveHour = (utilization: number, resetSeconds: number) => ({
+	headers: {
+		"anthropic-ratelimit-unified-5h-utilization": String(utilization),
+		"anthropic-ratelimit-unified-5h-reset": String(resetSeconds),
+	},
+});
+
+/** A Codex login's headers for one window, in the slot named, as a percent with its length and reset. */
+const codexWindow = (slot: string, usedPercent: number, windowMinutes: number, resetSeconds: number) => ({
+	headers: {
+		[`x-codex-${slot}-used-percent`]: String(usedPercent),
+		[`x-codex-${slot}-window-minutes`]: String(windowMinutes),
+		[`x-codex-${slot}-reset-at`]: String(resetSeconds),
+	},
+});
+
+const claudeChain = JSON.stringify({
+	work: [
+		{ model: "claude-bridge/opus", thinking: "high" },
+		{ model: "opencode-go/flash", thinking: "max" },
+	],
+});
+
+test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, and the continuation in the same turn goes to the next entry", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, resetSeconds) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+		assert.ok(
+			Math.abs(Date.parse(run.plannedMarks["claude-bridge"].resetsAt) - resetSeconds * 1000) < 1000,
+			`the planned mark's reset ${run.plannedMarks["claude-bridge"].resetsAt} is not the header's reset time`,
+		);
+		const sets = readRoutingLog(workspace).filter((line) => line.event === "planned_mark_set");
+		assert.equal(sets.length, 1);
+		assert.deepEqual(sets[0].from, { account: "claude-bridge", model: "opus" });
+		assert.equal(sets[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 94 percent of its 5-hour window writes no planned mark, and the session stays on that login", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.94, plannedResetSeconds()) },
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
+test("a Codex answer at 90 percent of its 300-minute window writes a planned mark, and the next request goes to the next entry", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	// The 300-minute window sits in secondary behind a weekly window in primary, so choosing
+	// by position instead of by length would read the weekly window and miss the move.
+	const headers = {
+		headers: {
+			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("secondary", 90, 300, resetSeconds).headers,
+		},
+	};
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": headers },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+		assert.ok(
+			Math.abs(Date.parse(run.plannedMarks["codex-a"].resetsAt) - resetSeconds * 1000) < 1000,
+			`the planned mark's reset ${run.plannedMarks["codex-a"].resetsAt} is not the header's reset time`,
+		);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned mark on one seat of a group moves the session to the same model on the next seat", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: JSON.stringify({
+			work: [seatsEntry("terra", SEATS), { model: "opencode-go/flash", thinking: "max" }],
+		}),
+		headers: { "codex-a/terra": codexWindow("primary", 92, 300, plannedResetSeconds()) },
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-b", "terra", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+});
+
+test("a Codex answer carrying only a weekly window in primary at 95 percent writes no planned mark", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": codexWindow("primary", 95, 10_080, plannedResetSeconds()) },
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
+test("a second session on a login with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.97, plannedResetSeconds()) },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(first, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(Object.keys(first.plannedMarks), ["claude-bridge"]);
+		const session = firstSessionFile(workspace);
+		// A new session on the same Mac has no reading of its own, but sees the planned mark.
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(second, [["opencode-go", "flash", "max"]]);
+		// The first session, now on the fallback, does not climb back onto the marked login
+		// on a new message from the person.
+		const resumed = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(resumed, [["opencode-go", "flash", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when no other seat or entry may take the request, the session keeps using a login with a planned mark and does not fail", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.99, plannedResetSeconds()) },
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+});
+
+test("a later reading below the threshold from that login clears its planned mark, and setting and clearing each write one routing line", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
+		headers: {
+			"claude-bridge/opus": [claudeFiveHour(0.96, resetSeconds), claudeFiveHour(0.1, resetSeconds)],
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "planned_mark_set").length, 1, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "planned_mark_cleared").length, 1, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned mark whose reset time has passed is cleared, writes one planned_mark_cleared line, and the login may take the request again", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		plannedAccounts: { "claude-bridge": { resetsAt: new Date(Date.now() - 60_000).toISOString(), utilization: 99 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
+		const cleared = readRoutingLog(workspace).filter((line) => line.event === "planned_mark_cleared");
+		assert.equal(cleared.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(cleared[0].from, { account: "claude-bridge", model: "opus" });
+		assert.equal(cleared[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned mark never gets a retry probe", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		plannedAccounts: { "claude-bridge": { resetsAt: inAnHour(), utilization: 99 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "retry_probe").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a used-up mark on a login wins over a planned one: with nowhere else to go, the session fails as used up instead of using the login", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
+		accounts: { "claude-bridge": inAnHour() },
+		plannedAccounts: { "claude-bridge": { resetsAt: inAnHour(), utilization: 99 } },
+		expectFailure: true,
+	});
+
+	assert.deepEqual(run.requests, []);
+	assert.notEqual(run.status, 0);
+	assert.match(run.stderr, /chain\/work is used up/);
 });
