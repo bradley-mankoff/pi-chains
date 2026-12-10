@@ -2359,3 +2359,132 @@ test("when the planned mark is cleared between the settled turn and the person's
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 });
+
+test('with "accounts": { "codex-a": 98 } in the Chains file, a Codex reading of 95 percent on codex-a writes no planned mark, and 98 percent does', () => {
+	const chainsFile = JSON.stringify({
+		accounts: { "codex-a": 98 },
+		work: [
+			{ model: "codex-a/terra", thinking: "high" },
+			{ model: "opencode-go/flash", thinking: "max" },
+		],
+	});
+
+	const at95 = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile,
+		headers: { "codex-a/terra": codexWindow("primary", 95, 300, plannedResetSeconds()) },
+	});
+
+	assertReached(at95, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+	]);
+	assert.deepEqual(at95.plannedMarks, {});
+
+	const at98 = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile,
+		headers: { "codex-a/terra": codexWindow("primary", 98, 300, plannedResetSeconds()) },
+	});
+
+	assertReached(at98, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(Object.keys(at98.plannedMarks), ["codex-a"]);
+});
+
+test("a Claude login not listed under \"accounts\" keeps its provider's default: 95 percent", () => {
+	const claude = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			accounts: { "codex-a": 98 },
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	assertReached(claude, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(Object.keys(claude.plannedMarks), ["claude-bridge"]);
+});
+
+test("a Codex login not listed under \"accounts\" keeps its provider's default: 90 percent", () => {
+	const codex = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			accounts: { "codex-a": 98 },
+			work: [
+				{ model: "codex-b/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-b/terra": codexWindow("primary", 90, 300, plannedResetSeconds()) },
+	});
+
+	assertReached(codex, [
+		["codex-b", "terra", "high"],
+		["codex-b", "terra", "high"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(Object.keys(codex.plannedMarks), ["codex-b"]);
+});
+
+test("\"accounts\" is not registered as a role: chain/accounts is not a selectable model", () => {
+	const run = runPi(["--list-models", "chain"], {
+		chainsFile: JSON.stringify({
+			accounts: { "codex-a": 98 },
+			work: [{ model: "test/alpha", thinking: "high" }],
+		}),
+	});
+
+	assert.deepEqual(listedRoles(run.stdout).sort(), ["work"]);
+});
+
+test("an invalid \"accounts\" value is reported like a malformed role, that login gets its default, and every role still registers", () => {
+	for (const invalid of [0, 101, "98"]) {
+		const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+			chainsFile: JSON.stringify({
+				accounts: { "codex-a": invalid },
+				work: [
+					{ model: "codex-a/terra", thinking: "high" },
+					{ model: "opencode-go/flash", thinking: "max" },
+				],
+			}),
+			headers: { "codex-a/terra": codexWindow("primary", 90, 300, plannedResetSeconds()) },
+		});
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.match(run.stderr, /chains: .*"accounts" gives "codex-a" the threshold .*; a move threshold is a number from 1 to 100/, JSON.stringify(invalid));
+		// At 90 percent the default applies: the invalid value never took effect.
+		assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"], JSON.stringify(invalid));
+	}
+});
+
+test("a non-object \"accounts\" is reported like a malformed role, and every role still registers on the defaults", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			accounts: ["codex-a"],
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": codexWindow("primary", 90, 300, plannedResetSeconds()) },
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.match(run.stderr, /chains: .*"accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100/);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+});
