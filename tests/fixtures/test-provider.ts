@@ -41,6 +41,13 @@
  * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
  * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
  * the session is still active, which print mode would otherwise exit past.
+ *
+ * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
+ * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
+ * answer a rolling 5-hour reading without the extension spending a real request on the service:
+ * this file stands in for that service at the edge, answering only that URL and passing every
+ * other fetch through. Without the file the service answers 404, as it does for a key it does not
+ * cover, so an answer carries no reading.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -132,6 +139,35 @@ const asksForProbe = (context: RequestContext): boolean => {
 /** How many requests each model has had in this process, so a transient failure can pass. */
 const attempts = new Map<string, number>();
 
+/**
+ * Stand in for OpenCode Go's usage service: the one URL the extension fetches beside a response,
+ * answered from CHAINS_TEST_OPENCODE_GO_USAGE when a test names one and 404 otherwise. Every other
+ * fetch goes to the real one untouched.
+ */
+const realFetch = globalThis.fetch;
+
+globalThis.fetch = (input: unknown, init?: unknown) => {
+	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
+
+	if (!url.includes("opencode.ai") || !url.includes("/inference/go/v1/usage")) {
+		return realFetch(input as never, init as never);
+	}
+
+	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+
+	if (path) {
+		try {
+			return Promise.resolve(
+				new Response(readFileSync(path, "utf8"), { status: 200, headers: { "content-type": "application/json" } }),
+			);
+		} catch {
+			// An unreadable usage file answers as the service does for a key it does not cover.
+		}
+	}
+
+	return Promise.resolve(new Response("{}", { status: 404, headers: { "content-type": "application/json" } }));
+};
+
 const model = (id: string, thinkingLevelMap: Record<string, string | null> = { max: "max" }) => ({
 	id,
 	name: id[0].toUpperCase() + id.slice(1),
@@ -213,9 +249,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		const headers = headersFor(requested, attempt);
 		const stream = createAssistantMessageEventStream();
 		queueMicrotask(async () => {
-			if (Object.keys(headers).length > 0) {
-				await options?.onResponse?.({ status: 200, headers }, requested);
-			}
+			// Every answer reports its response, headers or not, as a real provider does, so pi's
+			// after_provider_response event fires for each one; an answer with no headers carries
+			// no header reading.
+			await options?.onResponse?.({ status: 200, headers }, requested);
 			if (errorMessage !== undefined) {
 				stream.push({ type: "error", reason: "error", error: message(requested, { stopReason: "error", errorMessage }) });
 				return;

@@ -42,13 +42,24 @@
  * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
  * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
- * window is the one whose length is 300 minutes, never the one in a named position. A login's
+ * window is the one whose length is 300 minutes, never the one in a named position. OpenCode Go
+ * reports no usage in its response headers, and the opencode.allowance field each of its responses
+ * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
+ * rolling percent and no reset time, so it cannot say how much of the 5-hour window is spent across
+ * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
+ * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
+ * monthly ones — so an OpenCode Go answer fetches that service once, with the login's own key,
+ * and only its rolling meter is read. The fetch is the one extra request this reading costs: the
+ * service is the only source that gives the rolling percent. A login is an OpenCode Go login by
+ * the provider its models come from, never by its name or its API, since its models speak several
+ * APIs. An answer with no reading — no key, a failed fetch, no rolling meter — changes nothing
+ * and reports nothing, as an answer with no usage headers does for Claude and Codex. A login's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
  * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
  * its provider's default otherwise: 95 percent for a login whose models use a Claude API —
  * anthropic-messages, or claude-bridge through pi-claude-bridge — the $100/month plan, 90 for one
  * whose models use the Codex API, the $20 to $25/month and business plans, and 95 for OpenCode Go,
- * the $10/month plan, once its reading is wired. A reading at or above that threshold writes a
+ * the $10/month plan. A reading at or above that threshold writes a
  * planned mark for that login into the same shared file,
  * under "planned", with the reset time the reading gives; a later reading below the threshold, or
  * the reset time passing, clears it. The router treats a login with a planned mark as unable to
@@ -120,8 +131,8 @@
  * "accounts" is reserved and is therefore never a role: it maps each login to the percent of its
  * 5-hour window at which sessions leave it on purpose, a number from 1 to 100, for logins on
  * bigger plans that can run closer to their limit. A login it does not name keeps its provider's
- * default (Claude 95, Codex 90, OpenCode Go 95 once its reading is wired). An invalid value is
- * reported like a malformed role, that login gets its default, and no role is unregistered and no
+ * default (Claude 95, Codex 90, OpenCode Go 95). An invalid value is reported like a malformed
+ * role, that login gets its default, and no role is unregistered and no
  * session is stopped by it.
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
@@ -206,7 +217,7 @@ type Claim = { account: string; triedAt: number };
 type RouterState = { turn?: number; claim?: Claim };
 
 /** The request the router last sent: its role, login, model and the API that login's models use. */
-type RoutedRequest = { role: string; account: string; model: string; api: string };
+type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
@@ -300,6 +311,21 @@ const CLAUDE_MOVE_THRESHOLD = 95;
 /** The API a Codex login's models use, and its default 5-hour move threshold in percent: 90, for the $20 to $25/month and business plans, unless "accounts" names the login's own. */
 const CODEX_API = "openai-codex-responses";
 const CODEX_MOVE_THRESHOLD = 90;
+
+/**
+ * The provider an OpenCode Go login's models come from, and OpenCode Go's default 5-hour move
+ * threshold in percent: 95, for the $10/month plan, unless "accounts" names the login's own.
+ * The provider decides, never the login's name or the API its models use, since OpenCode Go
+ * models speak several APIs.
+ */
+const OPENCODE_GO_PROVIDER = "opencode-go";
+const OPENCODE_GO_MOVE_THRESHOLD = 95;
+
+/**
+ * OpenCode Go's usage service: the only source that publishes its rolling 5-hour percent spent
+ * and reset time across every session on every Mac, beside the weekly and monthly meters.
+ */
+const OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 
 /** The reported length of the 5-hour window, in minutes, by which Codex names it. */
 const FIVE_HOUR_WINDOW_MINUTES = 300;
@@ -1253,8 +1279,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 				);
 			}
 
-			// The login this request goes to, so its answer's 5-hour reading can be attributed to it.
-			lastRouted.current = { role, account, model: entry.model, api: model.api };
+			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
+			// and the provider its models come from, which is how an OpenCode Go login is known.
+			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider };
 
 			// A climb back to a higher entry on a new message from the person, where this route chose to go.
 			if (climbFrom) {
@@ -1377,6 +1404,78 @@ const fallFromError = (
 };
 
 /**
+ * When a usage meter resets, from the value the service sends for it: epoch seconds (or epoch
+ * milliseconds, or an ISO date string), else one window from the reading.
+ */
+const meterReset = (value: unknown, now: number): number => {
+	if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+		return value > 10_000_000_000 ? Math.round(value) : Math.round(value * 1000);
+	}
+
+	if (typeof value === "string" && value.trim() !== "") {
+		const number = Number(value);
+
+		if (Number.isFinite(number) && number > 0) {
+			return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);
+		}
+
+		const parsed = Date.parse(value);
+
+		if (Number.isFinite(parsed)) {return parsed;}
+	}
+
+	return now + FIVE_HOUR_MS;
+};
+
+/**
+ * An OpenCode Go login's rolling 5-hour reading, fetched from its usage service with the login's
+ * own key: only the rolling meter is read, never the weekly or monthly one beside it. Undefined
+ * when the service gives no reading — no key for the login, a failed or refused fetch, or no
+ * rolling percent in the answer — and a missing reading changes nothing and reports nothing, as
+ * an answer with no usage headers does for Claude and Codex.
+ */
+const openCodeGoFiveHourReading = async (
+	ctx: ExtensionContext,
+	routedRequest: RoutedRequest,
+	moveThresholds: MoveThresholds,
+	now: number,
+): Promise<FiveHourReading | undefined> => {
+	try {
+		const apiKey = await ctx.modelRegistry.getApiKeyForProvider(routedRequest.provider);
+
+		if (!apiKey) {return undefined;}
+
+		const response = await fetch(OPENCODE_GO_USAGE_URL, { headers: { Authorization: `Bearer ${apiKey}` } });
+
+		if (!response.ok) {return undefined;}
+
+		const payload: unknown = await response.json();
+
+		if (!isObject(payload)) {return undefined;}
+
+		const { usage } = payload;
+
+		if (!isObject(usage)) {return undefined;}
+
+		const { rolling } = usage;
+
+		if (!isObject(rolling)) {return undefined;}
+
+		const { percent, resetsAt } = rolling;
+
+		if (typeof percent !== "number" || !Number.isFinite(percent)) {return undefined;}
+
+		return {
+			percent,
+			resetsAt: meterReset(resetsAt, now),
+			threshold: moveThresholds[routedRequest.account] ?? OPENCODE_GO_MOVE_THRESHOLD,
+		};
+	} catch {
+		return undefined;
+	}
+};
+
+/**
  * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
  * At or above the login's threshold it writes the login's planned mark, so every session's next
  * request leaves the login; below it, it clears the mark. A planned mark is never touched by a
@@ -1384,12 +1483,12 @@ const fallFromError = (
  * its threshold answered successfully by definition. Setting and clearing each write one routing
  * line. A failed write is reported once and never thrown into the response being read.
  */
-const onProviderResponse = (
-	event: { headers: Record<string, string> },
+const onProviderResponse = async (
+	event: { status: number; headers: Record<string, string> },
 	ctx: ExtensionContext,
 	lastRouted: LastRoutedHolder,
 	moveThresholds: MoveThresholds,
-): void => {
+): Promise<void> => {
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return;}
@@ -1398,7 +1497,16 @@ const onProviderResponse = (
 
 	if (!routedRequest || routedRequest.role !== model.id) {return;}
 
-	const reading = fiveHourReading(routedRequest.api, routedRequest.account, moveThresholds, event.headers, Date.now());
+	const now = Date.now();
+	let reading: FiveHourReading | undefined;
+
+	// An OpenCode Go login is known by the provider its models come from, and its reading comes
+	// from its usage service on a successful answer, never from headers its models' APIs report.
+	if (routedRequest.provider === OPENCODE_GO_PROVIDER) {
+		reading = event.status >= 200 && event.status < 300 ? await openCodeGoFiveHourReading(ctx, routedRequest, moveThresholds, now) : undefined;
+	} else {
+		reading = fiveHourReading(routedRequest.api, routedRequest.account, moveThresholds, event.headers, now);
+	}
 
 	if (!reading) {return;}
 
