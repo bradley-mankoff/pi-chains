@@ -59,12 +59,14 @@ type RoutingLine = {
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
 	resetsAt?: string;
+	utilization?: number;
 };
 
 /** One line of a pi session file. A thinking_level_change line carries the selected level beside its type. */
 type SessionLine = {
 	type: string;
 	id?: string;
+	summary?: string;
 	provider?: string;
 	modelId?: string;
 	thinkingLevel?: string;
@@ -1816,7 +1818,9 @@ test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, 
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		// The second request to the same login is the planned-move compaction summary request.
 		assertReached(run, [
+			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
@@ -1871,7 +1875,9 @@ test("a Codex answer at 90 percent of its 300-minute window writes a planned mar
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		// The second request to the same login is the planned-move compaction summary request.
 		assertReached(run, [
+			["codex-a", "terra", "high"],
 			["codex-a", "terra", "high"],
 			["opencode-go", "flash", "max"],
 		]);
@@ -1893,7 +1899,9 @@ test("a planned mark on one seat of a group moves the session to the same model 
 		headers: { "codex-a/terra": codexWindow("primary", 92, 300, plannedResetSeconds()) },
 	});
 
+	// The middle request to the first seat is the planned-move compaction summary request.
 	assertReached(run, [
+		["codex-a", "terra", "high"],
 		["codex-a", "terra", "high"],
 		["codex-b", "terra", "high"],
 	]);
@@ -1926,8 +1934,12 @@ test("a second session on a login with a planned mark moves on its next request 
 
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		// The planned move after "say hello" asks the same login for its compaction summary,
+		// then continues that turn on the next entry before "say goodbye" is answered there.
 		assertReached(first, [
 			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
 			["opencode-go", "flash", "max"],
 		]);
 		assert.deepEqual(Object.keys(first.plannedMarks), ["claude-bridge"]);
@@ -2031,4 +2043,137 @@ test("a used-up mark on a login wins over a planned one: with nowhere else to go
 	assert.deepEqual(run.requests, []);
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /chain\/work is used up/);
+});
+
+test("a session whose login gets a planned mark compacts once on the model that answered last, before the next request goes to the next entry, and the turn carries on without a new message", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		// The middle request to the same login is the compaction summary request, made by the
+		// model that answered last before the session moves to the next entry.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.ok((compactions[0].summary ?? "").length > 0, "the compaction entry carries no summary");
+
+		const compactionIndex = run.session.indexOf(compactions[0]);
+
+		const answeredByNext = run.session.findIndex(
+			(entry) => entry.type === "message" && entry.message?.role === "assistant" && entry.message?.provider === "opencode-go",
+		);
+
+		assert.ok(answeredByNext > compactionIndex, "the next entry answered before the compaction");
+
+		assert.match(run.stdout, /answered by flash/);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("the planned compaction happens at the pause inside a tool-call turn, before the request that follows the tool result", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		const types = run.session.map((entry) => entry.type);
+		const compactionIndex = types.indexOf("compaction");
+		assert.ok(compactionIndex > 0, `no compaction entry in the session: ${types.join(",")}`);
+
+		const toolResultIndex = run.session.findIndex(
+			(entry) => entry.type === "message" && entry.message?.role === "toolResult",
+		);
+
+		assert.ok(toolResultIndex >= 0 && compactionIndex > toolResultIndex, "the compaction did not happen after the tool result, inside the turn");
+
+		const following = run.session.findIndex(
+			(entry, index) => index > compactionIndex && entry.type === "message" && entry.message?.role === "assistant",
+		);
+
+		assert.ok(following > compactionIndex, "no assistant answered after the compaction in the same turn");
+
+		assert.equal(run.session[following].message?.provider, "opencode-go");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the compaction summary request fails, the session still moves to the next entry without compacting", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		// The first request to the login answers and sets the planned mark; the compaction
+		// summary request to it is the second one, and it fails.
+		failures: { "claude-bridge/opus": { message: "provider overloaded: the server is busy", after: 1, times: 1 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(run.stdout, /answered by flash/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with nowhere else to go neither compacts nor leaves a planned-move note or log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.99, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0);
+		assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0);
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned move leaves one note naming the login, its 5-hour reading and where it continues, and writes one planned-move line to the shared log", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		const notes = run.session.filter((entry) => entry.type === "custom_message");
+		assert.equal(notes.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(notes[0].content ?? "", /claude-bridge/);
+		assert.match(notes[0].content ?? "", /95%/);
+		assert.match(notes[0].content ?? "", /opencode-go\/flash/);
+		assert.match(notes[0].content ?? "", /not a new task/);
+		const moves = readRoutingLog(workspace).filter((line) => line.event === "planned_move");
+		assert.equal(moves.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(moves[0].from, { account: "claude-bridge", model: "opus" });
+		assert.deepEqual(moves[0].to, { account: "opencode-go", model: "flash" });
+		assert.equal(moves[0].role, "work");
+		assert.ok(Math.abs((moves[0].utilization ?? -1) - 95) < 0.01, `the planned-move line's reading is ${moves[0].utilization}, not 95`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
