@@ -1,6 +1,6 @@
 """Drive one pi TUI session in a real terminal, for the Chains tests.
 
-   _usage_: python3 tui-driver.py <prompt> <answered-by> <pi args...>
+Usage: python3 tui-driver.py <prompt> <answered-by> <pi args...>
 
 Forks pi under a pseudo-terminal, types the prompt once pi's footer shows the
 editor is ready, and stops pi once the answering text is on screen. Everything

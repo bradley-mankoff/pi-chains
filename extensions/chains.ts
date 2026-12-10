@@ -141,10 +141,19 @@ type RouterState = { turn?: number; claim?: Claim };
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, or a retry probe. */
+type RoutingEventKind =
+	| "climb_back"
+	| "fall_after_error"
+	| "fall_after_usage_limit"
+	| "mark_cleared"
+	| "mark_set"
+	| "retry_probe";
+
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
 type RoutingLine = {
 	time: string;
-	event: string;
+	event: RoutingEventKind;
 	session: string | null;
 	role: string;
 	from: RoutingSeat | null;
@@ -154,7 +163,7 @@ type RoutingLine = {
 
 /** What one routing event's caller knows: the event's kind and the seats it moved between. */
 type RoutingEventDetails = {
-	event: string;
+	event: RoutingEventKind;
 	role: string;
 	ctx: ExtensionContext;
 	from: RoutingSeat | null;
@@ -182,8 +191,11 @@ const failedUntil = new Map<string, number>();
 /** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
 const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 
-/** How long a writer waits for the routing log's lock, and how old a lock must be before it is taken as abandoned. */
-const ROUTING_LOG_LOCK_MS = 10_000;
+/** How long a writer waits to take the routing log's lock before appending without it, so its line is not lost. */
+const ROUTING_LOG_LOCK_WAIT_MS = 10_000;
+
+/** How old the routing log's lock must be before a writer takes it as abandoned and removes it. */
+const ROUTING_LOG_LOCK_STALE_MS = 10_000;
 
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
@@ -654,7 +666,7 @@ const isAgedOutOfRoutingLog = (line: string, now: number): boolean => {
  * the lock is never taken in time: the caller then appends without pruning, so its line is not lost.
  */
 const acquireRoutingLogLock = (lockPath: string): boolean => {
-	const deadline = Date.now() + ROUTING_LOG_LOCK_MS;
+	const deadline = Date.now() + ROUTING_LOG_LOCK_WAIT_MS;
 
 	for (;;) {
 		try {
@@ -666,7 +678,7 @@ const acquireRoutingLogLock = (lockPath: string): boolean => {
 		}
 
 		try {
-			if (Date.now() - statSync(lockPath).mtimeMs > ROUTING_LOG_LOCK_MS) {
+			if (Date.now() - statSync(lockPath).mtimeMs > ROUTING_LOG_LOCK_STALE_MS) {
 				rmSync(lockPath, { recursive: true, force: true });
 				continue;
 			}
@@ -685,7 +697,7 @@ const acquireRoutingLogLock = (lockPath: string): boolean => {
  * The lock keeps several pi processes from losing or interleaving each other's lines while the
  * aged lines are rewritten away. A failed write is reported once and never thrown to the request.
  */
-const writeRoutingLog = (line: RoutingLine, now: number, mode?: ExtensionMode): void => {
+const writeRoutingLog = (routingLine: RoutingLine, now: number, mode?: ExtensionMode): void => {
 	const path = routingLogPath();
 
 	try {
@@ -694,7 +706,7 @@ const writeRoutingLog = (line: RoutingLine, now: number, mode?: ExtensionMode): 
 		const locked = acquireRoutingLogLock(lockPath);
 
 		try {
-			const text = `${JSON.stringify(line)}\n`;
+			const text = `${JSON.stringify(routingLine)}\n`;
 
 			if (!locked) {
 				appendFileSync(path, text);
@@ -711,7 +723,7 @@ const writeRoutingLog = (line: RoutingLine, now: number, mode?: ExtensionMode): 
 			}
 
 			const lines = existing.split("\n").filter(Boolean);
-			const kept = lines.filter((held) => !isAgedOutOfRoutingLog(held, now));
+			const kept = lines.filter((existingLine) => !isAgedOutOfRoutingLog(existingLine, now));
 
 			if (kept.length !== lines.length) {
 				const temp = `${path}.${process.pid}.tmp`;
@@ -887,7 +899,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 							to: routingSeatOf(entries, chosen),
 						};
 
-						if (usageLimit && marks[accountAt(entries, left)]) {details.resetsAt = marks[accountAt(entries, left)].resetsAt;}
+						const leftAccount = accountAt(entries, left);
+
+						if (usageLimit && marks[leftAccount]) {details.resetsAt = marks[leftAccount].resetsAt;}
 
 						logRoutingEvent(details);
 					}
@@ -1008,8 +1022,8 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 		const cleared = clearMark(accountAt(entries, seat), ctx.mode);
 
 		if (cleared) {
-			const seatSeen = routingSeatOf(entries, seat);
-			logRoutingEvent({ event: "mark_cleared", role: model.id, ctx, from: seatSeen, to: seatSeen });
+			const answeredSeat = routingSeatOf(entries, seat);
+			logRoutingEvent({ event: "mark_cleared", role: model.id, ctx, from: answeredSeat, to: answeredSeat });
 		}
 	} catch (error) {
 		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);

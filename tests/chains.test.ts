@@ -330,6 +330,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 /** How one pi process is launched: its arguments, its environment, and where its requests and session go. */
 type PiLaunch = { commandArgs: Array<string>; cwd: string; env: NodeJS.ProcessEnv; requestLog: string; agentDir: string; sessionsBefore: Set<string> };
 
+/** How one pi process is launched: the command, its working folder and environment, and where its requests and session go. */
 const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiLaunch => {
 	const requestLog = join(workspace.dir, `requests-${workspace.runs++}.jsonl`);
 	const agentDir = options.agentDir ?? workspace.agentDir;
@@ -390,6 +391,7 @@ const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number |
 	};
 };
 
+/** Run one pi process to completion in a workspace and read back what it left. */
 const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiOutput => {
 	const launch = launchPiIn(workspace, args, options);
 
@@ -407,49 +409,55 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 	return outputOfLaunch(workspace, launch, result.status, result.stdout, result.stderr);
 };
 
+/** What one spawned child printed on each stream, and how it ended. */
+type ChildOutput = { status: number | null; stdout: string; stderr: string };
+
+/**
+ * Run one spawned child to completion and collect what it prints. A child that loops
+ * never exits, so after a minute it is killed and the test fails on its output instead
+ * of hanging: the same bound the synchronous runner puts on one pi process.
+ */
+const runChildToCompletion = (child: ReturnType<typeof spawn>): Promise<ChildOutput> =>
+	new Promise<ChildOutput>((resolve, reject) => {
+		let stdout = "";
+		let stderr = "";
+
+		const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+
+		child.stdout.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString();
+		});
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString();
+		});
+
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+
+		child.on("close", (status) => {
+			clearTimeout(timer);
+			resolve({ status, stdout, stderr });
+		});
+	});
+
 /** Run pi processes at once in one workspace, so their writes to the Mac's shared files race as two sessions' do. */
 const runPiTogetherIn = (
 	workspace: Workspace,
 	parts: Array<{ args: Array<string>; options?: Options }>,
 ): Promise<Array<PiOutput>> =>
 	Promise.all(
-		parts.map(
-			({ args, options = {} }) =>
-				new Promise<PiOutput>((resolve, reject) => {
-					const launch = launchPiIn(workspace, args, options);
-					const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
-					let stdout = "";
-					let stderr = "";
+		parts.map(async ({ args, options = {} }) => {
+			const launch = launchPiIn(workspace, args, options);
+			const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
+			const { status, stdout, stderr } = await runChildToCompletion(child);
 
-						// A session that loops on a failing seat never exits; the timeout turns that into a failed test.
-					const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+			if (!options.expectFailure) {assert.equal(status, 0, stderr || stdout);}
 
-					child.stdout.on("data", (chunk: Buffer) => {
-						stdout += chunk.toString();
-					});
-
-					child.stderr.on("data", (chunk: Buffer) => {
-						stderr += chunk.toString();
-					});
-
-					child.on("error", (error) => {
-						clearTimeout(timer);
-						reject(error);
-					});
-
-					child.on("close", (status) => {
-						clearTimeout(timer);
-
-						try {
-							if (!options.expectFailure) {assert.equal(status, 0, stderr || stdout);}
-
-							resolve(outputOfLaunch(workspace, launch, status, stdout, stderr));
-						} catch (error) {
-							reject(error instanceof Error ? error : new Error(String(error)));
-						}
-					});
-				}),
-		),
+			return outputOfLaunch(workspace, launch, status, stdout, stderr);
+		}),
 	);
 
 /**
@@ -459,7 +467,7 @@ const runPiTogetherIn = (
  * complete by then. The TUI's stdout and stderr both land on the terminal, so the returned
  * stdout holds anything said on either.
  */
-const runPiTuiIn = (
+const runPiTuiIn = async (
 	workspace: Workspace,
 	args: Array<string>,
 	prompt: string,
@@ -470,41 +478,18 @@ const runPiTuiIn = (
 	const env = { ...launch.env, TERM: launch.env.TERM || "xterm-256color" };
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
 
-	return new Promise<PiOutput>((resolve, reject) => {
-		const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
-			cwd: launch.cwd,
-			env,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-
-		let output = "";
-
-		const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
-
-		child.stdout.on("data", (chunk: Buffer) => {
-			output += chunk.toString();
-		});
-
-		child.stderr.on("data", (chunk: Buffer) => {
-			output += chunk.toString();
-		});
-
-		child.on("error", (error) => {
-			clearTimeout(timer);
-			reject(error);
-		});
-
-		child.on("close", (status) => {
-			clearTimeout(timer);
-
-			try {
-				assert.equal(status, 0, `the TUI session never answered "${prompt}"; its output ended: ${output.slice(-500)}`);
-				resolve(outputOfLaunch(workspace, launch, null, output, ""));
-			} catch (error) {
-				reject(error instanceof Error ? error : new Error(String(error)));
-			}
-		});
+	const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
+		cwd: launch.cwd,
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
 	});
+
+	const { status, stdout, stderr } = await runChildToCompletion(child);
+	const output = stdout + stderr;
+
+	assert.equal(status, 0, `the TUI session never answered "${prompt}"; its output ended: ${output.slice(-500)}`);
+
+	return outputOfLaunch(workspace, launch, null, output, "");
 };
 
 /** The Mac's count of sessions that started on a seat, kept in the shared file with the marks. */
