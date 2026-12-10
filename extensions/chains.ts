@@ -279,12 +279,12 @@ type RoutingEventDetails = {
 };
 
 /**
- * What an applied 5-hour reading needs from the session that started its fetch: the mode and
- * session id, read while the handler's ctx was still live. A reading may arrive after the
- * session was disposed, when that ctx throws on any use; these plain values never do, and the
- * planned mark it writes belongs to the login, not the session, so it may still be written.
+ * The mode and session id read from a handler's ctx while it is still live, held as plain values
+ * because the ctx may be stale by the time they are used: a usage reading applied when its fetch
+ * arrives, after the session was disposed, when any use of that ctx throws. These never throw,
+ * so a late reading may still write its planned mark — it belongs to the login, not the session.
  */
-type ReadingContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
+type CapturedContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
 
 /**
  * How far ahead an account is marked when its usage-limit message names no reset time. Twenty minutes:
@@ -362,13 +362,15 @@ const openCodeGoUsageFetchedAt = new Map<string, number>();
  */
 const pendingOpenCodeGoUsageFetches = new Map<string, Set<AbortController>>();
 
-/** Abort every usage fetch in flight: the session that started them is gone. */
-const abortPendingOpenCodeGoUsageFetches = (): void => {
-	for (const controllers of pendingOpenCodeGoUsageFetches.values()) {
-		for (const controller of controllers) {controller.abort();}
-	}
+/** Abort one session's usage fetches still in flight: that session is gone, so its fetches are dropped and hold nothing open. */
+const abortPendingOpenCodeGoUsageFetches = (sessionKey: string): void => {
+	const pending = pendingOpenCodeGoUsageFetches.get(sessionKey);
 
-	pendingOpenCodeGoUsageFetches.clear();
+	pendingOpenCodeGoUsageFetches.delete(sessionKey);
+
+	if (pending === undefined) {return;}
+
+	for (const controller of pending) {controller.abort();}
 };
 
 /**
@@ -953,17 +955,16 @@ const headerNumber = (headers: Record<string, string>, name: string): number | u
 };
 
 /**
- * When a 5-hour window resets, from the header a provider sends for it: epoch seconds (or, from a
- * provider that sends them, epoch milliseconds or a date string), else one window from the reading.
+ * When a 5-hour window resets, from the value a provider sends for it — a header, for Claude and
+ * Codex, or a usage meter, for OpenCode Go: epoch seconds (or epoch milliseconds, or a date
+ * string), else one window from the reading.
  */
-const headerReset = (headers: Record<string, string>, name: string, now: number): number => {
-	const value = headers[name];
+const resetOf = (value: unknown, now: number): number => {
+	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 
-	if (value !== undefined && value.trim() !== "") {
-		const number = Number(value);
+	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
 
-		if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
-
+	if (typeof value === "string") {
 		const parsed = Date.parse(value);
 
 		if (Number.isFinite(parsed)) {return parsed;}
@@ -1004,7 +1005,7 @@ const fiveHourReading = (
 		return {
 			// The unified utilization is a fraction spent; a value past 1 is already a percent.
 			percent: utilization > 1 ? utilization : utilization * 100,
-			resetsAt: headerReset(headers, "anthropic-ratelimit-unified-5h-reset", now),
+			resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now),
 			threshold: loginThreshold ?? CLAUDE_MOVE_THRESHOLD,
 		};
 	}
@@ -1017,7 +1018,7 @@ const fiveHourReading = (
 
 			if (percent === undefined) {return undefined;}
 
-			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: loginThreshold ?? CODEX_MOVE_THRESHOLD };
+			return { percent, resetsAt: resetOf(headers[`x-codex-${slot}-reset-at`], now), threshold: loginThreshold ?? CODEX_MOVE_THRESHOLD };
 		}
 	}
 
@@ -1055,6 +1056,9 @@ const modeOf = (ctx: ExtensionContext): ExtensionContext["mode"] | undefined => 
 		return undefined;
 	}
 };
+
+/** The mode and session id a handler's ctx names, read while it is live, as plain values that stay readable after the ctx goes stale. */
+const capturedOf = (ctx: ExtensionContext): CapturedContext => ({ mode: modeOf(ctx), session: sessionIdOf(ctx) });
 
 /** Whether one routing line is older than the log keeps, by the time the line itself names. A line with no readable time is kept. */
 const isAgedOutOfRoutingLog = (line: string, now: number): boolean => {
@@ -1220,8 +1224,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 					const details: RoutingEventDetails = {
 						event: "planned_mark_cleared",
 						role,
-						mode: ctx.mode,
-						session: sessionIdOf(ctx),
+						...capturedOf(ctx),
 						from: seat,
 						to: seat,
 						resetsAt: mark.resetsAt,
@@ -1349,7 +1352,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 
 			// A climb back to a higher entry on a new message from the person, where this route chose to go.
 			if (climbFrom) {
-				logRoutingEvent({ event: "climb_back", role, mode: ctx.mode, session: sessionIdOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen) });
+				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen) });
 			}
 
 			// A continuation whose last assistant message failed is the request a fall moved to this seat:
@@ -1367,8 +1370,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 						const details: RoutingEventDetails = {
 							event: usageLimit ? "fall_after_usage_limit" : "fall_after_error",
 							role,
-							mode: ctx.mode,
-							session: sessionIdOf(ctx),
+							...capturedOf(ctx),
 							from: routingSeatOf(entries, left),
 							to: routingSeatOf(entries, chosen),
 						};
@@ -1390,8 +1392,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 				logRoutingEvent({
 					event: "retry_probe",
 					role,
-					mode: ctx.mode,
-					session: sessionIdOf(ctx),
+					...capturedOf(ctx),
 					from: previous ? routingSeatOf(entries, previous) : null,
 					to: routingSeatOf(entries, chosen),
 				});
@@ -1470,30 +1471,6 @@ const fallFromError = (
 };
 
 /**
- * When a usage meter resets, from the value the service sends for it: epoch seconds (or epoch
- * milliseconds, or an ISO date string), else one window from the reading.
- */
-const meterReset = (value: unknown, now: number): number => {
-	if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-		return value > 10_000_000_000 ? Math.round(value) : Math.round(value * 1000);
-	}
-
-	if (typeof value === "string" && value.trim() !== "") {
-		const number = Number(value);
-
-		if (Number.isFinite(number) && number > 0) {
-			return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);
-		}
-
-		const parsed = Date.parse(value);
-
-		if (Number.isFinite(parsed)) {return parsed;}
-	}
-
-	return now + FIVE_HOUR_MS;
-};
-
-/**
  * An OpenCode Go login's rolling 5-hour reading, fetched from its usage service with the login's
  * own key: only the rolling meter is read, never the weekly or monthly one beside it. Undefined
  * when the service gives no reading — no key for the login, a failed or refused fetch, or no
@@ -1501,14 +1478,13 @@ const meterReset = (value: unknown, now: number): number => {
  * an answer with no usage headers does for Claude and Codex.
  *
  * It takes only what the handler captured while its ctx was live — the key lookup already
- * started, the routed request, the login's threshold, and the fetch's abort signal — never the
- * ctx itself: the fetch may settle after the session was disposed, when any use of that ctx
- * throws pi's stale-ctx error, and that must become no reading, never an unhandled rejection.
+ * started, the login's threshold, and the fetch's abort signal — never the ctx itself: the fetch
+ * may settle after the session was disposed, when any use of that ctx throws pi's stale-ctx
+ * error, and that must become no reading, never an unhandled rejection.
  * The signal aborts the fetch at its timeout, and session shutdown aborts it sooner.
  */
 const openCodeGoFiveHourReading = async (
 	apiKeyLookup: Promise<string | undefined>,
-	routedRequest: RoutedRequest,
 	threshold: number,
 	now: number,
 	signal: AbortSignal,
@@ -1543,7 +1519,7 @@ const openCodeGoFiveHourReading = async (
 
 		return {
 			percent,
-			resetsAt: meterReset(resetsAt, now),
+			resetsAt: resetOf(resetsAt, now),
 			threshold,
 		};
 	} catch {
@@ -1565,7 +1541,7 @@ const openCodeGoFiveHourReading = async (
 const applyFiveHourReading = (
 	reading: FiveHourReading,
 	routedRequest: RoutedRequest,
-	captured: ReadingContext,
+	captured: CapturedContext,
 ): void => {
 	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
 
@@ -1616,7 +1592,7 @@ const onProviderResponse = (
 	const now = Date.now();
 	// Captured while this ctx is live, for the reading this answer starts: an OpenCode Go
 	// reading is applied whenever its fetch arrives, when this ctx may be stale.
-	const captured: ReadingContext = { mode: modeOf(ctx), session: sessionIdOf(ctx) };
+	const captured: CapturedContext = capturedOf(ctx);
 	const routed = { ...routedRequest };
 
 	// An OpenCode Go login is known by its models' base URL, and its reading comes only from its
@@ -1654,7 +1630,7 @@ const onProviderResponse = (
 
 		const threshold = moveThresholds[routed.account] ?? OPENCODE_GO_MOVE_THRESHOLD;
 
-		void openCodeGoFiveHourReading(apiKeyLookup, routed, threshold, now, controller.signal)
+		void openCodeGoFiveHourReading(apiKeyLookup, threshold, now, controller.signal)
 			.then((reading) => {
 				// A fetch aborted by session shutdown drops its reading, even if a stand-in
 				// service answers anyway: the next answer fetches again after the interval.
@@ -1711,7 +1687,7 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 
 		if (cleared) {
 			const answeredSeat = routingSeatOf(entries, seat);
-			logRoutingEvent({ event: "mark_cleared", role: model.id, mode: ctx.mode, session: sessionIdOf(ctx), from: answeredSeat, to: answeredSeat });
+			logRoutingEvent({ event: "mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
 		}
 	} catch (error) {
 		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
@@ -2077,8 +2053,7 @@ const onBeforeAgentStart = (
 	const details: RoutingEventDetails = {
 		event: "planned_move",
 		role: move.role,
-		mode: ctx.mode,
-		session: sessionIdOf(ctx),
+		...capturedOf(ctx),
 		from: move.from,
 		to: move.to,
 		resetsAt: move.resetsAt,
@@ -2146,7 +2121,7 @@ const onBeforeSettle = (
 		return undefined;
 	}
 
-	logRoutingEvent({ event: "mark_set", role: model.id, mode: ctx.mode, session: sessionIdOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt: mark });
+	logRoutingEvent({ event: "mark_set", role: model.id, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt: mark });
 
 	const resetsAt = new Date(mark).toISOString();
 
@@ -2184,10 +2159,12 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
 	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => {
-		pendingMoves.delete(sessionIdOf(ctx) ?? "");
-		// Abort every usage fetch still in flight: a print-mode run ends here, and a fetch that
+		const sessionKey = sessionIdOf(ctx) ?? "";
+
+		pendingMoves.delete(sessionKey);
+		// Abort this session's usage fetches still in flight: a print-mode run ends here, and a fetch that
 		// outlived its session would hold the process open until its timeout (and then apply its
 		// reading through a stale ctx). Aborted, its reading is dropped and the run exits at once.
-		abortPendingOpenCodeGoUsageFetches();
+		abortPendingOpenCodeGoUsageFetches(sessionKey);
 	});
 }

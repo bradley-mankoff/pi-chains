@@ -153,6 +153,39 @@ const attempts = new Map<string, number>();
  */
 const realFetch = globalThis.fetch;
 
+/** The usage service's answer from CHAINS_TEST_OPENCODE_GO_USAGE, or 404 as it gives a key it does not cover. */
+const usageResponse = (): Response => {
+	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+
+	if (path) {
+		try {
+			return new Response(readFileSync(path, "utf8"), { status: 200, headers: { "content-type": "application/json" } });
+		} catch {
+			// An unreadable usage file answers as the service does for a key it does not cover.
+		}
+	}
+
+	return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
+};
+
+/**
+ * A usage answer after a delay, on a timer that is not unref'd — as a socket in flight is not,
+ * it holds a print-mode process open until the fetch's abort signal ends it first. Settling is
+ * only the timer or the abort, so a session waiting on it is visibly delayed and one that aborts
+ * it on shutdown finishes at once.
+ */
+const delayedUsageResponse = (delayMs: number, init: unknown, respond: () => Response): Promise<Response> => {
+	const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+
+	return new Promise<Response>((resolve, reject) => {
+		const timer = setTimeout(() => resolve(respond()), delayMs);
+		signal?.addEventListener("abort", () => {
+			clearTimeout(timer);
+			reject(new Error("aborted"));
+		}, { once: true });
+	});
+};
+
 globalThis.fetch = (input: unknown, init?: unknown) => {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
 
@@ -161,63 +194,14 @@ globalThis.fetch = (input: unknown, init?: unknown) => {
 	}
 
 	if (process.env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG === "1") {
-		const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
-
-		return new Promise<Response>((resolve, reject) => {
-			// Not unref'd: a stalled fetch's open socket holds the process open, and this timer
-			// must do the same until the abort below (a shutdown, or the fetch's own timeout) fires.
-			const timer = setTimeout(() => resolve(new Response("{}", { status: 503 })), 8000);
-			signal?.addEventListener("abort", () => {
-				clearTimeout(timer);
-				reject(new Error("aborted"));
-			}, { once: true });
-		});
+		return delayedUsageResponse(8000, init, () => new Response("{}", { status: 503 }));
 	}
 
 	const delayMs = Number(process.env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS ?? 0) || 0;
 
-	if (delayMs > 0) {
-		const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
-		const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+	if (delayMs > 0) {return delayedUsageResponse(delayMs, init, usageResponse);}
 
-		return new Promise<Response>((resolve, reject) => {
-			// Not unref'd, as a socket in flight is not: the process stays open for the delay
-			// unless the fetch's abort signal ends it first.
-			const timer = setTimeout(() => {
-				let body = "{}";
-				let status = 404;
-
-				if (path) {
-					try {
-						body = readFileSync(path, "utf8");
-						status = 200;
-					} catch {
-						// An unreadable usage file answers as the service does for a key it does not cover.
-					}
-				}
-
-				resolve(new Response(body, { status, headers: { "content-type": "application/json" } }));
-			}, delayMs);
-			signal?.addEventListener("abort", () => {
-				clearTimeout(timer);
-				reject(new Error("aborted"));
-			}, { once: true });
-		});
-	}
-
-	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
-
-	if (path) {
-		try {
-			return Promise.resolve(
-				new Response(readFileSync(path, "utf8"), { status: 200, headers: { "content-type": "application/json" } }),
-			);
-		} catch {
-			// An unreadable usage file answers as the service does for a key it does not cover.
-		}
-	}
-
-	return Promise.resolve(new Response("{}", { status: 404, headers: { "content-type": "application/json" } }));
+	return Promise.resolve(usageResponse());
 };
 
 const model = (id: string, thinkingLevelMap: Record<string, string | null> = { max: "max" }) => ({
