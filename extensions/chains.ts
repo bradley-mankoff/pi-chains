@@ -56,18 +56,24 @@
  * retry probe, and a used-up mark on the same login takes precedence over it. Weekly and
  * monthly windows are never read here, and logins on other APIs keep today's behaviour.
  *
- * Once that turn has ended and the session is idle, the person's next message first asks pi to
- * compact, through the input event where the handler can wait for it: ctx.compact() aborts a
- * running turn, so it is only ever called when the session is idle, and asking before the new
- * message's request goes out is the one moment pi offers without stopping work. The
- * cached-compaction add-on answers through session_before_compact with its warm-cache
- * compaction on the model that answered last, under its own rules; when it declines, or pi has
- * nothing to compact, nothing is compacted and the session moves anyway. This extension builds
- * no compaction or summary request of its own. The run that follows then leaves a note naming
- * the login, its 5-hour reading and the seat or entry it continues on, and writes one
- * planned-move line to the shared routing log. A session idle on the login when another
- * session's reading set the mark is treated the same way at its next message: compact through
- * pi first, then move.
+ * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), the session
+ * asks pi to compact with ctx.compact(), while the answering model's cache is still warm: pi
+ * awaits the settled handlers, so the compaction finishes before the session goes idle for the
+ * person's next message, whose request then routes past the planned login by the router's rules.
+ * A session that was already idle on the login when another session's reading set the mark has no
+ * settled moment of its own, so its next message compacts the same way from the input event,
+ * waiting for the compaction to finish. Either way the cached-compaction add-on answers through
+ * session_before_compact with its warm-cache compaction on the model that answered last. pi-chains
+ * builds no compaction or summary request of its own and adds no fallback compaction of its own
+ * (whether the add-on itself falls back to pi's compaction when it cannot take its cached path is
+ * the add-on project's decision).
+ * The add-on checks its minimum conversation size (cachedCompaction.minContextTokens in the agent
+ * folder's settings.json, 140,000 tokens when absent) only on its before-expiry timer path, never
+ * in session_before_compact, so pi-chains applies that size rule itself before every ctx.compact():
+ * below the minimum, or when the context size is unknown, nothing is compacted and the session
+ * moves anyway. The run the person's message starts then leaves a note naming the login, its
+ * 5-hour reading and the seat or entry it continues on, and writes one planned-move line to the
+ * shared routing log.
  *
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
@@ -118,9 +124,11 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
 	AgentBeforeSettleEvent,
 	AgentBeforeSettleEventResult,
+	AgentSettledEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	ExtensionAPI,
@@ -282,6 +290,13 @@ const FIVE_HOUR_WINDOW_MINUTES = 300;
 
 /** How far ahead a 5-hour reading without a readable reset time puts the reset: one window from the reading. */
 const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
+
+/**
+ * The cached-compaction add-on's default minimum conversation size, in tokens: the size below
+ * which a short conversation just moves without compacting (Epic story 10). It is the value the
+ * add-on itself defaults to when settings.json names no cachedCompaction.minContextTokens.
+ */
+const DEFAULT_MIN_CONTEXT_TOKENS = 140_000;
 
 /**
  * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
@@ -1575,12 +1590,106 @@ const compactThroughPi = (ctx: ExtensionContext): Promise<boolean> =>
 	});
 
 /**
- * At a new message from the person, when the session is idle on a login past its threshold with
- * somewhere else to go, compact through pi first and wait for it, so the add-on's warm-cache
- * compaction on the login that answered last is done before this message's request goes out.
- * The move's note and routing line wait for the run to start, in onBeforeAgentStart. A message
- * that arrives while the session is streaming is left alone: compacting then would abort the
- * running turn, and the request routes past the planned login by the router's own rules.
+ * The cached-compaction add-on's minimum conversation size: cachedCompaction.minContextTokens in
+ * the agent folder's settings.json, the file the add-on reads through getAgentDir() (which follows
+ * PI_CODING_AGENT_DIR when set). Absent means the add-on's own default, DEFAULT_MIN_CONTEXT_TOKENS.
+ * A bad value is reported once and the default used, as a malformed Chain is.
+ */
+const minContextTokensFor = (mode?: ExtensionMode): number => {
+	const path = join(getAgentDir(), "settings.json");
+	const read = readJsonObject(path);
+
+	if ("problem" in read) {
+		reportOnce(`chains: cannot read the cached-compaction minimum in ${path}: ${read.problem}; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	const settings = read.file.cachedCompaction;
+
+	if (settings === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
+
+	if (!isObject(settings)) {
+		reportOnce(`chains: cachedCompaction in ${path} must be an object; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	const value = settings.minContextTokens;
+
+	if (value === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
+
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+		reportOnce(`chains: cachedCompaction.minContextTokens in ${path} must be a whole number of tokens; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	return value;
+};
+
+/**
+ * Compact for a planned move, when the conversation is big enough to be worth it, and wait for the
+ * answer. The add-on checks minContextTokens only on its before-expiry timer path, never in
+ * session_before_compact, so a manual ctx.compact() would compact a conversation of any size:
+ * pi-chains applies the size rule itself here, before every ctx.compact(). Below the minimum, or
+ * when the context size is unknown, nothing is compacted and the session just moves.
+ */
+const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> => {
+	const tokens = ctx.getContextUsage()?.tokens;
+
+	if (tokens === null || tokens === undefined) {return false;}
+
+	if (tokens < minContextTokensFor(ctx.mode)) {return false;}
+
+	return compactThroughPi(ctx);
+};
+
+/**
+ * When a turn ends and the session has settled idle, compact for a planned move while the answering
+ * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
+ * settled handlers before the session goes idle, so this compaction runs before the person's next
+ * message, not after it. The move's note and routing line wait for that message's run, in
+ * onBeforeAgentStart. A move already prepared at the input event is left alone, so the compaction
+ * is asked only once per move.
+ */
+const onAgentSettled = async (
+	_event: AgentSettledEvent,
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): Promise<void> => {
+	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return;}
+
+	const key = sessionIdOf(ctx) ?? "";
+
+	if (pending.has(key)) {return;}
+
+	const move = plannedMoveFor(ctx, registered);
+
+	if (!move) {return;}
+
+	const compacted = await compactPlannedThroughPi(ctx);
+
+	pending.set(key, { ...move, compacted });
+
+	if (compacted) {
+		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
+		// timer its turn while this ctx is still active: returning at once lets it fire against a
+		// stale ctx as print mode tears the session down, crashing a process that had finished well.
+		await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+	}
+};
+
+/**
+ * At a new message from the person, when the session was idle on a login past its threshold — the
+ * mark set by another session's reading, so no settled moment of this session's followed it —
+ * compact through pi first and wait for it, so the add-on's warm-cache compaction on the login that
+ * answered last is done before this message's request goes out. A move already prepared when this
+ * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
+ * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
+ * is streaming is left alone: compacting then would abort the running turn, and the request routes
+ * past the planned login by the router's own rules.
  */
 const onInput = async (
 	_event: InputEvent,
@@ -1590,13 +1699,17 @@ const onInput = async (
 ): Promise<InputEventResult | undefined> => {
 	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
 
+	const key = sessionIdOf(ctx) ?? "";
+
+	if (pending.has(key)) {return undefined;}
+
 	const move = plannedMoveFor(ctx, registered);
 
 	if (!move) {return undefined;}
 
-	const compacted = await compactThroughPi(ctx);
+	const compacted = await compactPlannedThroughPi(ctx);
 
-	pending.set(sessionIdOf(ctx) ?? "", { ...move, compacted });
+	pending.set(key, { ...move, compacted });
 
 	return { action: "continue" };
 };
@@ -1734,6 +1847,7 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
+	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
 	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => pendingMoves.delete(sessionIdOf(ctx) ?? ""));
 }

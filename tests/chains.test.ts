@@ -2084,15 +2084,16 @@ test("a used-up mark on a login wins over a planned one: with nowhere else to go
 	assert.match(run.stderr, /chain\/work is used up/);
 });
 
-test("once the turn ends and the session is idle, the next message first compacts through pi on the login that answered last, with the cached-compaction add-on loaded, and then goes to the next entry", () => {
+test("when its turn ends and the session settles, a session past its threshold compacts through pi on the login that answered last, with the cached-compaction add-on loaded, before the person's next message goes to the next entry", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
 		cacheRead: 5000,
 		probeDelayMs: 250,
 		// Keep only the last exchange verbatim, so pi has something before it to compact even
-		// in this short test conversation.
-		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// in this short test conversation, and put the conversation over the add-on's minimum:
+		// at the 140,000-token default this few thousand tokens would just move.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } },
 	});
 
 	try {
@@ -2109,6 +2110,11 @@ test("once the turn ends and the session is idle, the next message first compact
 		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
 		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
 		const compactionIndex = run.session.indexOf(compactions[0]);
+		const userMessages = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+
+		// The compaction belongs to the settled end of the first turn: it lands before the
+		// person's next message is even in the session, while the cache is still warm.
+		assert.ok(compactionIndex < run.session.indexOf(userMessages[1]), "the compaction did not happen when the first turn ended");
 
 		const answeredByNext = run.session.findIndex(
 			(entry) => entry.type === "message" && entry.message?.role === "assistant" && entry.message?.provider === "opencode-go",
@@ -2126,18 +2132,50 @@ test("once the turn ends and the session is idle, the next message first compact
 	}
 });
 
+test("a turn that ends past its threshold compacts on settling, with no next message to prompt it", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { cachedCompaction: true });
+		// No next message prompts this compaction: the turn settling past the threshold is what
+		// asks pi to compact, on the login that answered last, before the process goes idle.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", null],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
+		const compacts = readCachedTrace(workspace).filter((line) => line.event === "compact");
+		assert.equal(compacts.length, 1, JSON.stringify(readCachedTrace(workspace)));
+		assert.equal(compacts[0].outcome, "cached", "the add-on did not take its cached path");
+		assert.equal(compacts[0].model, "claude-bridge/opus");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("with the cached-compaction add-on loaded, a conversation under its minContextTokens is not compacted, and the session still moves on the next message", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
 		cacheRead: 5000,
-		settings: { cachedCompaction: { minContextTokens: 140_000 } },
+		// Under these compaction settings pi would compact this conversation if asked — only
+		// the size rule stops it: at about 5,000 tokens it is under the add-on's minimum.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 140_000 } },
 	});
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { cachedCompaction: true });
-		// No summary request: the ask to compact through pi finds this short conversation
-		// under the add-on's minimum and nothing is compacted, but the move still happens.
+		// No summary request: pi-chains applies the add-on's minimum itself before asking pi to
+		// compact, finds this short conversation under it, and nothing is compacted, but the
+		// move still happens.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
@@ -2149,23 +2187,60 @@ test("with the cached-compaction add-on loaded, a conversation under its minCont
 	}
 });
 
-test("a session idle on a login when another session's reading set its planned mark is compacted through pi before its next request, and then moves", () => {
+test("a bad cachedCompaction.minContextTokens is reported once and the default minimum used, so a short conversation just moves", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
 		cacheRead: 5000,
-		probeDelayMs: 250,
-		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// The add-on itself refuses a bad minimum, so it is not loaded here: pi-chains reads the
+		// setting before asking pi to compact, reports the bad value, and uses its default.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: "lots" } },
 	});
 
 	try {
-		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
-		assertReached(first, [["claude-bridge", "opus", "high"]]);
-		assert.deepEqual(Object.keys(first.plannedMarks), ["claude-bridge"]);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.match(run.stderr, /cachedCompaction\.minContextTokens in .*settings\.json must be a whole number of tokens; using the default 140000 tokens/);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session idle on a login when another session's reading set its planned mark is compacted through pi before its next request, and then moves", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		cacheRead: 5000,
+		probeDelayMs: 250,
+	});
+
+	try {
+		// The idle session first: it answers on the login while nothing is past its threshold,
+		// then sits idle on that login.
+		const idle = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(idle, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(idle.plannedMarks, {});
 		const session = firstSessionFile(workspace);
-		// The session was idle on the marked login when the mark was set. Resuming it and sending
-		// the next message compacts through pi first: the summary request goes to the login that
-		// answered last, then the message is answered by the next entry.
+
+		// Another session on the same login answers at 95 percent: its reading sets the planned
+		// mark the idle session now carries. Its own conversation is under the default minimum,
+		// so it does not compact on settling.
+		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) }));
+		const other = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(other, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(Object.keys(other.plannedMarks), ["claude-bridge"]);
+
+		// Resuming the idle session and sending its next message compacts through pi first:
+		// the settings keep only the last exchange verbatim, so pi has something to compact,
+		// and put the conversation over the add-on's minimum. The summary request goes to the
+		// login that answered last, then the message is answered by the next entry. A resumed
+		// process has made no request for the add-on to capture, so pi's own compaction runs
+		// here; a session that sat idle in its own process compacts on the add-on's cached
+		// path at this same input event, as the settled-turn test above shows.
+		writeFileSync(join(workspace.agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } }));
 		const resumed = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "call the probe tool, then say goodbye"], { cachedCompaction: true });
 		assertReached(resumed, [
 			["claude-bridge", "opus", "high"],
