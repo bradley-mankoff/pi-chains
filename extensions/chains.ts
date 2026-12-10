@@ -38,10 +38,28 @@
  * request that answers removes the mark; one that runs out again marks the account afresh. So a
  * plan upgrade or an early reset is noticed within RETRY_AFTER, with no step from the person.
  *
+ * A login can also carry a planned mark, which means its 5-hour window is nearly spent rather
+ * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
+ * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
+ * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
+ * window is the one whose length is 300 minutes, never the one in a named position. A reading at or
+ * above the login's threshold (95 percent for a login whose models use a Claude API —
+ * anthropic-messages, or claude-bridge through pi-claude-bridge — 90 for one
+ * whose models use the Codex API) writes a planned mark for that login into the same shared file,
+ * under "planned", with the reset time the reading gives; a later reading below the threshold, or
+ * the reset time passing, clears it. The router treats a login with a planned mark as unable to
+ * take a request while any other seat or entry of the Chain can — staying, falling and the climb
+ * back on a new message from the person all skip it — but uses it rather than failing when nothing
+ * else can, so a session partway through a turn moves at its next request and a session with
+ * nowhere else to go keeps working. A planned mark gets no retry probe, and a used-up mark on the
+ * same login takes precedence over it. Weekly and monthly windows are never read here, and logins
+ * on other APIs keep today's behaviour.
+ *
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
- * back on a new message from the person, a mark set, a mark cleared and a retry probe claimed.
+ * back on a new message from the person, a mark set, a mark cleared, a planned mark set, a planned
+ * mark cleared and a retry probe claimed.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -77,7 +95,9 @@
  * slashes; an entry with "seats" names the model alone, because every seat serves it. The
  * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
  * and when it was last tried, { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } },
- * and whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
+ * whose "planned" holds each login past its 5-hour threshold, when that window resets and the
+ * reading that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } }, and
+ * whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
  * was written before triedAt existed, and counts as tried long ago.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -117,6 +137,11 @@ type Mark = { resetsAt: number; triedAt?: number };
 
 type Marks = Record<string, Mark>;
 
+/** A login past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
+type PlannedMark = { resetsAt: number; utilization?: number };
+
+type PlannedMarks = Record<string, PlannedMark>;
+
 /** One JSON value the extension reads or writes: the files hold only JSON. */
 type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
 
@@ -138,16 +163,27 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
+/** The request the router last sent: its role, login, model and the API that login's models use. */
+type RoutedRequest = { role: string; account: string; model: string; api: string };
+
+/** The request the router last sent, kept where the response handler can attribute a reading to it. */
+type LastRoutedHolder = { current: RoutedRequest | undefined };
+
+/** One 5-hour reading from a provider answer: how much of the window is spent, in percent, and when it resets. */
+type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
+
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, or a retry probe. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, or a retry probe. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
 	| "fall_after_usage_limit"
 	| "mark_cleared"
 	| "mark_set"
+	| "planned_mark_cleared"
+	| "planned_mark_set"
 	| "retry_probe";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
@@ -159,6 +195,7 @@ type RoutingLine = {
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
 	resetsAt?: string;
+	utilization?: number;
 };
 
 /** What one routing event's caller knows: the event's kind and the seats it moved between. */
@@ -169,6 +206,7 @@ type RoutingEventDetails = {
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
 	resetsAt?: number;
+	utilization?: number;
 };
 
 /**
@@ -203,6 +241,27 @@ const ROUTING_LOG_LOCK_STALE_MS = 10_000;
  * Not a setting: the Human chose the number.
  */
 const RETRY_AFTER = 15 * 60 * 1000;
+
+/**
+ * The APIs a Claude login's models use, and the percent of its 5-hour window at which sessions
+ * leave it on purpose. Built-in Anthropic models use anthropic-messages; a login through
+ * pi-claude-bridge uses claude-bridge, because the bridge registers its models under that API
+ * name and rebuilds the Anthropic rate-limit headers itself. Both report the same unified
+ * 5h-utilization and 5h-reset headers, so both take the Claude threshold.
+ */
+const ANTHROPIC_API = "anthropic-messages";
+const CLAUDE_BRIDGE_API = "claude-bridge";
+const CLAUDE_MOVE_THRESHOLD = 95;
+
+/** The API a Codex login's models use, and its 5-hour move threshold in percent. */
+const CODEX_API = "openai-codex-responses";
+const CODEX_MOVE_THRESHOLD = 90;
+
+/** The reported length of the 5-hour window, in minutes, by which Codex names it. */
+const FIVE_HOUR_WINDOW_MINUTES = 300;
+
+/** How far ahead a 5-hour reading without a readable reset time puts the reset: one window from the reading. */
+const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
 
 /**
  * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
@@ -440,6 +499,37 @@ const marksOf = (file: SharedFile) => {
 const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
 	marks[account] !== undefined && marks[account].resetsAt > now;
 
+/** One login's planned mark from the file, or undefined when the value is not a readable reset time. */
+const readPlannedMark = (value: unknown): PlannedMark | undefined => {
+	if (!isObject(value) || typeof value.resetsAt !== "string") {return undefined;}
+
+	const resetsAt = Date.parse(value.resetsAt);
+
+	if (!Number.isFinite(resetsAt)) {return undefined;}
+
+	const utilization = typeof value.utilization === "number" && Number.isFinite(value.utilization) ? value.utilization : undefined;
+
+	return utilization === undefined ? { resetsAt } : { resetsAt, utilization };
+};
+
+const plannedMarksOf = (file: SharedFile) => {
+	const planned: PlannedMarks = {};
+
+	if (isObject(file.planned)) {
+		for (const [account, value] of Object.entries(file.planned)) {
+			const mark = readPlannedMark(value);
+
+			if (mark !== undefined) {planned[account] = mark;}
+		}
+	}
+
+	return planned;
+};
+
+/** Whether a login carries a planned mark whose 5-hour window has not yet reset. */
+const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
+	planned[account] !== undefined && planned[account].resetsAt > now;
+
 /** Whether a used-up account is due a retry: it has not been tried in the last RETRY_AFTER. */
 const isDue = (marks: Marks, account: string, now: number): boolean => {
 	const mark = marks[account];
@@ -492,6 +582,84 @@ const clearMark = (account: string, mode?: ExtensionMode): boolean => {
 	writeSharedFile({ ...file, accounts });
 
 	return true;
+};
+
+/**
+ * Write one login's planned mark, keeping the other accounts, fields and planned marks and dropping
+ * planned marks whose reset time has passed. Returns whether the login had no live planned mark
+ * already, so the caller logs a mark being set once, not on every reading past the threshold.
+ */
+const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionMode): boolean => {
+	const file = readAccountsFile(mode);
+	const planned = isObject(file.planned) ? { ...file.planned } : {};
+	const now = Date.now();
+
+	const existing = readPlannedMark(planned[account]);
+	const wasPlanned = existing !== undefined && existing.resetsAt > now;
+
+	for (const [key, value] of Object.entries(planned)) {
+		const mark = readPlannedMark(value);
+
+		if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
+	}
+
+	planned[account] = { resetsAt: new Date(resetsAt).toISOString(), utilization };
+	writeSharedFile({ ...file, planned });
+
+	return !wasPlanned;
+};
+
+/**
+ * Remove one login's planned mark, keeping everything else. Returns whether a live planned mark was
+ * there to clear, so the caller logs a clearing once. A mark whose reset time has passed is already
+ * cleared in effect — the router logs and drops it when it first finds it expired, before any
+ * reading from that login can arrive — so this removes its entry without a line of its own.
+ */
+const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
+	const file = readAccountsFile(mode);
+
+	if (!isObject(file.planned) || file.planned[account] === undefined) {return false;}
+
+	const wasPlanned = isPlanned(plannedMarksOf(file), account, Date.now());
+	const planned = { ...file.planned };
+	delete planned[account];
+	writeSharedFile({ ...file, planned });
+
+	return wasPlanned;
+};
+
+/**
+ * Remove the planned marks whose reset time has passed, among the logins named, keeping everything
+ * else. Returns each expired mark with its login, so the caller writes one planned_mark_cleared
+ * routing line per mark. The entries leave the shared file here, so no later session finds them
+ * again and logs a second line for the same expiry.
+ */
+const clearExpiredPlannedMarks = (
+	accounts: ReadonlySet<string>,
+	mode?: ExtensionMode,
+): Array<{ account: string; mark: PlannedMark }> => {
+	const file = readAccountsFile(mode);
+
+	if (!isObject(file.planned)) {return [];}
+
+	const now = Date.now();
+	const planned = { ...file.planned };
+	const expired: Array<{ account: string; mark: PlannedMark }> = [];
+
+	for (const account of accounts) {
+		const mark = readPlannedMark(planned[account]);
+
+		if (mark !== undefined && mark.resetsAt <= now) {
+			expired.push({ account, mark });
+			delete planned[account];
+		}
+	}
+
+	if (expired.length === 0) {return [];}
+
+	writeSharedFile({ ...file, planned });
+
+	return expired;
 };
 
 /**
@@ -624,6 +792,79 @@ const resetAfter = (message: string, now: number): number => {
 
 const isUsageLimit = (message: string): boolean => USAGE_LIMIT_MESSAGES.some((pattern) => pattern.test(message));
 
+/** One header's number, by its lower-cased name: header names arrive in any case. */
+const headerNumber = (headers: Record<string, string>, name: string): number | undefined => {
+	const value = headers[name];
+
+	if (value === undefined) {return undefined;}
+
+	const number = Number(value);
+
+	return Number.isFinite(number) ? number : undefined;
+};
+
+/**
+ * When a 5-hour window resets, from the header a provider sends for it: epoch seconds (or, from a
+ * provider that sends them, epoch milliseconds or a date string), else one window from the reading.
+ */
+const headerReset = (headers: Record<string, string>, name: string, now: number): number => {
+	const value = headers[name];
+
+	if (value !== undefined && value.trim() !== "") {
+		const number = Number(value);
+
+		if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
+
+		const parsed = Date.parse(value);
+
+		if (Number.isFinite(parsed)) {return parsed;}
+	}
+
+	return now + FIVE_HOUR_MS;
+};
+
+/**
+ * The 5-hour reading in one provider answer, for the login the router sent the request to, or
+ * undefined when the answer reports no 5-hour window for that login's API. The API decides which
+ * headers mean what and which threshold applies, never the login's name: Claude logins speak a
+ * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report
+ * utilization as a fraction, Codex logins the Codex API and report each
+ * window as a percent with its length, of which the 5-hour window is the 300-minute one in either
+ * slot. Other windows in the same answer are not read.
+ */
+const fiveHourReading = (api: string, rawHeaders: Record<string, string>, now: number): FiveHourReading | undefined => {
+	const headers: Record<string, string> = {};
+
+	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
+
+	if (api === ANTHROPIC_API || api === CLAUDE_BRIDGE_API) {
+		const utilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
+
+		if (utilization === undefined) {return undefined;}
+
+		return {
+			// The unified utilization is a fraction spent; a value past 1 is already a percent.
+			percent: utilization > 1 ? utilization : utilization * 100,
+			resetsAt: headerReset(headers, "anthropic-ratelimit-unified-5h-reset", now),
+			threshold: CLAUDE_MOVE_THRESHOLD,
+		};
+	}
+
+	if (api === CODEX_API) {
+		for (const slot of ["primary", "secondary"]) {
+			if (headerNumber(headers, `x-codex-${slot}-window-minutes`) !== FIVE_HOUR_WINDOW_MINUTES) {continue;}
+
+			const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
+
+			if (percent === undefined) {return undefined;}
+
+			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: CODEX_MOVE_THRESHOLD };
+		}
+	}
+
+	return undefined;
+};
+
 /** The "provider/model" a seat sends requests to, the key a failed seat is recorded under. */
 const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, at)}/${entries[at.entry].model}`;
 
@@ -755,6 +996,8 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 
 	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
 
+	if (details.utilization !== undefined) {line.utilization = details.utilization;}
+
 	writeRoutingLog(line, now, details.ctx.mode);
 };
 
@@ -770,7 +1013,7 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain): void => {
+const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, lastRouted: LastRoutedHolder): void => {
 	const usedUpMessage = (marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
@@ -786,8 +1029,38 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 		thinkingLevels: ["off"],
 		route(request, ctx) {
 			const now = Date.now();
-			const marks = marksOf(readAccountsFile(ctx.mode));
+			const file = readAccountsFile(ctx.mode);
+			const marks = marksOf(file);
+			const planned = plannedMarksOf(file);
 			const claim = claimOf(request.state);
+
+			// A planned mark whose reset time has passed is cleared when the router first finds it
+			// expired: its entry leaves the shared file and one planned_mark_cleared line is logged,
+			// as for a clearing by a later reading. A failed write never stops the request.
+			try {
+				const chainAccounts = new Set(entries.flatMap((entry) => entry.seats));
+
+				for (const { account, mark } of clearExpiredPlannedMarks(chainAccounts, ctx.mode)) {
+					const entryIndex = entries.findIndex((entry) => entry.seats.includes(account));
+
+					const seat = routingSeatOf(entries, { entry: entryIndex, seat: entries[entryIndex].seats.indexOf(account) });
+
+					const details: RoutingEventDetails = {
+						event: "planned_mark_cleared",
+						role,
+						ctx,
+						from: seat,
+						to: seat,
+						resetsAt: mark.resetsAt,
+					};
+
+					if (mark.utilization !== undefined) {details.utilization = mark.utilization;}
+
+					logRoutingEvent(details);
+				}
+			} catch (error) {
+				reportOnce(`chains: cannot clear expired planned marks in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+			}
 
 			// Whether the account behind one seat may take this request: it has usage, or it is due a retry. A pi
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other
@@ -798,6 +1071,19 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 
 				return isAvailable(marks, account, now) || ownRetry;
 			};
+
+			// A login with a live planned mark is skipped while any other seat or entry can take the
+			// request, by staying, falling and climbing back alike; a used-up mark on the same login
+			// takes precedence, so its retry probe is not held back by the planned one. When nothing
+			// else can take the request the planned login is used below, rather than failing.
+			const plannedBlocked = (at: SeatRef): boolean => {
+				const account = accountAt(entries, at);
+
+				return isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
+			};
+
+			/** Whether a seat may take this request without leaning on a planned mark. */
+			const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
 
 			// A seat that failed with a non-usage error is skipped until its cooldown ends, unless no other seat is left.
 			const cooling = (at: SeatRef): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
@@ -835,9 +1121,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			if (request.reason === "user" && previous) {
 				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
 					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
-					if (!entries[entry].seats.some((_, seat) => hasUsage({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+					if (!entries[entry].seats.some((_, seat) => mayTake({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => hasUsage(at) && !cooling(at));
+					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
 				}
 
 				if (chosen !== undefined) {climbFrom = previous;}
@@ -846,7 +1132,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			// Stay on the seat that answered last while its account has usage: switching costs the
 			// prompt cache. Once it runs out, try the entry's other seats, which keep the same
 			// model, then the Chain's later entries, then round the Chain again in case a mark expired.
-			chosen ??= previous && hasUsage(previous) && !cooling(previous) ? previous : undefined;
+			chosen ??= previous && mayTake(previous) && !cooling(previous) ? previous : undefined;
 
 			if (chosen === undefined) {
 				const order: Array<SeatRef> = [];
@@ -859,7 +1145,11 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 					order.push(...seatsFrom(entry, from));
 				}
 
-				chosen = order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
+				chosen =
+					order.find((at) => mayTake(at) && !cooling(at)) ??
+					order.find(mayTake) ??
+					order.find((at) => hasUsage(at) && !cooling(at)) ??
+					order.find(hasUsage);
 			}
 
 			if (chosen === undefined) {throw new Error(usedUpMessage(marks));}
@@ -873,6 +1163,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 					`chains: ${path} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
+
+			// The login this request goes to, so its answer's 5-hour reading can be attributed to it.
+			lastRouted.current = { role, account, model: entry.model, api: model.api };
 
 			// A climb back to a higher entry on a new message from the person, where this route chose to go.
 			if (climbFrom) {
@@ -995,11 +1288,53 @@ const fallFromError = (
 };
 
 /**
+ * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
+ * At or above the login's threshold it writes the login's planned mark, so every session's next
+ * request leaves the login; below it, it clears the mark. A planned mark is never touched by a
+ * successful answer on its own: those clear used-up marks (clearAnsweringMark), and a login past
+ * its threshold answered successfully by definition. Setting and clearing each write one routing
+ * line. A failed write is reported once and never thrown into the response being read.
+ */
+const onProviderResponse = (
+	event: { headers: Record<string, string> },
+	ctx: ExtensionContext,
+	lastRouted: LastRoutedHolder,
+): void => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain") {return;}
+
+	const routedRequest = lastRouted.current;
+
+	if (!routedRequest || routedRequest.role !== model.id) {return;}
+
+	const reading = fiveHourReading(routedRequest.api, event.headers, Date.now());
+
+	if (!reading) {return;}
+
+	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
+
+	try {
+		if (reading.percent >= reading.threshold) {
+			if (setPlannedMark(routedRequest.account, reading.resetsAt, reading.percent, ctx.mode)) {
+				logRoutingEvent({ event: "planned_mark_set", role: routedRequest.role, ctx, from: seat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
+			}
+		} else if (clearPlannedMark(routedRequest.account, ctx.mode)) {
+			logRoutingEvent({ event: "planned_mark_cleared", role: routedRequest.role, ctx, from: seat, to: seat, resetsAt: reading.resetsAt, utilization: reading.percent });
+		}
+	} catch (error) {
+		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * An assistant message that finished without an error proves its account has usage, so a mark on the
  * account that answered is out of date: it was the retry that just answered, and the mark goes. This runs
  * at the end of each message's turn, not when the session settles: a turn with a tool call sends its next
  * request to the same account once the tool has run, and that request must already see the account as having
- * usage. A message that failed or was aborted clears nothing.
+ * usage. A message that failed or was aborted clears nothing. A planned mark is left alone: the
+ * reading that wanted it marked may have arrived with this very answer, and only a later reading
+ * below the threshold or the reset time passing clears it.
  */
 const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
 	const model = ctx.model;
@@ -1103,11 +1438,13 @@ const onBeforeSettle = (
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const { chains, errors } = readChains(path);
+	const lastRouted: LastRoutedHolder = { current: undefined };
 
-	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries);}
+	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, lastRouted);}
 
 	for (const error of errors) {console.error(error);}
 
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
+	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
 }
