@@ -9,7 +9,7 @@
  * temporary home of one "Mac", and two sessions there share its marks and its turns.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -47,9 +47,24 @@ type MarkSetup = string | { resetsAt: string; triedAt?: string };
 /** The marks each request found in the shared file when it arrived, as the provider logged them. */
 type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks };
 
+/** One seat a routing line names: the login a session reached a model through, and the model. */
+type RoutingSeat = { account: string; model: string };
+
+/** One routing log line: one routing event, the session and role that made it, and the seat it left and moved to. */
+type RoutingLine = {
+	time: string;
+	event: string;
+	session: string;
+	role: string;
+	from: RoutingSeat | null;
+	to: RoutingSeat | null;
+	resetsAt?: string;
+};
+
 /** One line of a pi session file. A thinking_level_change line carries the selected level beside its type. */
 type SessionLine = {
 	type: string;
+	id?: string;
 	provider?: string;
 	modelId?: string;
 	thinkingLevel?: string;
@@ -200,6 +215,8 @@ type Options = {
 	piChainsFile?: string;
 	/** The account whose mark the test provider's probe tool removes when it runs, as though its usage came back mid-turn. */
 	probeClearsAccount?: string;
+	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
+	routingLog?: string;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -220,6 +237,13 @@ type Workspace = {
 /** The Mac's used-up account marks: XDG_STATE_HOME when a test sets one, else ~/.local/state. */
 const accountsPath = (workspace: Workspace): string =>
 	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "accounts.json");
+
+/** The Mac's routing log: the one log beside the shared accounts file, shared by every session. */
+const routingPath = (workspace: Workspace): string =>
+	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "routing.jsonl");
+
+/** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
+const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
 
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
@@ -291,6 +315,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns);
 	}
 
+	if (options.routingLog !== undefined) {
+		mkdirSync(dirname(routingPath(workspace)), { recursive: true });
+		writeFileSync(routingPath(workspace), options.routingLog);
+	}
+
 	if (options.failures) {writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));}
 
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
@@ -298,7 +327,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	return workspace;
 };
 
-const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiOutput => {
+/** How one pi process is launched: its arguments, its environment, and where its requests and session go. */
+type PiLaunch = { commandArgs: Array<string>; cwd: string; env: NodeJS.ProcessEnv; requestLog: string; agentDir: string; sessionsBefore: Set<string> };
+
+/** How one pi process is launched: the command, its working folder and environment, and where its requests and session go. */
+const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiLaunch => {
 	const requestLog = join(workspace.dir, `requests-${workspace.runs++}.jsonl`);
 	const agentDir = options.agentDir ?? workspace.agentDir;
 	const sessionsBefore = new Set(sessionFiles(join(agentDir, "sessions")));
@@ -338,30 +371,125 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 	if (workspace.probeClearsAccount) {env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT = workspace.probeClearsAccount;}
 	else {delete env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;}
 
-	const result = spawnSync("pi", ["-ns", ...extensions, ...args], {
-		cwd: workspace.dir,
+	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
+};
+
+/** What one finished pi process printed, asked its provider, and left in its session and the Mac's marks. */
+const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number | null, stdout: string, stderr: string): PiOutput => {
+	const requests = readJsonLines<Request>(launch.requestLog);
+	const created = sessionFiles(join(launch.agentDir, "sessions")).filter((file) => !launch.sessionsBefore.has(file));
+	const session = created[0] ? readJsonLines<SessionLine>(created[0]) : [];
+
+	return {
+		status,
+		stdout,
+		stderr,
+		requests,
+		session,
+		accounts: readAccounts(accountsPath(workspace)),
+		marks: readMarks(accountsPath(workspace)),
+	};
+};
+
+/** Run one pi process to completion in a workspace and read back what it left. */
+const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiOutput => {
+	const launch = launchPiIn(workspace, args, options);
+
+	const result = spawnSync("pi", launch.commandArgs, {
+		cwd: launch.cwd,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
-		env,
+		env: launch.env,
 		// A session that loops on a failing seat never exits; the timeout turns that into a failed test.
 		timeout: 60_000,
 	});
 
 	if (!options.expectFailure) {assert.equal(result.status, 0, result.stderr || result.stdout);}
 
-	const requests = readJsonLines<Request>(requestLog);
-	const created = sessionFiles(join(agentDir, "sessions")).filter((file) => !sessionsBefore.has(file));
-	const session = created[0] ? readJsonLines<SessionLine>(created[0]) : [];
+	return outputOfLaunch(workspace, launch, result.status, result.stdout, result.stderr);
+};
 
-	return {
-		status: result.status,
-		stdout: result.stdout,
-		stderr: result.stderr,
-		requests,
-		session,
-		accounts: readAccounts(accountsPath(workspace)),
-		marks: readMarks(accountsPath(workspace)),
-	};
+/** What one spawned child printed on each stream, and how it ended. */
+type ChildOutput = { status: number | null; stdout: string; stderr: string };
+
+/**
+ * Run one spawned child to completion and collect what it prints. A child that loops
+ * never exits, so after a minute it is killed and the test fails on its output instead
+ * of hanging: the same bound the synchronous runner puts on one pi process.
+ */
+const runChildToCompletion = (child: ReturnType<typeof spawn>): Promise<ChildOutput> =>
+	new Promise<ChildOutput>((resolve, reject) => {
+		let stdout = "";
+		let stderr = "";
+
+		const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+
+		child.stdout.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString();
+		});
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString();
+		});
+
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			reject(error);
+		});
+
+		child.on("close", (status) => {
+			clearTimeout(timer);
+			resolve({ status, stdout, stderr });
+		});
+	});
+
+/** Run pi processes at once in one workspace, so their writes to the Mac's shared files race as two sessions' do. */
+const runPiTogetherIn = (
+	workspace: Workspace,
+	parts: Array<{ args: Array<string>; options?: Options }>,
+): Promise<Array<PiOutput>> =>
+	Promise.all(
+		parts.map(async ({ args, options = {} }) => {
+			const launch = launchPiIn(workspace, args, options);
+			const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
+			const { status, stdout, stderr } = await runChildToCompletion(child);
+
+			if (!options.expectFailure) {assert.equal(status, 0, stderr || stdout);}
+
+			return outputOfLaunch(workspace, launch, status, stdout, stderr);
+		}),
+	);
+
+/**
+ * Run one pi session in a TUI, under the pseudo-terminal the fixture driver opens for it,
+ * typing its prompt once pi is ready. The driver stops pi once the answer it waits for is on
+ * screen: the routing log is written before the answering request is sent, so the log is
+ * complete by then. The TUI's stdout and stderr both land on the terminal, so the returned
+ * stdout holds anything said on either.
+ */
+const runPiTuiIn = async (
+	workspace: Workspace,
+	args: Array<string>,
+	prompt: string,
+	answeredBy: string,
+	options: Options = {},
+): Promise<PiOutput> => {
+	const launch = launchPiIn(workspace, args, options);
+	const env = { ...launch.env, TERM: launch.env.TERM || "xterm-256color" };
+	const driver = join(root, "tests", "fixtures", "tui-driver.py");
+
+	const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
+		cwd: launch.cwd,
+		env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+
+	const { status, stdout, stderr } = await runChildToCompletion(child);
+	const output = stdout + stderr;
+
+	assert.equal(status, 0, `the TUI session never answered "${prompt}"; its output ended: ${output.slice(-500)}`);
+
+	return outputOfLaunch(workspace, launch, null, output, "");
 };
 
 /** The Mac's count of sessions that started on a seat, kept in the shared file with the marks. */
@@ -1365,6 +1493,249 @@ test("a continuation request after a tool result stays on the seat that answered
 		]);
 		assert.ok(run.requests[1].accounts["codex-a"], "the top entry was still used up when the probe turn began");
 		assert.equal(run.requests[2].accounts["codex-a"], undefined, "the top entry had usage again by the continuation");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that falls after its login runs out writes one routing line naming the time, session, role, and the login and model it left and moved to", () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	try {
+		const startedAt = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const falls = readRoutingLog(workspace).filter((line) => line.event === "fall_after_usage_limit");
+		assert.equal(falls.length, 1);
+		assert.deepEqual(falls[0].from, { account: limit.account, model: limit.model });
+		assert.deepEqual(falls[0].to, { account: limit.fallback.account, model: limit.fallback.model });
+		assert.equal(falls[0].role, "work");
+		const sessionId = run.session.find((entry) => entry.type === "session")?.id;
+		assert.ok(sessionId, "the session file names no session id");
+		assert.equal(falls[0].session, sessionId);
+		const time = Date.parse(falls[0].time);
+		assert.ok(time >= startedAt && time <= Date.now(), `the routing line's time ${falls[0].time} is outside the session`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that falls after an error other than a usage limit writes one fall_after_error routing line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chains.work }),
+		failures: { "test/alpha": "fetch failed: socket reset" },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		const falls = readRoutingLog(workspace).filter((line) => line.event === "fall_after_error");
+		assert.equal(falls.length, 1);
+		assert.deepEqual(falls[0].from, { account: "test", model: "alpha" });
+		assert.deepEqual(falls[0].to, { account: "test", model: "beta" });
+		assert.equal(falls[0].role, "work");
+		assert.deepEqual(run.accounts, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that climbs back to a higher entry on a new message from the person writes one climb_back routing line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		const session = firstSessionFile(workspace);
+		writeAccounts(accountsPath(workspace), {});
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+		assertReached(second, [["codex-a", "terra", "high"]]);
+		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
+		assert.equal(climbs.length, 1);
+		assert.deepEqual(climbs[0].from, { account: "opencode-go", model: "flash" });
+		assert.deepEqual(climbs[0].to, { account: "codex-a", model: "terra" });
+		assert.equal(climbs[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a mark set on a login that runs out writes one mark_set routing line naming its reset time", () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.deepEqual(marks[0].from, { account: limit.account, model: limit.model });
+		assert.equal(marks[0].role, "work");
+		assert.ok(marks[0].resetsAt, "the mark_set line names no reset time");
+		assertReset(marks[0].resetsAt, limit.reset);
+		assert.equal(marks[0].resetsAt, run.accounts[limit.account]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a retry probe claimed on a due account writes one retry_probe routing line naming the account it probes", () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [[limit.account, limit.model, "high"]]);
+		const probes = readRoutingLog(workspace).filter((line) => line.event === "retry_probe");
+		assert.equal(probes.length, 1);
+		assert.deepEqual(probes[0].to, { account: limit.account, model: limit.model });
+		assert.equal(probes[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a mark cleared when its account answers again writes one mark_cleared routing line", () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		accounts: { [limit.account]: { resetsAt: inAnHour(), triedAt: minutesAgo(20) } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.account, limit.model, "high"],
+		]);
+		assert.deepEqual(run.accounts, {});
+		const cleared = readRoutingLog(workspace).filter((line) => line.event === "mark_cleared");
+		assert.equal(cleared.length, 1);
+		assert.deepEqual(cleared[0].from, { account: limit.account, model: limit.model });
+		assert.equal(cleared[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("routing lines older than 30 days are gone after the next write, and newer lines stay", () => {
+	const limit = limitFor("codex-a");
+	const dayMs = 24 * 60 * 60 * 1000;
+	const oldLine = { time: new Date(Date.now() - 31 * dayMs).toISOString(), event: "seeded_old", session: "earlier", role: "work", from: null, to: null };
+	const recentLine = { time: new Date(Date.now() - 29 * dayMs).toISOString(), event: "seeded_recent", session: "earlier", role: "work", from: null, to: null };
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		routingLog: `${JSON.stringify(oldLine)}\n${JSON.stringify(recentLine)}\n`,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const events = readRoutingLog(workspace).map((line) => line.event);
+		assert.ok(!events.includes("seeded_old"), `the 31-day-old line stayed: ${events.join(", ")}`);
+		assert.ok(events.includes("seeded_recent"), `the 29-day-old line was dropped: ${events.join(", ")}`);
+		assert.ok(events.includes("fall_after_usage_limit"), `the new line was not written: ${events.join(", ")}`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("two sessions in different pi processes write to the same routing log, and neither loses the other's lines", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: chainFor(limitFor("codex-a")),
+			scout: chainFor(limitFor("claude-bridge")),
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+			"claude-bridge/opus": limitFor("claude-bridge").message,
+		},
+	});
+
+	try {
+		const [work, scout] = await runPiTogetherIn(workspace, [
+			{ args: ["-p", "--model", "chain/work", "say hello"] },
+			{ args: ["-p", "--model", "chain/scout", "say hello"] },
+		]);
+
+		// Each process fell to its fallback. (Pi may retry a usage-limit error once before the fall,
+		// so the test checks where each session ended, not the exact request count.)
+		assert.equal(work.requests.at(-1)?.model, "sol", `the work session reached ${JSON.stringify(work.requests)}`);
+		assert.equal(scout.requests.at(-1)?.model, "flash", `the scout session reached ${JSON.stringify(scout.requests)}`);
+		const lines = readRoutingLog(workspace);
+		const falls = lines.filter((line) => line.event === "fall_after_usage_limit");
+		assert.equal(falls.length, 2, `the log holds ${lines.map((line) => line.event).join(", ")}`);
+		assert.deepEqual(falls.map((line) => line.from?.account).sort((left, right) => String(left).localeCompare(String(right))), ["claude-bridge", "codex-a"]);
+		assert.equal(new Set(falls.map((line) => line.session)).size, 2, "both falls name one session, so a line was lost or copied");
+
+		// Each fall's mark line is in the log too. (A count would also catch a mark set twice when
+		// the two processes' accounts writes race, which the log rightly records each time.)
+		for (const fall of falls) {
+			assert.ok(
+				lines.some((line) => line.event === "mark_set" && line.from?.account === fall.from?.account),
+				`no mark_set line for ${fall.from?.account}`,
+			);
+		}
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a TUI session writes the routing log and nothing to stderr", async () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", `answered by ${limit.fallback.model}`);
+		assert.equal(run.requests[0].model, limit.model);
+		assert.equal(run.requests.at(-1)?.model, limit.fallback.model);
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "mark_set").length, 1);
+		assert.equal(lines.filter((line) => line.event === "fall_after_usage_limit").length, 1);
+		// The terminal carries stderr too, so a report there would be in this output beside the answer.
+		assert.ok(!run.stdout.includes("chains:"), `the TUI session reported on stderr: ${run.stdout.slice(-500)}`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
