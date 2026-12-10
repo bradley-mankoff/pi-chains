@@ -22,12 +22,25 @@
  * registers its models with that API, not anthropic-messages) and a Codex login's the
  * openai-codex-responses API, as on a real Mac; every other provider here uses a test API of its own.
  *
- * A user message that says "probe" makes the model call the probe tool, and the request that follows the
- * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
+ * A user message that says "probe" makes the model call the probe tool, unless a tool result has
+ * already followed it, and the request that follows the tool's result answers in text. The last user
+ * message with "probe" is the prompt, even when a notice the extension leaves after it is nearer the
+ * end of the context. So a test can see one turn that makes a request, runs a tool, and makes
  * another request, which is the continuation pi routes after each tool call.
  *
  * CHAINS_TEST_PROBE_CLEARS_ACCOUNT names an account whose mark the probe tool removes when it runs, so a
  * test can see an account gain usage again while a turn is running its tool.
+ *
+ * CHAINS_TEST_INPUT_CLEARS_PLANNED names a login whose planned mark the provider removes from the shared
+ * file at each new message, so a test can see the mark cleared (by another session's reading, or by the
+ * reset passing) between one turn settling and the person's next message arriving.
+ *
+ * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
+ * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
+ *
+ * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
+ * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
+ * the session is still active, which print mode would otherwise exit past.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -72,10 +85,10 @@ const responseHeaders: Record<string, HeaderSpec> = (() => {
 })();
 
 /** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
-const readSharedFile = (): { accounts?: Record<string, unknown> } => {
+const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
@@ -84,13 +97,36 @@ const readSharedFile = (): { accounts?: Record<string, unknown> } => {
 /** The marks in the Mac's shared accounts file as this request finds them. */
 const sharedAccounts = (): Record<string, unknown> => readSharedFile().accounts ?? {};
 
+/** Remove one login's mark from one section of the shared file, keeping everything else. */
+const removeSharedMark = (section: "accounts" | "planned", account: string): void => {
+	if (!accountsFile) return;
+	try {
+		const file = readSharedFile();
+		const marks = file[section];
+
+		if (marks && marks[account] !== undefined) {
+			delete marks[account];
+			writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
+		}
+	} catch {
+		// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
+	}
+};
+
+/** A test setting read as a number of tokens or milliseconds, or 0 when it names none that parses. */
+const testSettingNumber = (name: string): number => Number(process.env[name] ?? 0) || 0;
+
 /** The messages a request carries, as pi's provider hands them over. */
 type RequestContext = { messages: { role: string; content: unknown }[] };
 
 /** A turn asks for the probe tool when its user message says "probe" and no tool result has come back yet. */
 const asksForProbe = (context: RequestContext): boolean => {
-	const last = context.messages.at(-1);
-	return last?.role === "user" && JSON.stringify(last.content).includes("probe");
+	const messages = context.messages;
+	const promptAt = messages.findLastIndex((message) => message.role === "user" && JSON.stringify(message.content).includes("probe"));
+
+	if (promptAt < 0) {return false;}
+
+	return !messages.slice(promptAt + 1).some((message) => message.role === "toolResult");
 };
 
 /** How many requests each model has had in this process, so a transient failure can pass. */
@@ -109,24 +145,28 @@ const model = (id: string, thinkingLevelMap: Record<string, string | null> = { m
 	maxTokens: 4096,
 });
 
-const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): AssistantMessage => ({
-	role: "assistant",
-	content: [],
-	api: requested.api,
-	provider: requested.provider,
-	model: requested.id,
-	usage: {
-		input: 1,
-		output: 1,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 2,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	},
-	stopReason: "stop",
-	timestamp: Date.now(),
-	...rest,
-});
+const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): AssistantMessage => {
+	const cacheRead = testSettingNumber("CHAINS_TEST_CACHE_READ");
+
+	return {
+		role: "assistant",
+		content: [],
+		api: requested.api,
+		provider: requested.provider,
+		model: requested.id,
+		usage: {
+			input: 1 + cacheRead,
+			output: 1,
+			cacheRead,
+			cacheWrite: 0,
+			totalTokens: 2 + cacheRead,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+		...rest,
+	};
+};
 
 /** The message a model fails with on this attempt, if any. */
 const failureFor = (requested: Model<Api>, attempt: number): string | undefined => {
@@ -147,6 +187,15 @@ const headersFor = (requested: Model<Api>, attempt: number): Record<string, stri
 };
 
 export default function testProvider(pi: ExtensionAPI): void {
+	// At each new message, remove the named login's planned mark from the shared file, as another
+	// session's lower reading or the passing of the reset would while this session sits idle. The
+	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
+	pi.on("input", () => {
+		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
+
+		if (accountToClear) {removeSharedMark("planned", accountToClear);}
+	});
+
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
 		appendFileSync(
 			log,
@@ -195,22 +244,15 @@ export default function testProvider(pi: ExtensionAPI): void {
 		description: "Returns a fixed word, so a test can see a turn continue after a tool call.",
 		parameters: { type: "object", properties: {} },
 		execute: async () => {
+			const delayMs = testSettingNumber("CHAINS_TEST_PROBE_DELAY_MS");
+
+			if (delayMs > 0) {await new Promise((resolve) => setTimeout(resolve, delayMs));}
+
 			// The account named to gain usage while this tool runs loses its mark, as a reset or an
 			// upgrade made it usable again.
 			const accountToClear = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
 
-			if (accountToClear && accountsFile) {
-				try {
-					const file = readSharedFile();
-
-					if (file.accounts && file.accounts[accountToClear] !== undefined) {
-						delete file.accounts[accountToClear];
-						writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
-					}
-				} catch {
-					// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
-				}
-			}
+			if (accountToClear) {removeSharedMark("accounts", accountToClear);}
 
 			return { content: [{ type: "text", text: "probed" }], details: {} };
 		},
