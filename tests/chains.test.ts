@@ -353,7 +353,15 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
 	const stateHome = options.stateHome ? join(dir, options.stateHome) : undefined;
-	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0, probeClearsAccount: options.probeClearsAccount, inputClearsPlannedAccount: options.inputClearsPlannedAccount, cacheRead: options.cacheRead, probeDelayMs: options.probeDelayMs };
+
+	const workspace: Workspace = {
+		dir, home, agentDir, chainsFile, stateHome, runs: 0,
+		probeClearsAccount: options.probeClearsAccount,
+		inputClearsPlannedAccount: options.inputClearsPlannedAccount,
+		cacheRead: options.cacheRead,
+		probeDelayMs: options.probeDelayMs,
+	};
+
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
 
@@ -644,6 +652,22 @@ const assertReached = (run: PiOutput, expected: Array<[string, string, string | 
 		run.requests.map((request) => [request.provider, request.model, request.reasoning]),
 		expected,
 	);
+};
+
+/** Assert the run's one compaction came from the add-on through pi on the login that answered last, and return it. */
+const assertCachedCompactionOnClaudeBridge = (run: PiOutput, workspace: Workspace): SessionLine => {
+	const compactions = run.session.filter((entry) => entry.type === "compaction");
+
+	assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+	assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
+
+	const compacts = readCachedTrace(workspace).filter((line) => line.event === "compact");
+
+	assert.equal(compacts.length, 1, JSON.stringify(readCachedTrace(workspace)));
+	assert.equal(compacts[0].outcome, "cached", "the add-on did not take its cached path");
+	assert.equal(compacts[0].model, "claude-bridge/opus");
+
+	return compactions[0];
 };
 
 /** The marks the provider's message names, or a short default when it names none (pi-chains-c9r). */
@@ -2113,10 +2137,8 @@ test("when its turn ends and the session settles, a session past its threshold c
 			["opencode-go", "flash", "max"],
 			["opencode-go", "flash", "max"],
 		]);
-		const compactions = run.session.filter((entry) => entry.type === "compaction");
-		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
-		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
-		const compactionIndex = run.session.indexOf(compactions[0]);
+		const compaction = assertCachedCompactionOnClaudeBridge(run, workspace);
+		const compactionIndex = run.session.indexOf(compaction);
 		const userMessages = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "user");
 
 		// The compaction belongs to the settled end of the first turn: it lands before the
@@ -2129,10 +2151,6 @@ test("when its turn ends and the session settles, a session past its threshold c
 
 		assert.ok(answeredByNext > compactionIndex, "the next entry answered before the compaction");
 
-		const compacts = readCachedTrace(workspace).filter((line) => line.event === "compact");
-		assert.equal(compacts.length, 1, JSON.stringify(readCachedTrace(workspace)));
-		assert.equal(compacts[0].outcome, "cached", "the add-on did not take its cached path");
-		assert.equal(compacts[0].model, "claude-bridge/opus");
 		assert.match(run.stdout, /answered by flash/);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
@@ -2156,13 +2174,7 @@ test("a turn that ends past its threshold compacts on settling, with no next mes
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", null],
 		]);
-		const compactions = run.session.filter((entry) => entry.type === "compaction");
-		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
-		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
-		const compacts = readCachedTrace(workspace).filter((line) => line.event === "compact");
-		assert.equal(compacts.length, 1, JSON.stringify(readCachedTrace(workspace)));
-		assert.equal(compacts[0].outcome, "cached", "the add-on did not take its cached path");
-		assert.equal(compacts[0].model, "claude-bridge/opus");
+		assertCachedCompactionOnClaudeBridge(run, workspace);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

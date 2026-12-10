@@ -1406,15 +1406,20 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 	}
 };
 
-/** This session's seat turn, when the router state pi keeps on its branch holds one. */
-const sessionTurnOf = (ctx: ExtensionContext, role: string): number | undefined => {
-	let branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
-
+/** This session's branch, when pi can hand it over. */
+const branchOf = (ctx: ExtensionContext): ReturnType<ExtensionContext["sessionManager"]["getBranch"]> | undefined => {
 	try {
-		branch = ctx.sessionManager.getBranch();
+		return ctx.sessionManager.getBranch();
 	} catch {
 		return undefined;
 	}
+};
+
+/** This session's seat turn, when the router state pi keeps on its branch holds one. */
+const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefined => {
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
 
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
@@ -1509,13 +1514,9 @@ const plannedMoveFor = (ctx: ExtensionContext, registered: Chains): Omit<Planned
 
 	if (!entries) {return undefined;}
 
-	let branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+	const branch = branchOf(ctx);
 
-	try {
-		branch = ctx.sessionManager.getBranch();
-	} catch {
-		return undefined;
-	}
+	if (!branch) {return undefined;}
 
 	let seat: SeatRef | undefined;
 
@@ -1548,7 +1549,7 @@ const plannedMoveFor = (ctx: ExtensionContext, registered: Chains): Omit<Planned
 
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
-	const turn = sessionTurnOf(ctx, model.id) ?? readTurn(file.seatTurns) ?? 0;
+	const turn = sessionSeatTurnOf(ctx, model.id) ?? readTurn(file.seatTurns) ?? 0;
 	const destination = plannedDestination(entries, seat, marks, planned, turn, now);
 
 	if (!destination) {return undefined;}
@@ -1646,6 +1647,35 @@ const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> 
 };
 
 /**
+ * Prepare a planned move an idle session owes on the person's next message: compact through pi
+ * on the login that answered last, then hold the move for the note and routing line that run
+ * starts with. Undefined when this is not the moment to prepare one — the session is not idle,
+ * a move is already prepared, or no seat or entry can take the request.
+ */
+const preparePlannedMove = async (
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): Promise<PlannedMove | undefined> => {
+	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
+
+	const key = sessionIdOf(ctx) ?? "";
+
+	if (pending.has(key)) {return undefined;}
+
+	const move = plannedMoveFor(ctx, registered);
+
+	if (!move) {return undefined;}
+
+	const compacted = await compactPlannedThroughPi(ctx);
+	const prepared: PlannedMove = { ...move, compacted };
+
+	pending.set(key, prepared);
+
+	return prepared;
+};
+
+/**
  * When a turn ends and the session has settled idle, compact for a planned move while the answering
  * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
  * settled handlers before the session goes idle, so this compaction runs before the person's next
@@ -1659,21 +1689,9 @@ const onAgentSettled = async (
 	registered: Chains,
 	pending: PendingPlannedMoves,
 ): Promise<void> => {
-	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return;}
+	const prepared = await preparePlannedMove(ctx, registered, pending);
 
-	const key = sessionIdOf(ctx) ?? "";
-
-	if (pending.has(key)) {return;}
-
-	const move = plannedMoveFor(ctx, registered);
-
-	if (!move) {return;}
-
-	const compacted = await compactPlannedThroughPi(ctx);
-
-	pending.set(key, { ...move, compacted });
-
-	if (compacted) {
+	if (prepared?.compacted) {
 		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
 		// timer its turn while this ctx is still active: returning at once lets it fire against a
 		// stale ctx as print mode tears the session down, crashing a process that had finished well.
@@ -1697,21 +1715,9 @@ const onInput = async (
 	registered: Chains,
 	pending: PendingPlannedMoves,
 ): Promise<InputEventResult | undefined> => {
-	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
+	const prepared = await preparePlannedMove(ctx, registered, pending);
 
-	const key = sessionIdOf(ctx) ?? "";
-
-	if (pending.has(key)) {return undefined;}
-
-	const move = plannedMoveFor(ctx, registered);
-
-	if (!move) {return undefined;}
-
-	const compacted = await compactPlannedThroughPi(ctx);
-
-	pending.set(key, { ...move, compacted });
-
-	return { action: "continue" };
+	return prepared ? { action: "continue" } : undefined;
 };
 
 /**

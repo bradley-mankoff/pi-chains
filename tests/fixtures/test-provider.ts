@@ -97,6 +97,25 @@ const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Recor
 /** The marks in the Mac's shared accounts file as this request finds them. */
 const sharedAccounts = (): Record<string, unknown> => readSharedFile().accounts ?? {};
 
+/** Remove one login's mark from one section of the shared file, keeping everything else. */
+const removeSharedMark = (section: "accounts" | "planned", account: string): void => {
+	if (!accountsFile) return;
+	try {
+		const file = readSharedFile();
+		const marks = file[section];
+
+		if (marks && marks[account] !== undefined) {
+			delete marks[account];
+			writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
+		}
+	} catch {
+		// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
+	}
+};
+
+/** A test setting read as a number of tokens or milliseconds, or 0 when it names none that parses. */
+const testSettingNumber = (name: string): number => Number(process.env[name] ?? 0) || 0;
+
 /** The messages a request carries, as pi's provider hands them over. */
 type RequestContext = { messages: { role: string; content: unknown }[] };
 
@@ -127,25 +146,25 @@ const model = (id: string, thinkingLevelMap: Record<string, string | null> = { m
 });
 
 const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): AssistantMessage => {
-	const cacheRead = Number(process.env.CHAINS_TEST_CACHE_READ ?? 0) || 0;
+	const cacheRead = testSettingNumber("CHAINS_TEST_CACHE_READ");
 
 	return {
-	role: "assistant",
-	content: [],
-	api: requested.api,
-	provider: requested.provider,
-	model: requested.id,
-	usage: {
-		input: 1 + cacheRead,
-		output: 1,
-		cacheRead,
-		cacheWrite: 0,
-		totalTokens: 2 + cacheRead,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	},
-	stopReason: "stop",
-	timestamp: Date.now(),
-	...rest,
+		role: "assistant",
+		content: [],
+		api: requested.api,
+		provider: requested.provider,
+		model: requested.id,
+		usage: {
+			input: 1 + cacheRead,
+			output: 1,
+			cacheRead,
+			cacheWrite: 0,
+			totalTokens: 2 + cacheRead,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+		...rest,
 	};
 };
 
@@ -174,18 +193,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 	pi.on("input", () => {
 		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
 
-		if (accountToClear && accountsFile) {
-			try {
-				const file = readSharedFile();
-
-				if (file.planned && file.planned[accountToClear] !== undefined) {
-					delete file.planned[accountToClear];
-					writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
-				}
-			} catch {
-				// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
-			}
-		}
+		if (accountToClear) {removeSharedMark("planned", accountToClear);}
 	});
 
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
@@ -236,7 +244,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		description: "Returns a fixed word, so a test can see a turn continue after a tool call.",
 		parameters: { type: "object", properties: {} },
 		execute: async () => {
-			const delayMs = Number(process.env.CHAINS_TEST_PROBE_DELAY_MS ?? 0) || 0;
+			const delayMs = testSettingNumber("CHAINS_TEST_PROBE_DELAY_MS");
 
 			if (delayMs > 0) {await new Promise((resolve) => setTimeout(resolve, delayMs));}
 
@@ -244,18 +252,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// upgrade made it usable again.
 			const accountToClear = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
 
-			if (accountToClear && accountsFile) {
-				try {
-					const file = readSharedFile();
-
-					if (file.accounts && file.accounts[accountToClear] !== undefined) {
-						delete file.accounts[accountToClear];
-						writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
-					}
-				} catch {
-					// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
-				}
-			}
+			if (accountToClear) {removeSharedMark("accounts", accountToClear);}
 
 			return { content: [{ type: "text", text: "probed" }], details: {} };
 		},
