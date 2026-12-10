@@ -43,7 +43,8 @@
  * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
  * window is the one whose length is 300 minutes, never the one in a named position. A reading at or
- * above the login's threshold (95 percent for a login whose models use the Anthropic API, 90 for one
+ * above the login's threshold (95 percent for a login whose models use a Claude API —
+ * anthropic-messages, or claude-bridge through pi-claude-bridge — 90 for one
  * whose models use the Codex API) writes a planned mark for that login into the same shared file,
  * under "planned", with the reset time the reading gives; a later reading below the threshold, or
  * the reset time passing, clears it. The router treats a login with a planned mark as unable to
@@ -241,8 +242,15 @@ const ROUTING_LOG_LOCK_STALE_MS = 10_000;
  */
 const RETRY_AFTER = 15 * 60 * 1000;
 
-/** The API a Claude login's models use, and the percent of its 5-hour window at which sessions leave it on purpose. */
+/**
+ * The APIs a Claude login's models use, and the percent of its 5-hour window at which sessions
+ * leave it on purpose. Built-in Anthropic models use anthropic-messages; a login through
+ * pi-claude-bridge uses claude-bridge, because the bridge registers its models under that API
+ * name and rebuilds the Anthropic rate-limit headers itself. Both report the same unified
+ * 5h-utilization and 5h-reset headers, so both take the Claude threshold.
+ */
 const ANTHROPIC_API = "anthropic-messages";
+const CLAUDE_BRIDGE_API = "claude-bridge";
 const CLAUDE_MOVE_THRESHOLD = 95;
 
 /** The API a Codex login's models use, and its 5-hour move threshold in percent. */
@@ -604,7 +612,8 @@ const setPlannedMark = (account: string, resetsAt: number, utilization: number, 
 /**
  * Remove one login's planned mark, keeping everything else. Returns whether a live planned mark was
  * there to clear, so the caller logs a clearing once. A mark whose reset time has passed is already
- * cleared in effect, and this removes its entry without a line.
+ * cleared in effect — the router logs and drops it when it first finds it expired, before any
+ * reading from that login can arrive — so this removes its entry without a line of its own.
  */
 const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
 	const file = readAccountsFile(mode);
@@ -617,6 +626,40 @@ const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
 	writeSharedFile({ ...file, planned });
 
 	return wasPlanned;
+};
+
+/**
+ * Remove the planned marks whose reset time has passed, among the logins named, keeping everything
+ * else. Returns each expired mark with its login, so the caller writes one planned_mark_cleared
+ * routing line per mark. The entries leave the shared file here, so no later session finds them
+ * again and logs a second line for the same expiry.
+ */
+const clearExpiredPlannedMarks = (
+	accounts: ReadonlySet<string>,
+	mode?: ExtensionMode,
+): Array<{ account: string; mark: PlannedMark }> => {
+	const file = readAccountsFile(mode);
+
+	if (!isObject(file.planned)) {return [];}
+
+	const now = Date.now();
+	const planned = { ...file.planned };
+	const expired: Array<{ account: string; mark: PlannedMark }> = [];
+
+	for (const account of accounts) {
+		const mark = readPlannedMark(planned[account]);
+
+		if (mark !== undefined && mark.resetsAt <= now) {
+			expired.push({ account, mark });
+			delete planned[account];
+		}
+	}
+
+	if (expired.length === 0) {return [];}
+
+	writeSharedFile({ ...file, planned });
+
+	return expired;
 };
 
 /**
@@ -783,8 +826,9 @@ const headerReset = (headers: Record<string, string>, name: string, now: number)
 /**
  * The 5-hour reading in one provider answer, for the login the router sent the request to, or
  * undefined when the answer reports no 5-hour window for that login's API. The API decides which
- * headers mean what and which threshold applies, never the login's name: Claude logins speak the
- * Anthropic API and report utilization as a fraction, Codex logins the Codex API and report each
+ * headers mean what and which threshold applies, never the login's name: Claude logins speak a
+ * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report
+ * utilization as a fraction, Codex logins the Codex API and report each
  * window as a percent with its length, of which the 5-hour window is the 300-minute one in either
  * slot. Other windows in the same answer are not read.
  */
@@ -793,7 +837,7 @@ const fiveHourReading = (api: string, rawHeaders: Record<string, string>, now: n
 
 	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
 
-	if (api === ANTHROPIC_API) {
+	if (api === ANTHROPIC_API || api === CLAUDE_BRIDGE_API) {
 		const utilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
 
 		if (utilization === undefined) {return undefined;}
@@ -989,6 +1033,34 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			const marks = marksOf(file);
 			const planned = plannedMarksOf(file);
 			const claim = claimOf(request.state);
+
+			// A planned mark whose reset time has passed is cleared when the router first finds it
+			// expired: its entry leaves the shared file and one planned_mark_cleared line is logged,
+			// as for a clearing by a later reading. A failed write never stops the request.
+			try {
+				const chainAccounts = new Set(entries.flatMap((entry) => entry.seats));
+
+				for (const { account, mark } of clearExpiredPlannedMarks(chainAccounts, ctx.mode)) {
+					const entryIndex = entries.findIndex((entry) => entry.seats.includes(account));
+
+					const seat = routingSeatOf(entries, { entry: entryIndex, seat: entries[entryIndex].seats.indexOf(account) });
+
+					const details: RoutingEventDetails = {
+						event: "planned_mark_cleared",
+						role,
+						ctx,
+						from: seat,
+						to: seat,
+						resetsAt: mark.resetsAt,
+					};
+
+					if (mark.utilization !== undefined) {details.utilization = mark.utilization;}
+
+					logRoutingEvent(details);
+				}
+			} catch (error) {
+				reportOnce(`chains: cannot clear expired planned marks in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+			}
 
 			// Whether the account behind one seat may take this request: it has usage, or it is due a retry. A pi
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other

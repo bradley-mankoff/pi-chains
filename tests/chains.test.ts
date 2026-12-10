@@ -1980,13 +1980,23 @@ test("a later reading below the threshold from that login clears its planned mar
 	}
 });
 
-test("a planned mark whose reset time has passed is cleared, and the login may take the request again", () => {
-	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+test("a planned mark whose reset time has passed is cleared, writes one planned_mark_cleared line, and the login may take the request again", () => {
+	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		plannedAccounts: { "claude-bridge": { resetsAt: new Date(Date.now() - 60_000).toISOString(), utilization: 99 } },
 	});
 
-	assertReached(run, [["claude-bridge", "opus", "high"]]);
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
+		const cleared = readRoutingLog(workspace).filter((line) => line.event === "planned_mark_cleared");
+		assert.equal(cleared.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(cleared[0].from, { account: "claude-bridge", model: "opus" });
+		assert.equal(cleared[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a planned mark never gets a retry probe", () => {

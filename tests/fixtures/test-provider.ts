@@ -18,9 +18,9 @@
  * reports with a response, through the same onResponse callback a real provider uses, so
  * pi's after_provider_response event carries them: a value is one header set for every
  * response, or a list whose nth entry is the headers of the nth response to that model
- * (no entry, no headers). A Claude login's models use the anthropic-messages API and a
- * Codex login's the openai-codex-responses API, as on a real Mac; every other provider
- * here uses a test API of its own.
+ * (no entry, no headers). A Claude login's models use the claude-bridge API (pi-claude-bridge
+ * registers its models with that API, not anthropic-messages) and a Codex login's the
+ * openai-codex-responses API, as on a real Mac; every other provider here uses a test API of its own.
  *
  * A user message that says "probe" makes the model call the probe tool, and the request that follows the
  * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
@@ -221,7 +221,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 	// opencode-go and claude-bridge lists hold the models the personal Mac's Chains name, with
 	// the levels pi's catalog gives them: Muse Spark 1.3 tops out at xhigh, DeepSeek v4.1 Flash
 	// offers max. Each provider also names the API its models use, as a real login's do: a
-	// Claude login speaks anthropic-messages and a Codex login openai-codex-responses, whatever
+	// Claude login speaks claude-bridge and a Codex login openai-codex-responses, whatever
 	// the login is called.
 	const accounts: Record<string, ReturnType<typeof model>[]> = {
 		test: [model("alpha"), model("beta")],
@@ -237,7 +237,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
 		"codex-b": "openai-codex-responses",
-		"claude-bridge": "anthropic-messages",
+		"claude-bridge": "claude-bridge",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
