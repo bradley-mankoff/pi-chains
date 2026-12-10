@@ -38,6 +38,16 @@
  * request that answers removes the mark; one that runs out again marks the account afresh. So a
  * plan upgrade or an early reset is noticed within RETRY_AFTER, with no step from the person.
  *
+ * Every routing decision is also written to one routing log shared by every pi session on the
+ * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
+ * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
+ * back on a new message from the person, a mark set, a mark cleared and a retry probe claimed.
+ * Each line names the time, the event, the session, the role, the login and model the session
+ * left and the login and model it moved to, and the reset time when there is one. Lines older
+ * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
+ * sessions in different pi processes neither lose nor interleave each other's lines; a write
+ * that fails is reported once, as a failed accounts write is, and never stops a request.
+ *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
  * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process and continues on the next
@@ -70,7 +80,7 @@
  * and whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
  * was written before triedAt existed, and counts as tried long ago.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -128,6 +138,30 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
+/** One seat a routing line names: the login a session reached a model through, and the model. */
+type RoutingSeat = { account: string; model: string };
+
+/** One routing log line: one routing event, with the session, role and seats it moved between. */
+type RoutingLine = {
+	time: string;
+	event: string;
+	session: string | null;
+	role: string;
+	from: RoutingSeat | null;
+	to: RoutingSeat | null;
+	resetsAt?: string;
+};
+
+/** What one routing event's caller knows: the event's kind and the seats it moved between. */
+type RoutingEventDetails = {
+	event: string;
+	role: string;
+	ctx: ExtensionContext;
+	from: RoutingSeat | null;
+	to: RoutingSeat | null;
+	resetsAt?: number;
+};
+
 /**
  * How far ahead an account is marked when its usage-limit message names no reset time. Twenty minutes:
  * Bead pi-chains-c9r saw a Codex seat marked for the one-hour default answer again 20 minutes later,
@@ -144,6 +178,12 @@ const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+
+/** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
+const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
+/** How long a writer waits for the routing log's lock, and how old a lock must be before it is taken as abandoned. */
+const ROUTING_LOG_LOCK_MS = 10_000;
 
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
@@ -170,6 +210,9 @@ const chainsPath = (): string => {
 /** The Mac's used-up account marks: one file for every pi session, whatever its agent folder. */
 const accountsPath = (): string =>
 	join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-chains", "accounts.json");
+
+/** The Mac's routing log: one file beside the accounts file, shared by every pi session. */
+const routingLogPath = (): string => join(dirname(accountsPath()), "routing.jsonl");
 
 /**
  * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has
@@ -427,14 +470,16 @@ const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionMode): vo
 };
 
 /** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
-const clearMark = (account: string, mode?: ExtensionMode): void => {
+const clearMark = (account: string, mode?: ExtensionMode): boolean => {
 	const file = readAccountsFile(mode);
 
-	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return;}
+	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return false;}
 
 	const accounts = { ...file.accounts };
 	delete accounts[account];
 	writeSharedFile({ ...file, accounts });
+
+	return true;
 };
 
 /**
@@ -574,6 +619,133 @@ const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, a
 const distinctSeats = (entries: Chain): number =>
 	new Set(entries.flatMap((entry, index) => entry.seats.map((_, seat) => seatKey(entries, { entry: index, seat })))).size;
 
+/** The seat a SeatRef names, in the words a routing line uses: its login and its model. */
+const routingSeatOf = (entries: Chain, at: SeatRef): RoutingSeat => ({ account: accountAt(entries, at), model: entries[at.entry].model });
+
+/** The session a log line names, when the context names one. */
+const sessionIdOf = (ctx: ExtensionContext): string | null => {
+	try {
+		return ctx.sessionManager.getSessionId();
+	} catch {
+		return null;
+	}
+};
+
+/** Whether one routing line is older than the log keeps, by the time the line itself names. A line with no readable time is kept. */
+const isAgedOutOfRoutingLog = (line: string, now: number): boolean => {
+	let parsed: unknown;
+
+	try {
+		parsed = JSON.parse(line);
+	} catch {
+		return false;
+	}
+
+	if (!isObject(parsed) || typeof parsed.time !== "string") {return false;}
+
+	const at = Date.parse(parsed.time);
+
+	return Number.isFinite(at) && at < now - ROUTING_LOG_MAX_AGE;
+};
+
+/**
+ * Take the routing log's lock, a folder beside the log only one writer can create, waiting while
+ * another pi process holds it and taking a lock left by a process that died. Returns false when
+ * the lock is never taken in time: the caller then appends without pruning, so its line is not lost.
+ */
+const acquireRoutingLogLock = (lockPath: string): boolean => {
+	const deadline = Date.now() + ROUTING_LOG_LOCK_MS;
+
+	for (;;) {
+		try {
+			mkdirSync(lockPath);
+
+			return true;
+		} catch (error) {
+			if (!isObject(error) || error.code !== "EEXIST") {throw error;}
+		}
+
+		try {
+			if (Date.now() - statSync(lockPath).mtimeMs > ROUTING_LOG_LOCK_MS) {
+				rmSync(lockPath, { recursive: true, force: true });
+				continue;
+			}
+		} catch {
+			// The holder released the lock between the failed create and this look; the wait below retries.
+		}
+
+		if (Date.now() >= deadline) {return false;}
+
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+	}
+};
+
+/**
+ * Append one routing line to the shared log, dropping lines older than ROUTING_LOG_MAX_AGE first.
+ * The lock keeps several pi processes from losing or interleaving each other's lines while the
+ * aged lines are rewritten away. A failed write is reported once and never thrown to the request.
+ */
+const writeRoutingLog = (line: RoutingLine, now: number, mode?: ExtensionMode): void => {
+	const path = routingLogPath();
+
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		const lockPath = `${path}.lock`;
+		const locked = acquireRoutingLogLock(lockPath);
+
+		try {
+			const text = `${JSON.stringify(line)}\n`;
+
+			if (!locked) {
+				appendFileSync(path, text);
+
+				return;
+			}
+
+			let existing = "";
+
+			try {
+				existing = readFileSync(path, "utf8");
+			} catch (error) {
+				if (!isObject(error) || error.code !== "ENOENT") {throw error;}
+			}
+
+			const lines = existing.split("\n").filter(Boolean);
+			const kept = lines.filter((held) => !isAgedOutOfRoutingLog(held, now));
+
+			if (kept.length !== lines.length) {
+				const temp = `${path}.${process.pid}.tmp`;
+				writeFileSync(temp, kept.length > 0 ? `${kept.join("\n")}\n` : "");
+				renameSync(temp, path);
+			}
+
+			appendFileSync(path, text);
+		} finally {
+			if (locked) {rmSync(lockPath, { recursive: true, force: true });}
+		}
+	} catch (error) {
+		reportOnce(`chains: cannot write the routing log ${path}: ${errorMessage(error)}`, mode);
+	}
+};
+
+/** Write one routing event to the shared log. It never throws: no request waits on the log. */
+const logRoutingEvent = (details: RoutingEventDetails): void => {
+	const now = Date.now();
+
+	const line: RoutingLine = {
+		time: new Date(now).toISOString(),
+		event: details.event,
+		session: sessionIdOf(details.ctx),
+		role: details.role,
+		from: details.from,
+		to: details.to,
+	};
+
+	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
+
+	writeRoutingLog(line, now, details.ctx.mode);
+};
+
 /** The turn a session already took, when the state pi keeps on its branch holds one. */
 const turnOf = (state: unknown): number | undefined => (isObject(state) ? readTurn(state.turn) : undefined);
 
@@ -646,6 +818,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 			// climbing, and a session already on the highest entry with usage stays where it is. Within
 			// the entry climbed to, the seat is the session's turn, as for a fresh entry.
 			let chosen: SeatRef | undefined;
+			let climbFrom: SeatRef | undefined;
 
 			if (request.reason === "user" && previous) {
 				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
@@ -654,6 +827,8 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 
 					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => hasUsage(at) && !cooling(at));
 				}
+
+				if (chosen !== undefined) {climbFrom = previous;}
 			}
 
 			// Stay on the seat that answered last while its account has usage: switching costs the
@@ -687,9 +862,51 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain):
 				);
 			}
 
+			// A climb back to a higher entry on a new message from the person, where this route chose to go.
+			if (climbFrom) {
+				logRoutingEvent({ event: "climb_back", role, ctx, from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen) });
+			}
+
+			// A continuation whose last assistant message failed is the request a fall moved to this seat:
+			// agent_before_settle continued the session here, and this route chose where it went. A pi
+			// retry is not a fall, and a climb on a new message from the person is logged as a climb.
+			if (request.reason === "continuation") {
+				const failed = [...request.messages].reverse().find((message) => message.role === "assistant");
+
+				if (failed && failed.role === "assistant" && failed.stopReason === "error" && failed.errorMessage) {
+					const left = seatRefOf(entries, failed);
+
+					if (left && (left.entry !== chosen.entry || left.seat !== chosen.seat)) {
+						const usageLimit = isUsageLimit(failed.errorMessage);
+
+						const details: RoutingEventDetails = {
+							event: usageLimit ? "fall_after_usage_limit" : "fall_after_error",
+							role,
+							ctx,
+							from: routingSeatOf(entries, left),
+							to: routingSeatOf(entries, chosen),
+						};
+
+						if (usageLimit && marks[accountAt(entries, left)]) {details.resetsAt = marks[accountAt(entries, left)].resetsAt;}
+
+						logRoutingEvent(details);
+					}
+				}
+			}
+
 			// A due account is claimed before the request goes out, so the sessions that read the file next skip
 			// it for RETRY_AFTER.
 			const claimed = isDue(marks, account, now) ? claimRetry(account, now, ctx.mode) : undefined;
+
+			if (claimed !== undefined) {
+				logRoutingEvent({
+					event: "retry_probe",
+					role,
+					ctx,
+					from: previous ? routingSeatOf(entries, previous) : null,
+					to: routingSeatOf(entries, chosen),
+				});
+			}
 
 			// Store the turn and the claim only when this request takes them: every later request of the session
 			// reads them back from the branch, and a request that already had them leaves the state alone.
@@ -788,7 +1005,12 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 	if (!seat) {return;}
 
 	try {
-		clearMark(accountAt(entries, seat), ctx.mode);
+		const cleared = clearMark(accountAt(entries, seat), ctx.mode);
+
+		if (cleared) {
+			const seatSeen = routingSeatOf(entries, seat);
+			logRoutingEvent({ event: "mark_cleared", role: model.id, ctx, from: seatSeen, to: seatSeen });
+		}
 	} catch (error) {
 		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
 	}
@@ -842,6 +1064,8 @@ const onBeforeSettle = (
 
 		return undefined;
 	}
+
+	logRoutingEvent({ event: "mark_set", role: model.id, ctx, from: routingSeatOf(entries, seat), to: null, resetsAt: mark });
 
 	const resetsAt = new Date(mark).toISOString();
 
