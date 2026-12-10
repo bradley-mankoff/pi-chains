@@ -167,7 +167,7 @@ type RouterState = { turn?: number; claim?: Claim };
 type RoutedRequest = { role: string; account: string; model: string; api: string };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
-type RoutedHolder = { current: RoutedRequest | undefined };
+type LastRoutedHolder = { current: RoutedRequest | undefined };
 
 /** One 5-hour reading from a provider answer: how much of the window is spent, in percent, and when it resets. */
 type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
@@ -1013,7 +1013,7 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, routed: RoutedHolder): void => {
+const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, lastRouted: LastRoutedHolder): void => {
 	const usedUpMessage = (marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
@@ -1165,7 +1165,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			}
 
 			// The login this request goes to, so its answer's 5-hour reading can be attributed to it.
-			routed.current = { role, account, model: entry.model, api: model.api };
+			lastRouted.current = { role, account, model: entry.model, api: model.api };
 
 			// A climb back to a higher entry on a new message from the person, where this route chose to go.
 			if (climbFrom) {
@@ -1298,32 +1298,32 @@ const fallFromError = (
 const onProviderResponse = (
 	event: { headers: Record<string, string> },
 	ctx: ExtensionContext,
-	routed: RoutedHolder,
+	lastRouted: LastRoutedHolder,
 ): void => {
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return;}
 
-	const sent = routed.current;
+	const routedRequest = lastRouted.current;
 
-	if (!sent || sent.role !== model.id) {return;}
+	if (!routedRequest || routedRequest.role !== model.id) {return;}
 
-	const reading = fiveHourReading(sent.api, event.headers, Date.now());
+	const reading = fiveHourReading(routedRequest.api, event.headers, Date.now());
 
 	if (!reading) {return;}
 
-	const seat: RoutingSeat = { account: sent.account, model: sent.model };
+	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
 
 	try {
 		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(sent.account, reading.resetsAt, reading.percent, ctx.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: sent.role, ctx, from: seat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
+			if (setPlannedMark(routedRequest.account, reading.resetsAt, reading.percent, ctx.mode)) {
+				logRoutingEvent({ event: "planned_mark_set", role: routedRequest.role, ctx, from: seat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
 			}
-		} else if (clearPlannedMark(sent.account, ctx.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: sent.role, ctx, from: seat, to: seat, resetsAt: reading.resetsAt, utilization: reading.percent });
+		} else if (clearPlannedMark(routedRequest.account, ctx.mode)) {
+			logRoutingEvent({ event: "planned_mark_cleared", role: routedRequest.role, ctx, from: seat, to: seat, resetsAt: reading.resetsAt, utilization: reading.percent });
 		}
 	} catch (error) {
-		reportOnce(`chains: cannot update the planned mark on ${sent.account} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
 	}
 };
 
@@ -1438,13 +1438,13 @@ const onBeforeSettle = (
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const { chains, errors } = readChains(path);
-	const routed: RoutedHolder = { current: undefined };
+	const lastRouted: LastRoutedHolder = { current: undefined };
 
-	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, routed);}
+	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, lastRouted);}
 
 	for (const error of errors) {console.error(error);}
 
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
-	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, routed));
+	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
 }

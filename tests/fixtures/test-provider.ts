@@ -72,10 +72,10 @@ const responseHeaders: Record<string, HeaderSpec> = (() => {
 })();
 
 /** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
-const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown> } => {
+const readSharedFile = (): { accounts?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown> };
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
@@ -155,7 +155,6 @@ export default function testProvider(pi: ExtensionAPI): void {
 				model: requested.id,
 				reasoning: options?.reasoning ?? null,
 				accounts: sharedAccounts(),
-				planned: readSharedFile().planned ?? {},
 			})}\n`,
 		);
 		const key = `${requested.provider}/${requested.id}`;

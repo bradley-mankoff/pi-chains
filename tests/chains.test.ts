@@ -45,7 +45,7 @@ type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Recor
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
 
 /** The marks each request found in the shared file when it arrived, as the provider logged them. */
-type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks; planned?: SharedMarks };
+type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks };
 
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
@@ -1876,7 +1876,10 @@ test("a Codex answer at 90 percent of its 300-minute window writes a planned mar
 			["opencode-go", "flash", "max"],
 		]);
 		assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
-		assert.ok(Math.abs(Date.parse(run.plannedMarks["codex-a"].resetsAt) - resetSeconds * 1000) < 1000);
+		assert.ok(
+			Math.abs(Date.parse(run.plannedMarks["codex-a"].resetsAt) - resetSeconds * 1000) < 1000,
+			`the planned mark's reset ${run.plannedMarks["codex-a"].resetsAt} is not the header's reset time`,
+		);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
