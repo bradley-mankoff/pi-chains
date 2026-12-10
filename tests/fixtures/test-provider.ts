@@ -14,8 +14,13 @@
  * first `times` requests fail, for a transient error pi retries; {message, after} lets the
  * first `after` requests answer, for an account that runs out mid-session.
  *
- * CHAINS_TEST_ACCOUNTS names the Mac's shared accounts file. Each logged request carries the marks
- * that file held when the request arrived, so a test can see a retry's claim before its request was sent.
+ * CHAINS_TEST_HEADERS names a JSON object from "provider/model" to the HTTP headers that model
+ * reports with a response, through the same onResponse callback a real provider uses, so
+ * pi's after_provider_response event carries them: a value is one header set for every
+ * response, or a list whose nth entry is the headers of the nth response to that model
+ * (no entry, no headers). A Claude login's models use the anthropic-messages API and a
+ * Codex login's the openai-codex-responses API, as on a real Mac; every other provider
+ * here uses a test API of its own.
  *
  * A user message that says "probe" makes the model call the probe tool, and the request that follows the
  * tool's result answers in text. So a test can see one turn that makes a request, runs a tool, and makes
@@ -50,11 +55,27 @@ const failures: Record<string, Failure> = (() => {
 	}
 })();
 
+/** One response's headers, as a JSON file names them. */
+type HeaderSet = { headers: Record<string, string> };
+
+/** The headers each model reports, by "provider/model": one set always, or a list per response. */
+type HeaderSpec = HeaderSet | Array<HeaderSet>;
+
+const responseHeaders: Record<string, HeaderSpec> = (() => {
+	const path = process.env.CHAINS_TEST_HEADERS;
+	if (!path) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Record<string, HeaderSpec>;
+	} catch {
+		return {};
+	}
+})();
+
 /** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
-const readSharedFile = (): { accounts?: Record<string, unknown> } => {
+const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown> };
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
@@ -107,27 +128,46 @@ const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): Assist
 	...rest,
 });
 
-/** The message a model fails with this time, if any. */
-const failureFor = (requested: Model<Api>): string | undefined => {
+/** The message a model fails with on this attempt, if any. */
+const failureFor = (requested: Model<Api>, attempt: number): string | undefined => {
 	const key = `${requested.provider}/${requested.id}`;
 	const failure = failures[key];
-	const attempt = (attempts.get(key) ?? 0) + 1;
-	attempts.set(key, attempt);
 	if (typeof failure === "string") return failure;
 	if (!failure) return undefined;
 	const first = (failure.after ?? 0) + 1;
 	return attempt >= first && attempt < first + (failure.times ?? Number.POSITIVE_INFINITY) ? failure.message : undefined;
 };
 
+/** The headers this attempt at a model reports, if the test file names any for it. */
+const headersFor = (requested: Model<Api>, attempt: number): Record<string, string> => {
+	const spec = responseHeaders[`${requested.provider}/${requested.id}`];
+	if (!spec) return {};
+	const set = Array.isArray(spec) ? spec[attempt - 1] : spec;
+	return set?.headers ?? {};
+};
+
 export default function testProvider(pi: ExtensionAPI): void {
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
 		appendFileSync(
 			log,
-			`${JSON.stringify({ provider: requested.provider, model: requested.id, reasoning: options?.reasoning ?? null, accounts: sharedAccounts() })}\n`,
+			`${JSON.stringify({
+				provider: requested.provider,
+				model: requested.id,
+				reasoning: options?.reasoning ?? null,
+				accounts: sharedAccounts(),
+				planned: readSharedFile().planned ?? {},
+			})}\n`,
 		);
-		const errorMessage = failureFor(requested);
+		const key = `${requested.provider}/${requested.id}`;
+		const attempt = (attempts.get(key) ?? 0) + 1;
+		attempts.set(key, attempt);
+		const errorMessage = failureFor(requested, attempt);
+		const headers = headersFor(requested, attempt);
 		const stream = createAssistantMessageEventStream();
-		queueMicrotask(() => {
+		queueMicrotask(async () => {
+			if (Object.keys(headers).length > 0) {
+				await options?.onResponse?.({ status: 200, headers }, requested);
+			}
 			if (errorMessage !== undefined) {
 				stream.push({ type: "error", reason: "error", error: message(requested, { stopReason: "error", errorMessage }) });
 				return;
@@ -180,7 +220,9 @@ export default function testProvider(pi: ExtensionAPI): void {
 	// One provider per account, so a mark on one account cannot hide another's models. The
 	// opencode-go and claude-bridge lists hold the models the personal Mac's Chains name, with
 	// the levels pi's catalog gives them: Muse Spark 1.3 tops out at xhigh, DeepSeek v4.1 Flash
-	// offers max.
+	// offers max. Each provider also names the API its models use, as a real login's do: a
+	// Claude login speaks anthropic-messages and a Codex login openai-codex-responses, whatever
+	// the login is called.
 	const accounts: Record<string, ReturnType<typeof model>[]> = {
 		test: [model("alpha"), model("beta")],
 		"codex-a": [model("terra"), model("luna")],
@@ -192,10 +234,15 @@ export default function testProvider(pi: ExtensionAPI): void {
 			model("muse-spark-1.3-contributor", { xhigh: "xhigh", max: null }),
 		],
 	};
+	const apiFor: Record<string, string> = {
+		"codex-a": "openai-codex-responses",
+		"codex-b": "openai-codex-responses",
+		"claude-bridge": "anthropic-messages",
+	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
 			name: `Chains test provider: ${provider}`,
-			api,
+			api: apiFor[provider] ?? api,
 			apiKey: "test-key",
 			baseUrl: "http://localhost:0",
 			models,
