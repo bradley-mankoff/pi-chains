@@ -252,6 +252,8 @@ type Options = {
 	openCodeGoUsage?: JsonValue;
 	/** Stand in for an OpenCode Go usage service that never answers, for a test that a session never waits on it. */
 	openCodeGoUsageHangs?: boolean;
+	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
+	openCodeGoUsageDelayMs?: number;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -276,6 +278,8 @@ type Workspace = {
 	openCodeGoUsage?: string;
 	/** Whether the usage service never answers, when a test sets one. */
 	openCodeGoUsageHangs?: boolean;
+	/** How long the usage service takes to answer, when a test sets one. */
+	openCodeGoUsageDelayMs?: number;
 	runs: number;
 };
 
@@ -369,6 +373,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		cacheRead: options.cacheRead,
 		probeDelayMs: options.probeDelayMs,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
+		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 	};
 
 	mkdirSync(agentDir, { recursive: true });
@@ -466,6 +471,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.openCodeGoUsageHangs) {env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG = "1";}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG;}
+
+	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
+	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
@@ -2162,6 +2170,28 @@ test("when OpenCode Go's usage service never answers, the session finishes its t
 	// A session that waited on the service would take its 8 seconds (or a 5-second timeout on top
 	// of this process's roughly one second); one that never waits finishes in about a second.
 	assert.ok(elapsedMs < 4000, `the session took ${elapsedMs}ms with a usage service that never answers`);
+});
+
+test("when OpenCode Go's usage service answers after the session's last answer, the run still exits 0 promptly", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+	const startedAt = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, 100),
+		openCodeGoUsageDelayMs: 2500,
+	});
+
+	const elapsedMs = Date.now() - startedAt;
+
+	assertReached(run, [
+		["opencode-go", "flash", "max"],
+		["opencode-go", "flash", "max"],
+	]);
+	// The run's exit status is 0 (runPi asserts it): a reading applied through the finished
+	// session's stale context used to escape as an unhandled rejection and exit 1. And the
+	// session does not wait out the service's delay once it is done: shutdown aborts the fetch.
+	assert.ok(elapsedMs < 4000, `the run took ${elapsedMs}ms with a usage service answering 2500ms late`);
 });
 
 test("a second session on a login with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {

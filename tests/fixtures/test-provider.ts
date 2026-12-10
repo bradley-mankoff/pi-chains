@@ -49,8 +49,12 @@
  * other fetch through. Without the file the service answers 404, as it does for a key it does not
  * cover, so an answer carries no reading. CHAINS_TEST_OPENCODE_GO_USAGE_HANG=1 makes the service
  * never answer in any useful time: it settles only when the fetch's own abort signal fires, or
- * after 8 seconds (a timer that does not hold the process open), so a session that waits on it
- * is visibly delayed and one that does not start fetches finishes at once.
+ * after 8 seconds, on a timer that is not unref'd — like a real stalled fetch's open socket, it
+ * holds a print-mode process open until the fetch is aborted, so a session that waits on it
+ * is visibly delayed and one that aborts it on shutdown finishes at once.
+ * CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS answers the service after that many milliseconds, on
+ * the same kind of timer, so a test can see a reading arrive after the session's last answer:
+ * the fetch's abort signal still cuts it short, as a real fetch's does.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -160,8 +164,40 @@ globalThis.fetch = (input: unknown, init?: unknown) => {
 		const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
 
 		return new Promise<Response>((resolve, reject) => {
+			// Not unref'd: a stalled fetch's open socket holds the process open, and this timer
+			// must do the same until the abort below (a shutdown, or the fetch's own timeout) fires.
 			const timer = setTimeout(() => resolve(new Response("{}", { status: 503 })), 8000);
-			timer.unref();
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				reject(new Error("aborted"));
+			}, { once: true });
+		});
+	}
+
+	const delayMs = Number(process.env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS ?? 0) || 0;
+
+	if (delayMs > 0) {
+		const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+		const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+
+		return new Promise<Response>((resolve, reject) => {
+			// Not unref'd, as a socket in flight is not: the process stays open for the delay
+			// unless the fetch's abort signal ends it first.
+			const timer = setTimeout(() => {
+				let body = "{}";
+				let status = 404;
+
+				if (path) {
+					try {
+						body = readFileSync(path, "utf8");
+						status = 200;
+					} catch {
+						// An unreadable usage file answers as the service does for a key it does not cover.
+					}
+				}
+
+				resolve(new Response(body, { status, headers: { "content-type": "application/json" } }));
+			}, delayMs);
 			signal?.addEventListener("abort", () => {
 				clearTimeout(timer);
 				reject(new Error("aborted"));
