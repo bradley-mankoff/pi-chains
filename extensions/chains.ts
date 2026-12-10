@@ -48,11 +48,18 @@
  * rolling percent and no reset time, so it cannot say how much of the 5-hour window is spent across
  * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
  * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
- * monthly ones — so an OpenCode Go answer fetches that service once, with the login's own key,
- * and only its rolling meter is read. The fetch is the one extra request this reading costs: the
+ * monthly ones — so an OpenCode Go answer starts one fetch of that service, with the login's own
+ * key, and only its rolling meter is read. The fetch never blocks the answer: pi awaits this
+ * event before the answer streams, so the fetch runs beside it with a 5-second timeout, at most
+ * once a minute per login, and its reading writes the planned mark whenever it arrives, taking
+ * effect on the session's next request; a slow or hung service delays nothing, and Escape is
+ * never held up by it. The fetch is still the one extra request this reading costs: the
  * service is the only source that gives the rolling percent. A login is an OpenCode Go login by
- * the provider its models come from, never by its name or its API, since its models speak several
- * APIs. An answer with no reading — no key, a failed fetch, no rolling meter — changes nothing
+ * its models' base URL, which starts with https://opencode.ai/inference/go/ (the models on this
+ * Mac use /openai/v1, /anthropic, /google/v1beta and /systemone/v1 under it), never by its name
+ * or its API, since its models speak several APIs; such a login is read only through the usage
+ * service, never through the Claude or Codex header path. An answer with no reading — no key, a
+ * failed fetch, no rolling meter — changes nothing
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. A login's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
  * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
@@ -216,8 +223,8 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
-/** The request the router last sent: its role, login, model and the API that login's models use. */
-type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string };
+/** The request the router last sent: its role, login, model, the API and base URL its models use. */
+type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
@@ -313,13 +320,23 @@ const CODEX_API = "openai-codex-responses";
 const CODEX_MOVE_THRESHOLD = 90;
 
 /**
- * The provider an OpenCode Go login's models come from, and OpenCode Go's default 5-hour move
+ * OpenCode Go logins are known by their models' base URL, and its default 5-hour move
  * threshold in percent: 95, for the $10/month plan, unless "accounts" names the login's own.
- * The provider decides, never the login's name or the API its models use, since OpenCode Go
- * models speak several APIs.
+ * The base URL decides, never the login's name or the API its models use, since OpenCode Go
+ * models speak several APIs and a Mac may register more than one OpenCode Go login, each under
+ * its own provider name.
  */
-const OPENCODE_GO_PROVIDER = "opencode-go";
+const OPENCODE_GO_BASE_URL_PREFIX = "https://opencode.ai/inference/go/";
 const OPENCODE_GO_MOVE_THRESHOLD = 95;
+
+/** How long an OpenCode Go usage fetch may run before it is aborted and its reading dropped: a slow service never delays a session. */
+const OPENCODE_GO_USAGE_TIMEOUT_MS = 5000;
+
+/** How often at most one login's usage service is fetched, in this pi process: answers in a tool loop do not each spend a fetch. */
+const OPENCODE_GO_USAGE_INTERVAL_MS = 60_000;
+
+/** When each login's usage service was last fetched, in this pi process, keyed by login. */
+const openCodeGoUsageFetchedAt = new Map<string, number>();
 
 /**
  * OpenCode Go's usage service: the only source that publishes its rolling 5-hour percent spent
@@ -1280,8 +1297,8 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			}
 
 			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
-			// and the provider its models come from, which is how an OpenCode Go login is known.
-			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider };
+			// and its models' base URL, which is how an OpenCode Go login is known.
+			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "" };
 
 			// A climb back to a higher entry on a new message from the person, where this route chose to go.
 			if (climbFrom) {
@@ -1445,7 +1462,10 @@ const openCodeGoFiveHourReading = async (
 
 		if (!apiKey) {return undefined;}
 
-		const response = await fetch(OPENCODE_GO_USAGE_URL, { headers: { Authorization: `Bearer ${apiKey}` } });
+		const response = await fetch(OPENCODE_GO_USAGE_URL, {
+			headers: { Authorization: `Bearer ${apiKey}` },
+			signal: AbortSignal.timeout(OPENCODE_GO_USAGE_TIMEOUT_MS),
+		});
 
 		if (!response.ok) {return undefined;}
 
@@ -1476,40 +1496,16 @@ const openCodeGoFiveHourReading = async (
 };
 
 /**
- * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
- * At or above the login's threshold it writes the login's planned mark, so every session's next
- * request leaves the login; below it, it clears the mark. A planned mark is never touched by a
- * successful answer on its own: those clear used-up marks (clearAnsweringMark), and a login past
- * its threshold answered successfully by definition. Setting and clearing each write one routing
+ * Apply one 5-hour reading attributed to the login the router sent that request to. At or above
+ * the login's threshold it writes the login's planned mark, so every session's next request
+ * leaves the login; below it, it clears the mark. Setting and clearing each write one routing
  * line. A failed write is reported once and never thrown into the response being read.
  */
-const onProviderResponse = async (
-	event: { status: number; headers: Record<string, string> },
+const applyFiveHourReading = (
+	reading: FiveHourReading,
+	routedRequest: RoutedRequest,
 	ctx: ExtensionContext,
-	lastRouted: LastRoutedHolder,
-	moveThresholds: MoveThresholds,
-): Promise<void> => {
-	const model = ctx.model;
-
-	if (!model || model.provider !== "chain") {return;}
-
-	const routedRequest = lastRouted.current;
-
-	if (!routedRequest || routedRequest.role !== model.id) {return;}
-
-	const now = Date.now();
-	let reading: FiveHourReading | undefined;
-
-	// An OpenCode Go login is known by the provider its models come from, and its reading comes
-	// from its usage service on a successful answer, never from headers its models' APIs report.
-	if (routedRequest.provider === OPENCODE_GO_PROVIDER) {
-		reading = event.status >= 200 && event.status < 300 ? await openCodeGoFiveHourReading(ctx, routedRequest, moveThresholds, now) : undefined;
-	} else {
-		reading = fiveHourReading(routedRequest.api, routedRequest.account, moveThresholds, event.headers, now);
-	}
-
-	if (!reading) {return;}
-
+): void => {
 	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
 
 	try {
@@ -1523,6 +1519,56 @@ const onProviderResponse = async (
 	} catch (error) {
 		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
 	}
+};
+
+/**
+ * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
+ * A successful answer on its own never touches a planned mark: those clear used-up marks
+ * (clearAnsweringMark), and a login past its threshold answered successfully by definition.
+ *
+ * An OpenCode Go login — known by its models' base URL — starts a usage-service fetch beside
+ * the answer and returns at once: pi awaits this handler before the answer streams, so awaiting
+ * the fetch would delay every answer by a service round trip and hang the turn outright if the
+ * service stalled. The fetch is throttled to once a minute per login and carries a 5-second
+ * timeout; when its reading arrives it is applied then, taking effect on the session's next
+ * request. Every other login's reading comes from this answer's headers, as before.
+ */
+const onProviderResponse = (
+	event: { status: number; headers: Record<string, string> },
+	ctx: ExtensionContext,
+	lastRouted: LastRoutedHolder,
+	moveThresholds: MoveThresholds,
+): void => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain") {return;}
+
+	const routedRequest = lastRouted.current;
+
+	if (!routedRequest || routedRequest.role !== model.id) {return;}
+
+	const now = Date.now();
+
+	// An OpenCode Go login is known by its models' base URL, and its reading comes only from its
+	// usage service on a successful answer, never from headers its models' APIs report.
+	if (routedRequest.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
+		if (event.status < 200 || event.status >= 300) {return;}
+
+		const fetchedAt = openCodeGoUsageFetchedAt.get(routedRequest.account);
+
+		if (fetchedAt !== undefined && now - fetchedAt < OPENCODE_GO_USAGE_INTERVAL_MS) {return;}
+
+		openCodeGoUsageFetchedAt.set(routedRequest.account, now);
+		void openCodeGoFiveHourReading(ctx, routedRequest, moveThresholds, now).then((reading) => {
+			if (reading) {applyFiveHourReading(reading, routedRequest, ctx);}
+		});
+
+		return;
+	}
+
+	const reading = fiveHourReading(routedRequest.api, routedRequest.account, moveThresholds, event.headers, now);
+
+	if (reading) {applyFiveHourReading(reading, routedRequest, ctx);}
 };
 
 /**

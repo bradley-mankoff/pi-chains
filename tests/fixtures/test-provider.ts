@@ -47,7 +47,10 @@
  * answer a rolling 5-hour reading without the extension spending a real request on the service:
  * this file stands in for that service at the edge, answering only that URL and passing every
  * other fetch through. Without the file the service answers 404, as it does for a key it does not
- * cover, so an answer carries no reading.
+ * cover, so an answer carries no reading. CHAINS_TEST_OPENCODE_GO_USAGE_HANG=1 makes the service
+ * never answer in any useful time: it settles only when the fetch's own abort signal fires, or
+ * after 8 seconds (a timer that does not hold the process open), so a session that waits on it
+ * is visibly delayed and one that does not start fetches finishes at once.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -151,6 +154,19 @@ globalThis.fetch = (input: unknown, init?: unknown) => {
 
 	if (!url.includes("opencode.ai") || !url.includes("/inference/go/v1/usage")) {
 		return realFetch(input as never, init as never);
+	}
+
+	if (process.env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG === "1") {
+		const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+
+		return new Promise<Response>((resolve, reject) => {
+			const timer = setTimeout(() => resolve(new Response("{}", { status: 503 })), 8000);
+			timer.unref();
+			signal?.addEventListener("abort", () => {
+				clearTimeout(timer);
+				reject(new Error("aborted"));
+			}, { once: true });
+		});
 	}
 
 	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
@@ -311,18 +327,29 @@ export default function testProvider(pi: ExtensionAPI): void {
 			model("deepseek-v4.1-flash"),
 			model("muse-spark-1.3-contributor", { xhigh: "xhigh", max: null }),
 		],
+		// A second OpenCode Go login under another name, its models speaking the Anthropic API:
+		// recognised by its base URL, never by its name, and read through the usage service,
+		// never through Claude's headers.
+		"opencode-go-b": [model("flash")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
 		"codex-b": "openai-codex-responses",
 		"claude-bridge": "claude-bridge",
+		"opencode-go-b": "anthropic-messages",
+	};
+	// OpenCode Go logins point at its inference service, under the paths its models use there;
+	// every other provider here points at a dead local address.
+	const baseUrlFor: Record<string, string> = {
+		"opencode-go": "https://opencode.ai/inference/go/openai/v1",
+		"opencode-go-b": "https://opencode.ai/inference/go/anthropic",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
 			name: `Chains test provider: ${provider}`,
 			api: apiFor[provider] ?? api,
 			apiKey: "test-key",
-			baseUrl: "http://localhost:0",
+			baseUrl: baseUrlFor[provider] ?? "http://localhost:0",
 			models,
 			streamSimple,
 		});
