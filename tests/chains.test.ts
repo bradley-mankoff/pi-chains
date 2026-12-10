@@ -2393,7 +2393,7 @@ test('with "accounts": { "codex-a": 98 } in the Chains file, a Codex reading of 
 	assert.deepEqual(Object.keys(at98.plannedMarks), ["codex-a"]);
 });
 
-test("a login not listed under \"accounts\" keeps its provider's default: Claude 95 and Codex 90", () => {
+test("a Claude login not listed under \"accounts\" keeps its provider's default: 95 percent", () => {
 	const claude = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({
 			accounts: { "codex-a": 98 },
@@ -2411,7 +2411,9 @@ test("a login not listed under \"accounts\" keeps its provider's default: Claude
 		["opencode-go", "flash", "max"],
 	]);
 	assert.deepEqual(Object.keys(claude.plannedMarks), ["claude-bridge"]);
+});
 
+test("a Codex login not listed under \"accounts\" keeps its provider's default: 90 percent", () => {
 	const codex = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({
 			accounts: { "codex-a": 98 },

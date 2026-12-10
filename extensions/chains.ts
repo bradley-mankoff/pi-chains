@@ -473,11 +473,11 @@ const readChains = (path: string): ChainsRead => {
 	const moveThresholds: MoveThresholds = {};
 	const errors: Array<string> = [];
 
-	for (const [role, value] of Object.entries(read.file)) {
+	for (const [key, value] of Object.entries(read.file)) {
 		// "accounts" is reserved for the logins' move thresholds, so it is never a role: a bad
 		// entry is reported like a malformed role, that login keeps its provider's default, and
 		// every role still registers.
-		if (role === "accounts") {
+		if (key === "accounts") {
 			if (!isObject(value)) {
 				errors.push(`chains: ${path} "accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100`);
 				continue;
@@ -496,14 +496,14 @@ const readChains = (path: string): ChainsRead => {
 		}
 
 		// One bad role does not take the other Chains with it.
-		const chain = readChain(role, value);
+		const chain = readChain(key, value);
 
 		if ("problem" in chain) {
 			errors.push(`chains: ${path} ${chain.problem}`);
 			continue;
 		}
 
-		chains[role] = chain.entries;
+		chains[key] = chain.entries;
 	}
 
 	return { chains, errors, moveThresholds };
@@ -917,6 +917,9 @@ const fiveHourReading = (
 
 	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
 
+	// The login's own threshold when "accounts" names it; each branch below falls back to its provider's default.
+	const loginThreshold = moveThresholds[account];
+
 	if (api === ANTHROPIC_API || api === CLAUDE_BRIDGE_API) {
 		const utilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
 
@@ -926,7 +929,7 @@ const fiveHourReading = (
 			// The unified utilization is a fraction spent; a value past 1 is already a percent.
 			percent: utilization > 1 ? utilization : utilization * 100,
 			resetsAt: headerReset(headers, "anthropic-ratelimit-unified-5h-reset", now),
-			threshold: moveThresholds[account] ?? CLAUDE_MOVE_THRESHOLD,
+			threshold: loginThreshold ?? CLAUDE_MOVE_THRESHOLD,
 		};
 	}
 
@@ -938,7 +941,7 @@ const fiveHourReading = (
 
 			if (percent === undefined) {return undefined;}
 
-			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: moveThresholds[account] ?? CODEX_MOVE_THRESHOLD };
+			return { percent, resetsAt: headerReset(headers, `x-codex-${slot}-reset-at`, now), threshold: loginThreshold ?? CODEX_MOVE_THRESHOLD };
 		}
 	}
 
