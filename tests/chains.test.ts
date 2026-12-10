@@ -248,6 +248,12 @@ type Options = {
 	cacheRead?: number;
 	/** How long, in milliseconds, the probe tool waits when it runs. */
 	probeDelayMs?: number;
+	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
+	openCodeGoUsage?: JsonValue;
+	/** Stand in for an OpenCode Go usage service that never answers, for a test that a session never waits on it. */
+	openCodeGoUsageHangs?: boolean;
+	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
+	openCodeGoUsageDelayMs?: number;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -268,6 +274,12 @@ type Workspace = {
 	cacheRead?: number;
 	/** How long the probe tool waits, when a test sets one. */
 	probeDelayMs?: number;
+	/** OpenCode Go's usage-service payload file, when a test sets one. */
+	openCodeGoUsage?: string;
+	/** Whether the usage service never answers, when a test sets one. */
+	openCodeGoUsageHangs?: boolean;
+	/** How long the usage service takes to answer, when a test sets one. */
+	openCodeGoUsageDelayMs?: number;
 	runs: number;
 };
 
@@ -360,6 +372,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		inputClearsPlannedAccount: options.inputClearsPlannedAccount,
 		cacheRead: options.cacheRead,
 		probeDelayMs: options.probeDelayMs,
+		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
+		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 	};
 
 	mkdirSync(agentDir, { recursive: true });
@@ -382,6 +396,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	if (options.failures) {writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));}
 
 	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
+
+	if (options.openCodeGoUsage !== undefined) {
+		workspace.openCodeGoUsage = join(dir, "opencode-go-usage.json");
+		writeFileSync(workspace.openCodeGoUsage, JSON.stringify(options.openCodeGoUsage));
+	}
 
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
 
@@ -446,6 +465,15 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.probeDelayMs !== undefined) {env.CHAINS_TEST_PROBE_DELAY_MS = String(workspace.probeDelayMs);}
 	else {delete env.CHAINS_TEST_PROBE_DELAY_MS;}
+
+	if (workspace.openCodeGoUsage !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE = workspace.openCodeGoUsage;}
+	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE;}
+
+	if (workspace.openCodeGoUsageHangs) {env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG = "1";}
+	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG;}
+
+	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
+	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
@@ -1882,6 +1910,25 @@ const claudeChain = JSON.stringify({
 	],
 });
 
+const openCodeGoChain = JSON.stringify({
+	work: [
+		{ model: "opencode-go/flash", thinking: "max" },
+		{ model: "claude-bridge/opus", thinking: "high" },
+	],
+});
+
+/**
+ * An OpenCode Go usage-service payload, as GET /inference/go/v1/usage returns it: a rolling
+ * 5-hour meter beside the weekly and monthly ones, each a percent spent with its reset time.
+ */
+const openCodeGoUsage = (rollingPercent: number, resetsAt: string, weeklyPercent = 0, monthlyPercent = 0) => ({
+	usage: {
+		rolling: { status: "ok", percent: rollingPercent, resetsAt },
+		weekly: { status: "ok", percent: weeklyPercent, resetsAt },
+		monthly: { status: "ok", percent: monthlyPercent, resetsAt },
+	},
+});
+
 test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that login, and the person's next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -1997,6 +2044,154 @@ test("a Codex answer carrying only a weekly window in primary at 95 percent writ
 		["codex-a", "terra", "high"],
 	]);
 	assert.deepEqual(run.plannedMarks, {});
+});
+
+test("an OpenCode Go answer at 95 percent of its rolling 5-hour window writes a planned mark for the opencode-go login, the same turn stays on that login, and the person's next message goes to the next entry", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(95, resetsAt),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		// The request after the tool result stays on the marked login, finishing the turn there;
+		// the next message from the person goes to the next entry.
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["opencode-go"]);
+		assert.ok(
+			Math.abs(Date.parse(run.plannedMarks["opencode-go"].resetsAt) - Date.parse(resetsAt)) < 1000,
+			`the planned mark's reset ${run.plannedMarks["opencode-go"].resetsAt} is not the usage service's reset time`,
+		);
+		assert.equal(run.plannedMarks["opencode-go"].utilization, 95);
+		const sets = readRoutingLog(workspace).filter((line) => line.event === "planned_mark_set");
+		assert.equal(sets.length, 1);
+		assert.deepEqual(sets[0].from, { account: "opencode-go", model: "flash" });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an OpenCode Go answer at 94 percent of its rolling 5-hour window writes no planned mark, and the session stays on that login", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(94, resetsAt),
+	});
+
+	assertReached(run, [
+		["opencode-go", "flash", "max"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
+test("OpenCode Go's weekly and monthly meters at 100 percent write no planned mark", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, 100),
+	});
+
+	assertReached(run, [
+		["opencode-go", "flash", "max"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
+test("an OpenCode Go answer that carries no reading changes nothing and reports nothing", () => {
+	const workspace = makeWorkspace({ chainsFile: openCodeGoChain });
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+		assert.deepEqual(readRoutingLog(workspace), []);
+		assert.ok(!run.stderr.includes("chains:"), `the session reported a problem no reading caused: ${run.stderr}`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an OpenCode Go login under another name is known by its models' base URL: at 95 percent of its rolling window it writes a planned mark for that login, and the next message goes to the next entry", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "opencode-go-b/flash", thinking: "max" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		openCodeGoUsage: openCodeGoUsage(95, resetsAt),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["opencode-go-b", "flash", "max"],
+			["opencode-go-b", "flash", "max"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["opencode-go-b"]);
+		assert.equal(run.plannedMarks["opencode-go-b"].utilization, 95);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when OpenCode Go's usage service never answers, the session finishes its turn without waiting on it", () => {
+	const startedAt = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: openCodeGoChain,
+		openCodeGoUsageHangs: true,
+	});
+
+	const elapsedMs = Date.now() - startedAt;
+
+	assertReached(run, [
+		["opencode-go", "flash", "max"],
+		["opencode-go", "flash", "max"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+	// A session that waited on the service would take its 8 seconds (or a 5-second timeout on top
+	// of this process's roughly one second); one that never waits finishes in about a second.
+	assert.ok(elapsedMs < 4000, `the session took ${elapsedMs}ms with a usage service that never answers`);
+});
+
+test("when OpenCode Go's usage service answers after the session's last answer, the run still exits 0 promptly", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+	const startedAt = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, 100),
+		openCodeGoUsageDelayMs: 2500,
+	});
+
+	const elapsedMs = Date.now() - startedAt;
+
+	assertReached(run, [
+		["opencode-go", "flash", "max"],
+		["opencode-go", "flash", "max"],
+	]);
+	// The run's exit status is 0 (runPi asserts it): a reading applied through the finished
+	// session's stale context used to escape as an unhandled rejection and exit 1. And the
+	// session does not wait out the service's delay once it is done: shutdown aborts the fetch.
+	assert.ok(elapsedMs < 4000, `the run took ${elapsedMs}ms with a usage service answering 2500ms late`);
 });
 
 test("a second session on a login with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {

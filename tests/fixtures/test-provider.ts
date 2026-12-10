@@ -41,6 +41,20 @@
  * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
  * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
  * the session is still active, which print mode would otherwise exit past.
+ *
+ * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
+ * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
+ * answer a rolling 5-hour reading without the extension spending a real request on the service:
+ * this file stands in for that service at the edge, answering only that URL and passing every
+ * other fetch through. Without the file the service answers 404, as it does for a key it does not
+ * cover, so an answer carries no reading. CHAINS_TEST_OPENCODE_GO_USAGE_HANG=1 makes the service
+ * never answer in any useful time: it settles only when the fetch's own abort signal fires, or
+ * after 8 seconds, on a timer that is not unref'd — like a real stalled fetch's open socket, it
+ * holds a print-mode process open until the fetch is aborted, so a session that waits on it
+ * is visibly delayed and one that aborts it on shutdown finishes at once.
+ * CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS answers the service after that many milliseconds, on
+ * the same kind of timer, so a test can see a reading arrive after the session's last answer:
+ * the fetch's abort signal still cuts it short, as a real fetch's does.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -132,6 +146,64 @@ const asksForProbe = (context: RequestContext): boolean => {
 /** How many requests each model has had in this process, so a transient failure can pass. */
 const attempts = new Map<string, number>();
 
+/**
+ * Stand in for OpenCode Go's usage service: the one URL the extension fetches beside a response,
+ * answered from CHAINS_TEST_OPENCODE_GO_USAGE when a test names one and 404 otherwise. Every other
+ * fetch goes to the real one untouched.
+ */
+const realFetch = globalThis.fetch;
+
+/** The usage service's answer from CHAINS_TEST_OPENCODE_GO_USAGE, or 404 as it gives a key it does not cover. */
+const usageResponse = (): Response => {
+	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+
+	if (path) {
+		try {
+			return new Response(readFileSync(path, "utf8"), { status: 200, headers: { "content-type": "application/json" } });
+		} catch {
+			// An unreadable usage file answers as the service does for a key it does not cover.
+		}
+	}
+
+	return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
+};
+
+/**
+ * A usage answer after a delay, on a timer that is not unref'd — as a socket in flight is not,
+ * it holds a print-mode process open until the fetch's abort signal ends it first. Settling is
+ * only the timer or the abort, so a session waiting on it is visibly delayed and one that aborts
+ * it on shutdown finishes at once.
+ */
+const delayedUsageResponse = (delayMs: number, init: unknown, respond: () => Response): Promise<Response> => {
+	const signal = (init as { signal?: AbortSignal } | undefined)?.signal;
+
+	return new Promise<Response>((resolve, reject) => {
+		const timer = setTimeout(() => resolve(respond()), delayMs);
+		signal?.addEventListener("abort", () => {
+			clearTimeout(timer);
+			reject(new Error("aborted"));
+		}, { once: true });
+	});
+};
+
+globalThis.fetch = (input: unknown, init?: unknown) => {
+	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
+
+	if (!url.includes("opencode.ai") || !url.includes("/inference/go/v1/usage")) {
+		return realFetch(input as never, init as never);
+	}
+
+	if (process.env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG === "1") {
+		return delayedUsageResponse(8000, init, () => new Response("{}", { status: 503 }));
+	}
+
+	const delayMs = Number(process.env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS ?? 0) || 0;
+
+	if (delayMs > 0) {return delayedUsageResponse(delayMs, init, usageResponse);}
+
+	return Promise.resolve(usageResponse());
+};
+
 const model = (id: string, thinkingLevelMap: Record<string, string | null> = { max: "max" }) => ({
 	id,
 	name: id[0].toUpperCase() + id.slice(1),
@@ -213,9 +285,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		const headers = headersFor(requested, attempt);
 		const stream = createAssistantMessageEventStream();
 		queueMicrotask(async () => {
-			if (Object.keys(headers).length > 0) {
-				await options?.onResponse?.({ status: 200, headers }, requested);
-			}
+			// Every answer reports its response, headers or not, as a real provider does, so pi's
+			// after_provider_response event fires for each one; an answer with no headers carries
+			// no header reading.
+			await options?.onResponse?.({ status: 200, headers }, requested);
 			if (errorMessage !== undefined) {
 				stream.push({ type: "error", reason: "error", error: message(requested, { stopReason: "error", errorMessage }) });
 				return;
@@ -274,18 +347,29 @@ export default function testProvider(pi: ExtensionAPI): void {
 			model("deepseek-v4.1-flash"),
 			model("muse-spark-1.3-contributor", { xhigh: "xhigh", max: null }),
 		],
+		// A second OpenCode Go login under another name, its models speaking the Anthropic API:
+		// recognised by its base URL, never by its name, and read through the usage service,
+		// never through Claude's headers.
+		"opencode-go-b": [model("flash")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
 		"codex-b": "openai-codex-responses",
 		"claude-bridge": "claude-bridge",
+		"opencode-go-b": "anthropic-messages",
+	};
+	// OpenCode Go logins point at its inference service, under the paths its models use there;
+	// every other provider here points at a dead local address.
+	const baseUrlFor: Record<string, string> = {
+		"opencode-go": "https://opencode.ai/inference/go/openai/v1",
+		"opencode-go-b": "https://opencode.ai/inference/go/anthropic",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
 			name: `Chains test provider: ${provider}`,
 			api: apiFor[provider] ?? api,
 			apiKey: "test-key",
-			baseUrl: "http://localhost:0",
+			baseUrl: baseUrlFor[provider] ?? "http://localhost:0",
 			models,
 			streamSimple,
 		});
