@@ -1,0 +1,67 @@
+"""Drive one pi TUI session in a real terminal, for the Chains tests.
+
+Usage: python3 tui-driver.py <prompt> <answered-by> <pi args...>
+
+Forks pi under a pseudo-terminal, types the prompt once pi's footer shows the
+editor is ready, and stops pi once the answering text is on screen. Everything
+the terminal showed, stdout and stderr together, is written to stdout. Exits 0
+when the answer was seen, 1 when pi never answered within 30 seconds.
+
+A pseudo-terminal is the only way pi enters its TUI mode: with stdin or stdout
+not a terminal it runs in print mode instead, where ctx.mode is never "tui".
+Node has no pseudo-terminal of its own, so this driver stands in for the
+terminal a person would type into. It holds no Chains logic: it only types,
+waits for the words it was told to wait for, and reports what the screen showed.
+"""
+
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+prompt, answered_by, pi_args = sys.argv[1], sys.argv[2], sys.argv[3:]
+
+pid, fd = pty.fork()
+
+if pid == 0:
+    os.execvpe("pi", ["pi", *pi_args], os.environ)
+
+output = b""
+sent = False
+deadline = time.time() + 30
+
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+
+    if ready:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b""
+
+        if data:
+            output += data
+
+    if not sent and b"commands" in output:
+        time.sleep(0.3)
+        os.write(fd, f"{prompt}\r".encode())
+        sent = True
+
+    if sent and answered_by.encode() in output:
+        break
+
+try:
+    os.kill(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+
+try:
+    os.waitpid(pid, 0)
+except ChildProcessError:
+    pass
+
+sys.stdout.buffer.write(output)
+sys.stdout.buffer.flush()
+sys.exit(0 if answered_by.encode() in output else 1)
