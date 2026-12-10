@@ -48,18 +48,38 @@
  * whose models use the Codex API) writes a planned mark for that login into the same shared file,
  * under "planned", with the reset time the reading gives; a later reading below the threshold, or
  * the reset time passing, clears it. The router treats a login with a planned mark as unable to
- * take a request while any other seat or entry of the Chain can — staying, falling and the climb
- * back on a new message from the person all skip it — but uses it rather than failing when nothing
- * else can, so a session partway through a turn moves at its next request and a session with
- * nowhere else to go keeps working. A planned mark gets no retry probe, and a used-up mark on the
- * same login takes precedence over it. Weekly and monthly windows are never read here, and logins
- * on other APIs keep today's behaviour.
+ * take a request while any other seat or entry of the Chain can — falling, the climb back and
+ * staying on a new message from the person all skip it — but a request inside the running turn
+ * (a continuation after a tool result, a retry, or a direct request) stays on the seat that
+ * answered last even when that login carries a planned mark, so the turn finishes on the login
+ * that answered last. A login with nowhere else to go keeps working. A planned mark gets no
+ * retry probe, and a used-up mark on the same login takes precedence over it. Weekly and
+ * monthly windows are never read here, and logins on other APIs keep today's behaviour.
+ *
+ * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), the session
+ * asks pi to compact with ctx.compact(), while the answering model's cache is still warm: pi
+ * awaits the settled handlers, so the compaction finishes before the session goes idle for the
+ * person's next message, whose request then routes past the planned login by the router's rules.
+ * A session that was already idle on the login when another session's reading set the mark has no
+ * settled moment of its own, so its next message compacts the same way from the input event,
+ * waiting for the compaction to finish. Either way the cached-compaction add-on answers through
+ * session_before_compact with its warm-cache compaction on the model that answered last. pi-chains
+ * builds no compaction or summary request of its own and adds no fallback compaction of its own
+ * (whether the add-on itself falls back to pi's compaction when it cannot take its cached path is
+ * the add-on project's decision).
+ * The add-on checks its minimum conversation size (cachedCompaction.minContextTokens in the agent
+ * folder's settings.json, 140,000 tokens when absent) only on its before-expiry timer path, never
+ * in session_before_compact, so pi-chains applies that size rule itself before every ctx.compact():
+ * below the minimum, or when the context size is unknown, nothing is compacted and the session
+ * moves anyway. The run the person's message starts then leaves a note naming the login, its
+ * 5-hour reading and the seat or entry it continues on, and writes one planned-move line to the
+ * shared routing log.
  *
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
  * back on a new message from the person, a mark set, a mark cleared, a planned mark set, a planned
- * mark cleared and a retry probe claimed.
+ * mark cleared, a planned move and a retry probe claimed.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -74,8 +94,9 @@
  *
  * Every role's model is registered once, when pi loads this extension, and never from a
  * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). The settle and turn-end
- * handlers read the handler's ctx and the shared file only. So a Run's nodes share the Chains its
+ * shares one loaded extension between its nodes (pi-agent/README.md). The session handlers read
+ * the handler's ctx and the shared file only, and ask pi to compact through the ctx they were
+ * handed, never through pi.*. So a Run's nodes share the Chains its
  * extension loaded, and a role added to the file is selectable from the next pi process,
  * which is the next Run.
  *
@@ -103,12 +124,18 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
 	AgentBeforeSettleEvent,
 	AgentBeforeSettleEventResult,
+	AgentSettledEvent,
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionMode,
+	InputEvent,
+	InputEventResult,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -184,6 +211,7 @@ type RoutingEventKind =
 	| "mark_set"
 	| "planned_mark_cleared"
 	| "planned_mark_set"
+	| "planned_move"
 	| "retry_probe";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
@@ -262,6 +290,13 @@ const FIVE_HOUR_WINDOW_MINUTES = 300;
 
 /** How far ahead a 5-hour reading without a readable reset time puts the reset: one window from the reading. */
 const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
+
+/**
+ * The cached-compaction add-on's default minimum conversation size, in tokens: the size below
+ * which a short conversation just moves without compacting (Epic story 10). It is the value the
+ * add-on itself defaults to when settings.json names no cachedCompaction.minContextTokens.
+ */
+const DEFAULT_MIN_CONTEXT_TOKENS = 140_000;
 
 /**
  * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
@@ -1073,9 +1108,10 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			};
 
 			// A login with a live planned mark is skipped while any other seat or entry can take the
-			// request, by staying, falling and climbing back alike; a used-up mark on the same login
-			// takes precedence, so its retry probe is not held back by the planned one. When nothing
-			// else can take the request the planned login is used below, rather than failing.
+			// request, by staying on a new message, by falling and by climbing back alike; a used-up
+			// mark on the same login takes precedence, so its retry probe is not held back by the
+			// planned one. When nothing else can take the request the planned login is used below,
+			// rather than failing. Staying inside a running turn is the one exception, below.
 			const plannedBlocked = (at: SeatRef): boolean => {
 				const account = accountAt(entries, at);
 
@@ -1130,9 +1166,14 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			}
 
 			// Stay on the seat that answered last while its account has usage: switching costs the
-			// prompt cache. Once it runs out, try the entry's other seats, which keep the same
-			// model, then the Chain's later entries, then round the Chain again in case a mark expired.
-			chosen ??= previous && mayTake(previous) && !cooling(previous) ? previous : undefined;
+			// prompt cache. A planned mark does not move a session partway through its turn: a
+			// continuation, a retry and a direct request stay on that seat even when its login is
+			// past its threshold, so the turn finishes there, and the move happens on the person's
+			// next message, whose route skips a planned login by mayTake. Once it runs out, try the
+			// entry's other seats, which keep the same model, then the Chain's later entries, then
+			// round the Chain again in case a mark expired.
+			chosen ??=
+				previous && !cooling(previous) && (request.reason === "user" ? mayTake(previous) : hasUsage(previous)) ? previous : undefined;
 
 			if (chosen === undefined) {
 				const order: Array<SeatRef> = [];
@@ -1365,6 +1406,384 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, register
 	}
 };
 
+/** This session's branch, when pi can hand it over. */
+const branchOf = (ctx: ExtensionContext): ReturnType<ExtensionContext["sessionManager"]["getBranch"]> | undefined => {
+	try {
+		return ctx.sessionManager.getBranch();
+	} catch {
+		return undefined;
+	}
+};
+
+/** This session's seat turn, when the router state pi keeps on its branch holds one. */
+const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefined => {
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
+
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "custom" || entry.customType !== "pi.virtual-model-state" || !isObject(entry.data)) {continue;}
+
+		if (entry.data.provider === "chain" && entry.data.modelId === role) {
+			return isObject(entry.data.state) ? turnOf(entry.data.state) : undefined;
+		}
+	}
+
+	return undefined;
+};
+
+/**
+ * The seat a planned move continues on, in the order the router itself takes them for a new
+ * message from the person: first a climb to a higher entry that may take the request, then the
+ * rest of the answering seat's entry, then round the Chain. A seat may take the move when its
+ * account has usage, it carries no live planned mark, and it is not cooling down after a
+ * failure. Undefined when no other seat or entry may take the request, so the session keeps
+ * using the planned login and neither compacts nor moves.
+ */
+const plannedDestination = (
+	entries: Chain,
+	seat: SeatRef,
+	marks: Marks,
+	planned: PlannedMarks,
+	turn: number | undefined,
+	now: number,
+): SeatRef | undefined => {
+	const mayTake = (at: SeatRef): boolean => {
+		const account = accountAt(entries, at);
+
+		if (!isAvailable(marks, account, now)) {return false;}
+
+		if (isPlanned(planned, account, now) && !isUsedUp(marks, account, now)) {return false;}
+
+		return (failedUntil.get(seatKey(entries, at)) ?? 0) <= now;
+	};
+
+	const startSeat = (entry: number): number =>
+		entries[entry].seats.length > 1 && turn !== undefined ? turn % entries[entry].seats.length : 0;
+
+	const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
+		entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
+
+	for (let entry = 0; entry < seat.entry; entry++) {
+		const climbed = seatsFrom(entry, startSeat(entry)).find(mayTake);
+
+		if (climbed !== undefined) {return climbed;}
+	}
+
+	const order: Array<SeatRef> = [];
+
+	for (let offset = 0; offset < entries.length; offset++) {
+		const entry = (seat.entry + offset) % entries.length;
+		const from = entry === seat.entry ? seat.seat + 1 : startSeat(entry);
+
+		order.push(...seatsFrom(entry, from));
+	}
+
+	return order.find(mayTake);
+};
+
+/** A planned move to leave a note for and log once, when the run the person's message starts begins. */
+type PlannedMove = {
+	role: string;
+	from: RoutingSeat;
+	to: RoutingSeat;
+	resetsAt: number;
+	utilization?: number;
+	compacted: boolean;
+};
+
+/** Planned moves waiting for their run to start, by session id, so two sessions never share a note. */
+type PendingPlannedMoves = Map<string, PlannedMove>;
+
+/**
+ * The planned move this session owes on the person's next message, when the seat that answered
+ * last carries a live planned mark (and no used-up mark, which takes precedence) and another
+ * seat or entry may take the request. The last successful answer on the branch names that seat,
+ * so a session idle on the login when another session's reading set the mark is found the same
+ * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
+ * else to go.
+ */
+const plannedMoveFor = (ctx: ExtensionContext, registered: Chains): Omit<PlannedMove, "compacted"> | undefined => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain") {return undefined;}
+
+	const entries = registered[model.id];
+
+	if (!entries) {return undefined;}
+
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
+
+	let seat: SeatRef | undefined;
+
+	for (let index = branch.length - 1; index >= 0 && seat === undefined; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {continue;}
+
+		// Only the latest successful answer names the seat: an older one on this Chain is not
+		// where the session sits now.
+		seat = seatRefOf(entries, entry.message);
+		break;
+	}
+
+	if (!seat) {return undefined;}
+
+	const now = Date.now();
+	const file = readAccountsFile(ctx.mode);
+	const planned = plannedMarksOf(file);
+	const account = accountAt(entries, seat);
+	const mark = planned[account];
+
+	if (!mark || mark.resetsAt <= now) {return undefined;}
+
+	const marks = marksOf(file);
+
+	if (isUsedUp(marks, account, now)) {return undefined;}
+
+	// The turn this session's next route would start from: the one it took, or the shared count
+	// its route would take now, so the seat named here is the seat the request actually goes to.
+	const turn = sessionSeatTurnOf(ctx, model.id) ?? readTurn(file.seatTurns) ?? 0;
+	const destination = plannedDestination(entries, seat, marks, planned, turn, now);
+
+	if (!destination) {return undefined;}
+
+	const move: Omit<PlannedMove, "compacted"> = {
+		role: model.id,
+		from: routingSeatOf(entries, seat),
+		to: routingSeatOf(entries, destination),
+		resetsAt: mark.resetsAt,
+	};
+
+	if (mark.utilization !== undefined) {move.utilization = mark.utilization;}
+
+	return move;
+};
+
+/**
+ * Ask pi to compact and wait for the answer, through the ctx this handler was handed.
+ * ctx.compact() reports through its callbacks and never returns a promise, so this wraps them:
+ * true when a compaction completed, false when pi or the add-on declined or failed. The caller
+ * has checked the session is idle, the one state where compacting does not abort a running turn.
+ */
+const compactThroughPi = (ctx: ExtensionContext): Promise<boolean> =>
+	new Promise((resolve) => {
+		let settled = false;
+
+		const done = (compacted: boolean): void => {
+			if (settled) {return;}
+
+			settled = true;
+			resolve(compacted);
+		};
+
+		try {
+			ctx.compact({ onComplete: () => done(true), onError: () => done(false) });
+		} catch {
+			done(false);
+		}
+	});
+
+/**
+ * The cached-compaction add-on's minimum conversation size: cachedCompaction.minContextTokens in
+ * the agent folder's settings.json, the file the add-on reads through getAgentDir() (which follows
+ * PI_CODING_AGENT_DIR when set). Absent means the add-on's own default, DEFAULT_MIN_CONTEXT_TOKENS.
+ * A bad value is reported once and the default used, as a malformed Chain is.
+ */
+const minContextTokensFor = (mode?: ExtensionMode): number => {
+	const path = join(getAgentDir(), "settings.json");
+	const read = readJsonObject(path);
+
+	if ("problem" in read) {
+		reportOnce(`chains: cannot read the cached-compaction minimum in ${path}: ${read.problem}; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	const settings = read.file.cachedCompaction;
+
+	if (settings === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
+
+	if (!isObject(settings)) {
+		reportOnce(`chains: cachedCompaction in ${path} must be an object; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	const value = settings.minContextTokens;
+
+	if (value === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
+
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+		reportOnce(`chains: cachedCompaction.minContextTokens in ${path} must be a whole number of tokens; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
+
+		return DEFAULT_MIN_CONTEXT_TOKENS;
+	}
+
+	return value;
+};
+
+/**
+ * Compact for a planned move, when the conversation is big enough to be worth it, and wait for the
+ * answer. The add-on checks minContextTokens only on its before-expiry timer path, never in
+ * session_before_compact, so a manual ctx.compact() would compact a conversation of any size:
+ * pi-chains applies the size rule itself here, before every ctx.compact(). Below the minimum, or
+ * when the context size is unknown, nothing is compacted and the session just moves.
+ */
+const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> => {
+	const tokens = ctx.getContextUsage()?.tokens;
+
+	if (tokens === null || tokens === undefined) {return false;}
+
+	if (tokens < minContextTokensFor(ctx.mode)) {return false;}
+
+	return compactThroughPi(ctx);
+};
+
+/**
+ * Prepare a planned move an idle session owes on the person's next message: compact through pi
+ * on the login that answered last, then hold the move for the note and routing line that run
+ * starts with. Undefined when this is not the moment to prepare one — the session is not idle,
+ * a move is already prepared, or no seat or entry can take the request.
+ */
+const preparePlannedMove = async (
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): Promise<PlannedMove | undefined> => {
+	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
+
+	const key = sessionIdOf(ctx) ?? "";
+
+	if (pending.has(key)) {return undefined;}
+
+	const move = plannedMoveFor(ctx, registered);
+
+	if (!move) {return undefined;}
+
+	const compacted = await compactPlannedThroughPi(ctx);
+	const prepared: PlannedMove = { ...move, compacted };
+
+	pending.set(key, prepared);
+
+	return prepared;
+};
+
+/**
+ * When a turn ends and the session has settled idle, compact for a planned move while the answering
+ * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
+ * settled handlers before the session goes idle, so this compaction runs before the person's next
+ * message, not after it. The move's note and routing line wait for that message's run, in
+ * onBeforeAgentStart. A move already prepared at the input event is left alone, so the compaction
+ * is asked only once per move.
+ */
+const onAgentSettled = async (
+	_event: AgentSettledEvent,
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): Promise<void> => {
+	const prepared = await preparePlannedMove(ctx, registered, pending);
+
+	if (prepared?.compacted) {
+		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
+		// timer its turn while this ctx is still active: returning at once lets it fire against a
+		// stale ctx as print mode tears the session down, crashing a process that had finished well.
+		await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+	}
+};
+
+/**
+ * At a new message from the person, when the session was idle on a login past its threshold — the
+ * mark set by another session's reading, so no settled moment of this session's followed it —
+ * compact through pi first and wait for it, so the add-on's warm-cache compaction on the login that
+ * answered last is done before this message's request goes out. A move already prepared when this
+ * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
+ * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
+ * is streaming is left alone: compacting then would abort the running turn, and the request routes
+ * past the planned login by the router's own rules.
+ */
+const onInput = async (
+	_event: InputEvent,
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): Promise<InputEventResult | undefined> => {
+	const prepared = await preparePlannedMove(ctx, registered, pending);
+
+	return prepared ? { action: "continue" } : undefined;
+};
+
+/**
+ * When the run a new message starts begins, leave the planned move's note in the conversation
+ * and write its one planned-move line to the shared routing log, naming the login, its 5-hour
+ * reading and the seat or entry the session continues on, marked as a notice and not a new task.
+ * Runs the move was not prepared for — a custom-message run, or a session with no planned move —
+ * are left alone.
+ *
+ * The pending move is worked out again here, not only trusted from when the last turn settled or
+ * the input event prepared it: the person's next message may arrive hours later, after the login's
+ * reset has passed or another session's reading has cleared the planned mark, after the destination
+ * has used up its usage, or after the person has switched the session to a model outside the Chain.
+ * In each of those cases there is no move to describe, so no note is left and no line is written;
+ * the router has already kept the message on the seat it could take. When a move is still owed,
+ * the note and line name the fresh destination, keeping only whether the session compacted.
+ */
+const onBeforeAgentStart = (
+	event: BeforeAgentStartEvent,
+	ctx: ExtensionContext,
+	registered: Chains,
+	pending: PendingPlannedMoves,
+): BeforeAgentStartEventResult | undefined => {
+	if (event.messageType !== "user") {return undefined;}
+
+	const key = sessionIdOf(ctx) ?? "";
+	const prepared = pending.get(key);
+
+	if (!prepared) {return undefined;}
+
+	pending.delete(key);
+
+	const fresh = plannedMoveFor(ctx, registered);
+
+	if (!fresh) {return undefined;}
+
+	const move: PlannedMove = { ...fresh, compacted: prepared.compacted };
+
+	const reading = move.utilization !== undefined ? ` has reached ${Math.round(move.utilization)}% of its 5-hour window` : " is past its 5-hour move threshold";
+
+	const compacted = move.compacted
+		? `The session compacted on ${move.from.account}/${move.from.model} and continues on ${move.to.account}/${move.to.model}.`
+		: `The session continues on ${move.to.account}/${move.to.model} without compacting.`;
+
+	const details: RoutingEventDetails = {
+		event: "planned_move",
+		role: move.role,
+		ctx,
+		from: move.from,
+		to: move.to,
+		resetsAt: move.resetsAt,
+	};
+
+	if (move.utilization !== undefined) {details.utilization = move.utilization;}
+
+	logRoutingEvent(details);
+
+	return {
+		message: {
+			customType: "chains",
+			content: `chain/${move.role}: the account ${move.from.account}${reading} (resets at ${new Date(move.resetsAt).toISOString()}). ${compacted} This is a notice, not a new task: carry on with the work the user asked for.`,
+			display: true,
+		},
+	};
+};
+
 /**
  * Mark an account whose final error says it ran out, then ask pi for one more request so
  * the next seat or the next entry answers. The models are already registered; this handler
@@ -1439,6 +1858,7 @@ export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const { chains, errors } = readChains(path);
 	const lastRouted: LastRoutedHolder = { current: undefined };
+	const pendingMoves: PendingPlannedMoves = new Map();
 
 	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, lastRouted);}
 
@@ -1447,4 +1867,8 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted));
+	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
+	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
+	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
+	pi.on("session_shutdown", (_event, ctx) => pendingMoves.delete(sessionIdOf(ctx) ?? ""));
 }

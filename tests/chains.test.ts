@@ -11,13 +11,27 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
+
+/**
+ * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
+ * installs it: the git clone pi keeps for the `git:github.com/bradley-mankoff/pi-cached-compaction`
+ * package in its agent folder, else the add-on's own project or fork checkout. A test that loads
+ * it asserts the file is there, so a Mac without the add-on fails naming it rather than passing
+ * on pi's own compaction.
+ */
+const cachedCompactionExtension = [
+	process.env.PI_CACHED_COMPACTION_EXTENSION,
+	join(homedir(), ".pi", "agent", "git", "github.com", "bradley-mankoff", "pi-cached-compaction", "index.ts"),
+	join(homedir(), "Developer", "projects", "pi-cached-compaction", "index.ts"),
+	join(homedir(), "Developer", "projects", "forks", "nicobailon", "pi-cached-compaction", "index.ts"),
+].find((candidate) => candidate !== undefined && existsSync(candidate));
 
 const chains = {
 	pm: [{ model: "test/alpha", thinking: "medium" }],
@@ -59,12 +73,15 @@ type RoutingLine = {
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
 	resetsAt?: string;
+	utilization?: number;
 };
 
 /** One line of a pi session file. A thinking_level_change line carries the selected level beside its type. */
 type SessionLine = {
 	type: string;
 	id?: string;
+	summary?: string;
+	fromHook?: boolean;
 	provider?: string;
 	modelId?: string;
 	thinkingLevel?: string;
@@ -217,12 +234,20 @@ type Options = {
 	piChainsFile?: string;
 	/** The account whose mark the test provider's probe tool removes when it runs, as though its usage came back mid-turn. */
 	probeClearsAccount?: string;
+	/** The login whose planned mark the test provider removes from the shared file at each new message, as though another session's reading or the reset itself cleared it while this session sat idle. */
+	inputClearsPlannedAccount?: string;
 	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
 	routingLog?: string;
 	/** The headers the test provider reports with each response, by "provider/model"; a list gives one set per response. */
 	headers?: Record<string, { headers: Record<string, string> } | Array<{ headers: Record<string, string> }>>;
 	/** Planned marks to put in the shared file before the session starts. */
 	plannedAccounts?: Record<string, PlannedMark>;
+	/** Load the cached-compaction add-on beside the Chains extension, as every pi folder on this Mac has it. */
+	cachedCompaction?: boolean;
+	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
+	cacheRead?: number;
+	/** How long, in milliseconds, the probe tool waits when it runs. */
+	probeDelayMs?: number;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -237,6 +262,12 @@ type Workspace = {
 	paneChainsFile?: string;
 	/** The account the probe tool clears when it runs, when a test sets one. */
 	probeClearsAccount?: string;
+	/** The login whose planned mark the test provider clears at each new message, when a test sets one. */
+	inputClearsPlannedAccount?: string;
+	/** The prompt-cache read the test provider reports, when a test sets one. */
+	cacheRead?: number;
+	/** How long the probe tool waits, when a test sets one. */
+	probeDelayMs?: number;
 	runs: number;
 };
 
@@ -253,6 +284,13 @@ type PlannedMark = { resetsAt: string; utilization?: number };
 
 /** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
 const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
+
+/** One line of the cached-compaction add-on's trace: the event, the path it took, and the model it sent to. */
+type CachedTrace = { event: string; outcome?: string; model?: string };
+
+/** The cached-compaction add-on's trace lines in the workspace's agent folder, oldest first. */
+const readCachedTrace = (workspace: Workspace): Array<CachedTrace> =>
+	readJsonLines<CachedTrace>(join(workspace.agentDir, "cached-compaction.jsonl"));
 
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
@@ -315,7 +353,15 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
 	const stateHome = options.stateHome ? join(dir, options.stateHome) : undefined;
-	const workspace: Workspace = { dir, home, agentDir, chainsFile, stateHome, runs: 0, probeClearsAccount: options.probeClearsAccount };
+
+	const workspace: Workspace = {
+		dir, home, agentDir, chainsFile, stateHome, runs: 0,
+		probeClearsAccount: options.probeClearsAccount,
+		inputClearsPlannedAccount: options.inputClearsPlannedAccount,
+		cacheRead: options.cacheRead,
+		probeDelayMs: options.probeDelayMs,
+	};
+
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(chainsFile, options.chainsFile ?? JSON.stringify(chains));
 
@@ -354,6 +400,11 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// folder's extensions/, the way pi discovers an installed extension.
 	const extensions = options.fromPiFolder ? ["-e", testProvider] : ["-ne", "-e", testProvider, "-e", chainsExtension];
 
+	if (options.cachedCompaction) {
+		assert.ok(cachedCompactionExtension, "the cached-compaction add-on is not installed where this Mac keeps it; set PI_CACHED_COMPACTION_EXTENSION to its index.ts");
+		extensions.push("-e", cachedCompactionExtension);
+	}
+
 	if (options.fromPiFolder) {
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		const link = join(agentDir, "extensions", "chains.ts");
@@ -386,6 +437,15 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.probeClearsAccount) {env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT = workspace.probeClearsAccount;}
 	else {delete env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;}
+
+	if (workspace.inputClearsPlannedAccount) {env.CHAINS_TEST_INPUT_CLEARS_PLANNED = workspace.inputClearsPlannedAccount;}
+	else {delete env.CHAINS_TEST_INPUT_CLEARS_PLANNED;}
+
+	if (workspace.cacheRead !== undefined) {env.CHAINS_TEST_CACHE_READ = String(workspace.cacheRead);}
+	else {delete env.CHAINS_TEST_CACHE_READ;}
+
+	if (workspace.probeDelayMs !== undefined) {env.CHAINS_TEST_PROBE_DELAY_MS = String(workspace.probeDelayMs);}
+	else {delete env.CHAINS_TEST_PROBE_DELAY_MS;}
 
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
@@ -592,6 +652,22 @@ const assertReached = (run: PiOutput, expected: Array<[string, string, string | 
 		run.requests.map((request) => [request.provider, request.model, request.reasoning]),
 		expected,
 	);
+};
+
+/** Assert the run's one compaction came from the add-on through pi on the login that answered last, and return it. */
+const assertCachedCompactionOnClaudeBridge = (run: PiOutput, workspace: Workspace): SessionLine => {
+	const compactions = run.session.filter((entry) => entry.type === "compaction");
+
+	assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+	assert.equal(compactions[0].fromHook, true, "the compaction did not come from the add-on through pi");
+
+	const compacts = readCachedTrace(workspace).filter((line) => line.event === "compact");
+
+	assert.equal(compacts.length, 1, JSON.stringify(readCachedTrace(workspace)));
+	assert.equal(compacts[0].outcome, "cached", "the add-on did not take its cached path");
+	assert.equal(compacts[0].model, "claude-bridge/opus");
+
+	return compactions[0];
 };
 
 /** The marks the provider's message names, or a short default when it names none (pi-chains-c9r). */
@@ -1806,7 +1882,7 @@ const claudeChain = JSON.stringify({
 	],
 });
 
-test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, and the continuation in the same turn goes to the next entry", () => {
+test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that login, and the person's next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -1815,8 +1891,11 @@ test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, 
 	});
 
 	try {
-		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		// The request after the tool result stays on the marked login, finishing the turn there;
+		// the next message from the person goes to the next entry.
 		assertReached(run, [
+			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
@@ -1847,7 +1926,7 @@ test("a Claude answer at 94 percent of its 5-hour window writes no planned mark,
 	assert.deepEqual(run.plannedMarks, {});
 });
 
-test("a Codex answer at 90 percent of its 300-minute window writes a planned mark, and the next request goes to the next entry", () => {
+test("a Codex answer at 90 percent of its 300-minute window writes a planned mark, the same turn stays on that login, and the next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	// The 300-minute window sits in secondary behind a weekly window in primary, so choosing
@@ -1870,8 +1949,9 @@ test("a Codex answer at 90 percent of its 300-minute window writes a planned mar
 	});
 
 	try {
-		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
 		assertReached(run, [
+			["codex-a", "terra", "high"],
 			["codex-a", "terra", "high"],
 			["opencode-go", "flash", "max"],
 		]);
@@ -1885,8 +1965,8 @@ test("a Codex answer at 90 percent of its 300-minute window writes a planned mar
 	}
 });
 
-test("a planned mark on one seat of a group moves the session to the same model on the next seat", () => {
-	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+test("a planned mark on one seat of a group keeps the turn on that seat, and the next message moves to the same model on the next seat", () => {
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({
 			work: [seatsEntry("terra", SEATS), { model: "opencode-go/flash", thinking: "max" }],
 		}),
@@ -1894,6 +1974,7 @@ test("a planned mark on one seat of a group moves the session to the same model 
 	});
 
 	assertReached(run, [
+		["codex-a", "terra", "high"],
 		["codex-a", "terra", "high"],
 		["codex-b", "terra", "high"],
 	]);
@@ -1926,6 +2007,7 @@ test("a second session on a login with a planned mark moves on its next request 
 
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		// The first turn finishes on the marked login; the next message goes to the next entry.
 		assertReached(first, [
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
@@ -2031,4 +2113,249 @@ test("a used-up mark on a login wins over a planned one: with nowhere else to go
 	assert.deepEqual(run.requests, []);
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /chain\/work is used up/);
+});
+
+test("when its turn ends and the session settles, a session past its threshold compacts through pi on the login that answered last, with the cached-compaction add-on loaded, before the person's next message goes to the next entry", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		probeDelayMs: 250,
+		// Keep only the last exchange verbatim, so pi has something before it to compact even
+		// in this short test conversation, and put the conversation over the add-on's minimum:
+		// at the 140,000-token default this few thousand tokens would just move.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
+		// The middle request is the add-on's compaction summary, sent to the login that answered
+		// last, before the person's next message goes to the next entry.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", null],
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		const compaction = assertCachedCompactionOnClaudeBridge(run, workspace);
+		const compactionIndex = run.session.indexOf(compaction);
+		const userMessages = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+
+		// The compaction belongs to the settled end of the first turn: it lands before the
+		// person's next message is even in the session, while the cache is still warm.
+		assert.ok(compactionIndex < run.session.indexOf(userMessages[1]), "the compaction did not happen when the first turn ended");
+
+		const answeredByNext = run.session.findIndex(
+			(entry) => entry.type === "message" && entry.message?.role === "assistant" && entry.message?.provider === "opencode-go",
+		);
+
+		assert.ok(answeredByNext > compactionIndex, "the next entry answered before the compaction");
+
+		assert.match(run.stdout, /answered by flash/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a turn that ends past its threshold compacts on settling, with no next message to prompt it", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { cachedCompaction: true });
+		// No next message prompts this compaction: the turn settling past the threshold is what
+		// asks pi to compact, on the login that answered last, before the process goes idle.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", null],
+		]);
+		assertCachedCompactionOnClaudeBridge(run, workspace);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("with the cached-compaction add-on loaded, a conversation under its minContextTokens is not compacted, and the session still moves on the next message", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		// Under these compaction settings pi would compact this conversation if asked — only
+		// the size rule stops it: at about 5,000 tokens it is under the add-on's minimum.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 140_000 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { cachedCompaction: true });
+		// No summary request: pi-chains applies the add-on's minimum itself before asking pi to
+		// compact, finds this short conversation under it, and nothing is compacted, but the
+		// move still happens.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 1, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a bad cachedCompaction.minContextTokens is reported once and the default minimum used, so a short conversation just moves", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		// The add-on itself refuses a bad minimum, so it is not loaded here: pi-chains reads the
+		// setting before asking pi to compact, reports the bad value, and uses its default.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: "lots" } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.match(run.stderr, /cachedCompaction\.minContextTokens in .*settings\.json must be a whole number of tokens; using the default 140000 tokens/);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session idle on a login when another session's reading set its planned mark is compacted through pi before its next request, and then moves", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		cacheRead: 5000,
+		probeDelayMs: 250,
+	});
+
+	try {
+		// The idle session first: it answers on the login while nothing is past its threshold,
+		// then sits idle on that login.
+		const idle = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(idle, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(idle.plannedMarks, {});
+		const session = firstSessionFile(workspace);
+
+		// Another session on the same login answers at 95 percent: its reading sets the planned
+		// mark the idle session now carries. Its own conversation is under the default minimum,
+		// so it does not compact on settling.
+		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) }));
+		const other = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(other, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(Object.keys(other.plannedMarks), ["claude-bridge"]);
+
+		// Resuming the idle session and sending its next message compacts through pi first:
+		// the settings keep only the last exchange verbatim, so pi has something to compact,
+		// and put the conversation over the add-on's minimum. The summary request goes to the
+		// login that answered last, then the message is answered by the next entry. A resumed
+		// process has made no request for the add-on to capture, so pi's own compaction runs
+		// here; a session that sat idle in its own process compacts on the add-on's cached
+		// path at this same input event, as the settled-turn test above shows.
+		writeFileSync(join(workspace.agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } }));
+		const resumed = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "call the probe tool, then say goodbye"], { cachedCompaction: true });
+		assertReached(resumed, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		const lines = readJsonLines<SessionLine>(session);
+		const compactions = lines.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(lines.map((entry) => entry.type)));
+		const compactionIndex = lines.indexOf(compactions[0]);
+
+		const answeredByNext = lines.findIndex(
+			(entry) => entry.type === "message" && entry.message?.role === "assistant" && entry.message?.provider === "opencode-go",
+		);
+
+		assert.ok(answeredByNext > compactionIndex, "the next entry answered before the compaction");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with nowhere else to go neither compacts nor leaves a planned-move note or log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.99, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0);
+		assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0);
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned move leaves one note naming the login, its 5-hour reading and where it continues, and writes one planned-move line to the shared log", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		const notes = run.session.filter((entry) => entry.type === "custom_message");
+		assert.equal(notes.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(notes[0].content ?? "", /claude-bridge/);
+		assert.match(notes[0].content ?? "", /95%/);
+		assert.match(notes[0].content ?? "", /opencode-go\/flash/);
+		assert.match(notes[0].content ?? "", /without compacting/);
+		assert.match(notes[0].content ?? "", /not a new task/);
+		const moves = readRoutingLog(workspace).filter((line) => line.event === "planned_move");
+		assert.equal(moves.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(moves[0].from, { account: "claude-bridge", model: "opus" });
+		assert.deepEqual(moves[0].to, { account: "opencode-go", model: "flash" });
+		assert.equal(moves[0].role, "work");
+		assert.ok(Math.abs((moves[0].utilization ?? -1) - 95) < 0.01, `the planned-move line's reading is ${moves[0].utilization}, not 95`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the planned mark is cleared between the settled turn and the person's next message, the session stays on that login and leaves no planned-move note or log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		// Only the first answer reports 95 percent; the second reports no headers, so the cleared
+		// mark is not set again by the answer that follows.
+		headers: { "claude-bridge/opus": [claudeFiveHour(0.95, plannedResetSeconds())] },
+		// The provider removes the login's planned mark from the shared file when the person's next
+		// message arrives, as another session's lower reading or the passing reset would while this
+		// session sat idle after its settled turn.
+		inputClearsPlannedAccount: "claude-bridge",
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		// The cleared login may take the request again, so the next message stays on it; no move
+		// happened, so no note describes one and no planned-move line is written.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
