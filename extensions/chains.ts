@@ -198,6 +198,20 @@
  * role, that login gets its default, and no role is unregistered and no
  * session is stopped by it.
  *
+ * An entry may also carry "fast": true or false, plain or seat-group alike, to choose the
+ * service tier of the requests pi-chains routes to it: true sends a Codex request (one on
+ * the openai-codex-responses or openai-responses API) at the priority tier, and any other
+ * routed request to such a model carries no service_tier at all, even one another add-on
+ * set, so the Chains file decides the tier of every routed request. A model picked by hand
+ * outside a role keeps its payload untouched. The tier is applied by rewriting the payload
+ * in pi's before_provider_request event, because a route cannot carry one, and only to the
+ * payload of the request the router chose last. A "fast" that is not true or false, or
+ * true on an entry whose API has no tier, warns once per read of the Chains file, naming
+ * the Chains file, the role and the entry's model and saying to remove fast from that
+ * entry; neither unregisters a role and both run at the normal tier. A routed request
+ * sent at the priority tier names
+ * "serviceTier": "priority" on its routing line.
+ *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
  * slashes; an entry with "seats" names the model alone, because every seat serves it. The
  * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
@@ -217,6 +231,7 @@ import type {
 	AgentSettledEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
+	BeforeProviderRequestEvent,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionMode,
@@ -238,7 +253,7 @@ type ThinkingLevel = (typeof THINKING_LEVELS)[number];
  * One entry of a Chain (GLOSSARY.md): one model at one thinking level, reached through one or
  * more seats. A plain entry has one seat, its provider; a seat group has one login per seat.
  */
-type Entry = { model: string; thinking: ThinkingLevel; seats: Array<string> };
+type Entry = { model: string; thinking: ThinkingLevel; seats: Array<string>; fast?: boolean };
 
 type Chain = Array<Entry>;
 
@@ -284,8 +299,8 @@ type ChainsHolders = Record<string, ChainHolder>;
 /** When the Chains file last changed, as its path, modification time and size name it. */
 type ChainsFileStamp = { path: string; mtimeMs: number; size: number };
 
-/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), and the stamp of the file as last read. */
-type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp };
+/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), the stamp of the file as last read, and the misplaced-"fast" warnings already shown for the file as last read, which a re-read clears. */
+type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp; fastWarnings: Set<string> };
 
 /** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
 type MoveThresholds = Record<string, number>;
@@ -299,8 +314,8 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
-/** The request the router last sent: its role, login, model, the API and base URL its models use. */
-type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string };
+/** The request the router last sent: its role, login, model, the API and base URL its models use, and whether it goes out at the priority tier. */
+type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string; fast: boolean };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
@@ -337,6 +352,7 @@ type RoutingLine = {
 	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
+	serviceTier?: string;
 };
 
 /**
@@ -355,6 +371,7 @@ type RoutingEventDetails = {
 	reason?: string;
 	resetsAt?: number;
 	utilization?: number;
+	serviceTier?: string;
 };
 
 /**
@@ -416,6 +433,17 @@ const CLAUDE_MOVE_THRESHOLD = 95;
 /** The API a Codex login's models use, and its default 5-hour move threshold in percent: 90, for the $20 to $25/month and business plans, unless "accounts" names the login's own. */
 const CODEX_API = "openai-codex-responses";
 const CODEX_MOVE_THRESHOLD = 90;
+
+/** The APIs that take a service tier: Codex fast mode is the priority tier on either. */
+const OPENAI_RESPONSES_API = "openai-responses";
+const TIER_APIS: ReadonlySet<string> = new Set([CODEX_API, OPENAI_RESPONSES_API]);
+
+/** The service tier Codex fast mode sends a request at. */
+const PRIORITY_TIER = "priority";
+
+/** The tier an entry goes out at: the priority tier when it asks for fast mode on an API that takes one, and no tier otherwise. */
+const serviceTierOf = (entry: Entry, api: string | undefined): string | undefined =>
+	entry.fast === true && api !== undefined && TIER_APIS.has(api) ? PRIORITY_TIER : undefined;
 
 /**
  * OpenCode Go logins are known by their models' base URL, and its default 5-hour move
@@ -527,37 +555,48 @@ const errorMessage = (error: unknown): string =>
 /**
  * Read one entry of the file. A plain entry splits its "provider/model" and rejects an empty
  * side; a seat group names the one model and the seats that share it, so its model carries no
- * provider.
+ * provider. An optional boolean "fast" rides on the entry either way; a "fast" that is not
+ * a boolean comes back beside the entry, written out, so the caller can report it, and
+ * leaves the entry at the normal tier, so the role it sits in still registers.
  */
-const readEntry = (value: unknown): Entry | undefined => {
+const readEntry = (value: unknown): { entry: Entry; nonBooleanFast: string | undefined } | undefined => {
 	if (!isObject(value)) {return undefined;}
 
-	const { model, thinking, seats } = value;
+	const { model, thinking, seats, fast } = value;
 
 	if (typeof model !== "string" || typeof thinking !== "string") {return undefined;}
 
 	if (!isThinkingLevel(thinking)) {return undefined;}
+
+	const nonBooleanFast = fast !== undefined && typeof fast !== "boolean" ? JSON.stringify(fast) : undefined;
+	const fastValue = typeof fast === "boolean" ? fast : undefined;
+
+	let entry: Entry;
 
 	if (seats === undefined) {
 		const slash = model.indexOf("/");
 
 		if (slash <= 0 || slash === model.length - 1) {return undefined;}
 
-		return {
+		entry = {
 			seats: [model.slice(0, slash)],
 			model: model.slice(slash + 1),
 			thinking,
 		};
+	} else {
+		if (model.includes("/") || !Array.isArray(seats)) {return undefined;}
+
+		const named = seats.filter((seat): seat is string => typeof seat === "string" && seat.length > 0);
+		const unique = [...new Set(named)];
+
+		if (unique.length < 2 || unique.length !== seats.length) {return undefined;}
+
+		entry = { seats: unique, model, thinking };
 	}
 
-	if (model.includes("/") || !Array.isArray(seats)) {return undefined;}
+	if (fastValue !== undefined) {entry.fast = fastValue;}
 
-	const named = seats.filter((seat): seat is string => typeof seat === "string" && seat.length > 0);
-	const unique = [...new Set(named)];
-
-	if (unique.length < 2 || unique.length !== seats.length) {return undefined;}
-
-	return { seats: unique, model, thinking };
+	return { entry, nonBooleanFast };
 };
 
 /**
@@ -577,8 +616,8 @@ const seatRefOf = (entries: Chain, answered: { provider: string; model: string }
 /** The account a seat is reached through: each seat names one login. */
 const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].seats[at.seat];
 
-/** Read one role's Chain, or the reason it is not one: the role's value and each entry fail differently. */
-const readChain = (role: string, value: unknown): { entries: Chain } | { problem: string } => {
+/** Read one role's Chain, or the reason it is not one: the role's value and each entry fail differently. A non-boolean "fast" on an entry is a warning beside the entries, never a reason the Chain fails. */
+const readChain = (role: string, value: unknown): { entries: Chain; warnings: Array<string> } | { problem: string } => {
 	const entryFormat = `{model: "provider/model", thinking: one of ${THINKING_LEVELS.join(", ")}} or {model: "model", thinking: one of ${THINKING_LEVELS.join(", ")}, seats: ["account", "account"]}`;
 
 	if (!Array.isArray(value) || value.length === 0) {
@@ -586,16 +625,23 @@ const readChain = (role: string, value: unknown): { entries: Chain } | { problem
 	}
 
 	const entries: Chain = [];
+	const warnings: Array<string> = [];
 
 	for (const [index, item] of value.entries()) {
-		const entry = readEntry(item);
+		const read = readEntry(item);
 
-		if (!entry) {return { problem: `entry ${index + 1} of "${role}" is not ${entryFormat}` };}
+		if (!read) {return { problem: `entry ${index + 1} of "${role}" is not ${entryFormat}` };}
 
-		entries.push(entry);
+		entries.push(read.entry);
+
+		if (read.nonBooleanFast !== undefined) {
+			const shown = read.entry.seats.length === 1 ? `${read.entry.seats[0]}/${read.entry.model}` : read.entry.model;
+
+			warnings.push(`entry ${index + 1} of "${role}" for ${shown} gives "fast" the value ${read.nonBooleanFast}; a fast setting is true or false — remove fast from this entry or set it to true or false`);
+		}
 	}
 
-	return { entries };
+	return { entries, warnings };
 };
 
 /**
@@ -664,6 +710,8 @@ const readChains = (path: string): ChainsRead => {
 		}
 
 		chains[key] = chain.entries;
+
+		for (const warning of chain.warnings) {errors.push(`chains: ${path} ${warning}`);}
 	}
 
 	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
@@ -685,6 +733,25 @@ const reportOnce = (problem: string, mode?: ExtensionMode): void => {
 	if (reported.has(problem)) {return;}
 
 	reported.add(problem);
+	console.error(problem);
+};
+
+/**
+ * Report a problem where the session can see it: a warning line in the pane in the TUI,
+ * where a mid-session stderr write would land over the input box, and stderr in print,
+ * json and rpc sessions.
+ */
+const reportWarning = (problem: string, ctx: ExtensionContext): void => {
+	if (ctx.mode === "tui") {
+		try {
+			ctx.ui.notify(problem, "warning");
+		} catch {
+			// A report that cannot be shown never stops the request.
+		}
+
+		return;
+	}
+
 	console.error(problem);
 };
 
@@ -1258,6 +1325,8 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 
 	if (details.utilization !== undefined) {line.utilization = details.utilization;}
 
+	if (details.serviceTier !== undefined) {line.serviceTier = details.serviceTier;}
+
 	writeRoutingLog(line, now, details.mode);
 };
 
@@ -1294,31 +1363,23 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 
 	live.stamp = stamp;
 
-	// Once per change, the way a malformed file is reported at load: stderr in print, json and
-	// rpc sessions, a warning line in the pane in the TUI, where a mid-session stderr write
-	// would land over the input box.
-	const reportChange = (problem: string): void => {
-		if (captured.mode === "tui") {
-			try {
-				ctx.ui.notify(problem, "warning");
-			} catch {
-				// A report that cannot be shown never stops the request.
-			}
-
-			return;
-		}
-
-		console.error(problem);
-	};
+	// Once per change, the way a malformed file is reported at load.
 
 	try {
 		const read = readChains(path);
 
 		if ("problem" in read) {
-			reportChange(`chains: ${read.problem}`);
+			reportWarning(`chains: ${read.problem}`, ctx);
 
 			return;
 		}
+
+		// A misplaced "fast" on an API with no tier warns once per read, at the entry's first
+		// route after the read, so a re-read clears the warnings already shown: a mistake still
+		// in the file warns again on the next route, and one the edit removed stays silent. A
+		// non-boolean "fast" needs no clearing here, because it travels through read.errors and
+		// is reported with every re-read.
+		live.fastWarnings.clear();
 
 		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
 		// nothing else; removed comes from every role the file names, so a role still named there,
@@ -1336,7 +1397,7 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 
 		Object.assign(live.moveThresholds, read.moveThresholds);
 
-		for (const error of read.errors) {reportChange(error);}
+		for (const error of read.errors) {reportWarning(error, ctx);}
 
 		if (added.length > 0 || removed.length > 0) {
 			const changes = [
@@ -1344,12 +1405,12 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 				...removed.map((name) => `removes role "${name}"`),
 			].join(" and ");
 
-			reportChange(`chains: ${path} ${changes}; run /reload to register the new role list`);
+			reportWarning(`chains: ${path} ${changes}; run /reload to register the new role list`, ctx);
 		}
 
 		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
 	} catch (error) {
-		reportChange(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`);
+		reportWarning(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`, ctx);
 	}
 };
 
@@ -1539,13 +1600,36 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 				);
 			}
 
+			// The entry's tier, decided here where the model's API is known from the registry: a
+			// fast entry on an API with no tier warns once per Chains file read, at its first route
+			// after that read, and runs at the normal tier, so a setting that cannot work never
+			// passes silently and no role is lost.
+			const serviceTier = serviceTierOf(entry, model.api);
+			const fast = serviceTier !== undefined;
+
+			if (entry.fast === true && serviceTier === undefined) {
+				const key = `${role}\u0000${chosen.entry}\u0000${entry.model}`;
+
+				if (!live.fastWarnings.has(key)) {
+					live.fastWarnings.add(key);
+
+					const problem = `chains: ${chainsPath()} gives "${role}" fast: true on ${account}/${entry.model}, whose API ${model.api} has no service tier; remove fast from this entry`;
+
+					reportWarning(problem, ctx);
+				}
+			}
+
 			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
 			// and its models' base URL, which is how an OpenCode Go login is known.
-			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "" };
+			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", fast };
 
 			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
-				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason });
+				const details: RoutingEventDetails = { event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason };
+
+				if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
+
+				logRoutingEvent(details);
 			}
 
 			// A continuation whose last assistant message failed is the request a fall moved to this seat:
@@ -1573,6 +1657,8 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 
 						if (usageLimit && marks[leftAccount]) {details.resetsAt = marks[leftAccount].resetsAt;}
 
+						if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
+
 						logRoutingEvent(details);
 					}
 				}
@@ -1583,13 +1669,17 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			const claimed = isDue(marks, account, now) ? claimRetry(account, now, ctx.mode) : undefined;
 
 			if (claimed !== undefined) {
-				logRoutingEvent({
+				const details: RoutingEventDetails = {
 					event: "retry_probe",
 					role,
 					...capturedOf(ctx),
 					from: previous ? routingSeatOf(entries, previous) : null,
 					to: routingSeatOf(entries, chosen),
-				});
+				};
+
+				if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
+
+				logRoutingEvent(details);
 			}
 
 			// Store the turn and the claim only when this request takes them: every later request of the session
@@ -1851,6 +1941,40 @@ const onProviderResponse = (
 };
 
 /**
+ * The tier of the request the router chose last, applied to its provider payload: pi passes
+ * this event to the provider as its onPayload and sends the returned payload, because a
+ * route's return value cannot carry a service tier. Only the routed request itself is
+ * rewritten — the session must still be on that role, the payload's model must be the model
+ * the router chose, and its API must take a tier — so a model picked by hand keeps its
+ * payload (and the login add-on's tier) and an unrelated request made between the route and
+ * the payload is left alone. A fast entry sets service_tier to the priority tier; any other
+ * routed entry removes it, even one another add-on already set, so the Chains file decides
+ * the tier of every routed request. Returning undefined leaves the payload as it was.
+ */
+const onBeforeProviderRequest = (
+	event: BeforeProviderRequestEvent,
+	ctx: ExtensionContext,
+	lastRouted: LastRoutedHolder,
+): JsonObject | undefined => {
+	const routed = lastRouted.current;
+
+	if (!routed || !TIER_APIS.has(routed.api)) {return undefined;}
+
+	const selected = ctx.model;
+
+	if (!selected || selected.provider !== "chain" || selected.id !== routed.role) {return undefined;}
+
+	if (!isObject(event.payload) || event.payload.model !== routed.model) {return undefined;}
+
+	const payload = { ...event.payload };
+
+	if (routed.fast) {payload.service_tier = PRIORITY_TIER;}
+	else {delete payload.service_tier;}
+
+	return payload;
+};
+
+/**
  * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
  * account that answered goes. An assistant message that finished without an error proves its account has
  * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
@@ -1982,6 +2106,7 @@ type PlannedMove = {
 	to: RoutingSeat;
 	resetsAt: number;
 	utilization?: number;
+	serviceTier?: string;
 	compacted: boolean;
 };
 
@@ -2055,6 +2180,13 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	};
 
 	if (mark.utilization !== undefined) {move.utilization = mark.utilization;}
+
+	const destinationEntry = entries[destination.entry];
+	const destinationModel = ctx.modelRegistry.find(accountAt(entries, destination), destinationEntry.model);
+
+	const destinationTier = serviceTierOf(destinationEntry, destinationModel?.api);
+
+	if (destinationTier !== undefined) {move.serviceTier = destinationTier;}
 
 	return move;
 };
@@ -2527,6 +2659,8 @@ const onBeforeAgentStart = (
 
 	if (move.utilization !== undefined) {details.utilization = move.utilization;}
 
+	if (move.serviceTier !== undefined) {details.serviceTier = move.serviceTier;}
+
 	logRoutingEvent(details);
 
 	return {
@@ -2631,7 +2765,7 @@ export default function chains(pi: ExtensionAPI): void {
 		Object.entries(chains).map(([role, entries]): [string, ChainHolder] => [role, { entries }]),
 	);
 
-	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path) };
+	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path), fastWarnings: new Set<string>() };
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
 	const resumes: ResumeState = { timers: new Map(), stops: new Map() };
@@ -2644,6 +2778,7 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("before_provider_request", (event, ctx) => onBeforeProviderRequest(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves, resumes));
 	// The person typing a command pi never shows as input cancels a pending resume timer
 	// too: a model switch (above), a shell command typed with !, and a thinking-level

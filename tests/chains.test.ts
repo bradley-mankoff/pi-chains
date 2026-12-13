@@ -59,8 +59,15 @@ type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Recor
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
 
-/** The marks each request found in the shared file when it arrived, as the provider logged them, and when it arrived in epoch milliseconds. */
-type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks; arrivedAt?: number };
+/** The marks each request found in the shared file when it arrived, as the provider logged them, when it arrived in epoch milliseconds, and the final payload it carried. */
+type Request = {
+	provider: string;
+	model: string;
+	reasoning: string | null;
+	payload?: { model?: unknown; service_tier?: unknown };
+	accounts: SharedMarks;
+	arrivedAt?: number;
+};
 
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
@@ -76,6 +83,7 @@ type RoutingLine = {
 	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
+	serviceTier?: string;
 };
 
 /** One line of a pi session file. A thinking_level_change line carries the selected level beside its type. */
@@ -258,6 +266,10 @@ type Options = {
 	probeDelayMs?: number;
 	/** How long the test provider's settle-boundary handler waits on a used-up stop, so a test can abort the run there. */
 	beforeSettleDelayMs?: number;
+	/** The service_tier the test provider puts on each request's payload before pi's payload handlers run, as the work Mac's login add-on leaves it. */
+	payloadServiceTier?: string;
+	/** The model the test provider puts on each request's payload, when a test gives a request a payload that is not the routed model. */
+	payloadModel?: string;
 	/** Resume this session file instead of starting a new session, as pi --session does. */
 	sessionFile?: string;
 	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
@@ -292,6 +304,10 @@ type Workspace = {
 	probeDelayMs?: number;
 	/** How long the test provider waits at a used-up settle boundary, when a test sets one. */
 	beforeSettleDelayMs?: number;
+	/** The service_tier the test provider puts on each payload, when a test sets one. */
+	payloadServiceTier?: string;
+	/** The model the test provider puts on each payload, when a test sets one. */
+	payloadModel?: string;
 	/** OpenCode Go's usage-service payload file, when a test sets one. */
 	openCodeGoUsage?: string;
 	/** Whether the usage service never answers, when a test sets one. */
@@ -393,6 +409,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		cacheRead: options.cacheRead,
 		probeDelayMs: options.probeDelayMs,
 		beforeSettleDelayMs: options.beforeSettleDelayMs,
+		payloadServiceTier: options.payloadServiceTier,
+		payloadModel: options.payloadModel,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 	};
@@ -497,6 +515,12 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.beforeSettleDelayMs !== undefined) {env.CHAINS_TEST_BEFORE_SETTLE_DELAY_MS = String(workspace.beforeSettleDelayMs);}
 	else {delete env.CHAINS_TEST_BEFORE_SETTLE_DELAY_MS;}
+
+	if (workspace.payloadServiceTier !== undefined) {env.CHAINS_TEST_PAYLOAD_SERVICE_TIER = workspace.payloadServiceTier;}
+	else {delete env.CHAINS_TEST_PAYLOAD_SERVICE_TIER;}
+
+	if (workspace.payloadModel !== undefined) {env.CHAINS_TEST_PAYLOAD_MODEL = workspace.payloadModel;}
+	else {delete env.CHAINS_TEST_PAYLOAD_MODEL;}
 
 	if (workspace.openCodeGoUsage !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE = workspace.openCodeGoUsage;}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE;}
@@ -3256,10 +3280,14 @@ test("when its turn ends and the session settles, a session past its threshold c
 	});
 
 	try {
-		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
-		// The middle request is the add-on's compaction summary, sent to the login that answered
+		// The first turn makes two requests (a probe call and its continuation), so the add-on's
+		// captured request names the physical model it answered on, as a later request in a turn
+		// leaves it in a live pane.
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
+		// The third request is the add-on's compaction summary, sent to the login that answered
 		// last, before the person's next message goes to the next entry.
 		assertReached(run, [
+			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", null],
 			["opencode-go", "flash", "max"],
@@ -3615,4 +3643,172 @@ test("a non-object \"accounts\" is reported like a malformed role, and every rol
 	]);
 	assert.match(run.stderr, /chains: .*"accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100/);
 	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+});
+
+test("a request routed to an entry with \"fast\": true carries service_tier \"priority\" to a Codex model", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high", fast: true }] }),
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
+	assert.equal(run.requests[0].payload?.model, "terra");
+	assert.equal(run.requests[0].payload?.service_tier, "priority");
+});
+
+test("a request routed to a seat-group entry with \"fast\": true carries service_tier \"priority\"", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "terra", thinking: "high", seats: SEATS, fast: true }] }),
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
+	assert.equal(run.requests[0].payload?.service_tier, "priority");
+});
+
+test("a request routed to an entry without fast carries no service_tier, even when the payload already carried one", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		payloadServiceTier: "priority",
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
+	assert.equal(run.requests[0].payload?.service_tier, undefined);
+});
+
+test("after a fall from a fast entry to one without fast, the fallen request carries no service_tier", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high", fast: true },
+				{ model: "codex-b/terra", thinking: "high" },
+			],
+		}),
+		failures: { "codex-a/terra": limitFor("codex-a").message },
+		payloadServiceTier: "priority",
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-b", "terra", "high"],
+	]);
+	assert.equal(run.requests[0].payload?.service_tier, "priority");
+	assert.equal(run.requests[1].payload?.service_tier, undefined);
+});
+
+test("after a routed fast request, a request to the same model picked directly keeps its payload untouched", async () => {
+	// The payload arrives carrying a tier already set, as another add-on leaves it: the routed
+	// request's is replaced with "priority", and the hand-picked same-model request keeps the
+	// tier it arrived with. The first prompt is what puts the routed model in the last-routed
+	// holder, so only the still-on-the-role check can spare the second request.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high", fast: true }] }),
+		payloadServiceTier: "default",
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			{ prompt: "say hello again" },
+		]);
+
+		// The second request carries no routed thinking level, because no Chain entry routed it.
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", null],
+		]);
+		assert.equal(run.requests[0].payload?.service_tier, "priority");
+		assert.equal(run.requests[1].payload?.service_tier, "default");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a payload whose model is not the routed model is not touched", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high", fast: true }] }),
+		payloadModel: "another-model",
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
+	assert.equal(run.requests[0].payload?.model, "another-model");
+	assert.equal(run.requests[0].payload?.service_tier, undefined);
+});
+
+test("a non-boolean fast warns once, naming the Chains file, the role and the entry's model, and the role stays registered at the normal tier", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high", fast: "yes" }] }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.equal(run.requests[0].payload?.service_tier, undefined);
+		assert.equal(run.stderr.split("remove fast from this entry").length - 1, 1, run.stderr);
+		assert.match(run.stderr, new RegExp(`chains: ${workspace.chainsFile}.*"work".*codex-a/terra.*remove fast from this entry`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("fast: true on an entry of another API warns once, naming the Chains file, the role and the entry's model, and the role stays registered at the normal tier", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high", fast: true }] }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		assert.equal(run.requests[0].payload?.service_tier, undefined);
+		assert.equal(run.stderr.split("remove fast from this entry").length - 1, 1, run.stderr);
+		assert.match(run.stderr, new RegExp(`chains: ${workspace.chainsFile}.*"work".*claude-bridge/opus.*remove fast from this entry`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("fast: true on an entry of another API warns again after the Chains file is re-read, once per read", async () => {
+	const contents = JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high", fast: true }] });
+	const workspace = makeWorkspace({ chainsFile: contents });
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello", after: () => rewriteChainsFile(workspace, contents) },
+			{ prompt: "say hello again" },
+		]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.equal(run.stderr.split("remove fast from this entry").length - 1, 2, run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a routed request sent at the priority tier adds \"serviceTier\": \"priority\" to its routing log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "high", fast: true },
+			],
+		}),
+		failures: { "codex-a/terra": limitFor("codex-a").message },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "high"],
+		]);
+		assert.equal(run.requests[1].payload?.service_tier, "priority");
+
+		const falls = readRoutingLog(workspace).filter((line) => line.event === "fall_after_usage_limit");
+		assert.equal(falls.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(falls[0].serviceTier, "priority");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
