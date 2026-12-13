@@ -57,6 +57,15 @@ type JsonObject = { [key: string]: JsonValue };
 const isJsonObject = (value: unknown): value is object =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Whether a value is any JSON value at all: a get document's field value is one by construction. */
+const isJsonValue = (value: unknown): value is JsonValue =>
+	value === null ||
+	typeof value === "string" ||
+	typeof value === "number" ||
+	typeof value === "boolean" ||
+	(Array.isArray(value) && value.every(isJsonValue)) ||
+	(isJsonObject(value) && Object.values(value).every(isJsonValue));
+
 /** Read a printed document as the record these tests expect, failing the test when it is not one. */
 const asRecord = <T>(text: string): T => {
 	const value: unknown = JSON.parse(text);
@@ -177,6 +186,7 @@ const runConfig = (
 	args: Array<string>,
 	input?: string,
 	chainsFileEnv: string = workspace.chainsFile,
+	extraArgs: Array<string> = [],
 ): ConfigRun => {
 	const env = { ...process.env, PI_CHAINS_FILE: chainsFileEnv };
 
@@ -184,7 +194,7 @@ const runConfig = (
 
 	const agentArgs = workspace.agentDirs.flatMap((agentDir) => ["--agent-dir", agentDir]);
 
-	const run = spawnSync(process.execPath, [configProgram, ...args, ...agentArgs], {
+	const run = spawnSync(process.execPath, [configProgram, ...args, ...extraArgs, ...agentArgs], {
 		encoding: "utf8",
 		env,
 		input,
@@ -279,6 +289,46 @@ const writeSlashModelProviders = (workspace: Workspace): void => {
 			}),
 		);
 	}
+};
+
+/** The project file a --project name resolves to when the Mac's Chains file sits in the workspace folder. */
+const projectFileFor = (workspace: Workspace, project: string): string =>
+	join(workspace.dir, "chains-projects", `${project}.json`);
+
+/** Write one project's Chains file beside the Mac's file, as the extension's project files sit. */
+const writeProjectFile = (workspace: Workspace, project: string, contents: JsonObject): void => {
+	const path = projectFileFor(workspace, project);
+
+	mkdirSync(join(path, ".."), { recursive: true });
+	writeFileSync(path, `${JSON.stringify(contents, null, 2)}\n`);
+};
+
+/** Run pi-chains-config in project scope for one project. */
+const runProjectConfig = (workspace: Workspace, args: Array<string>, project: string, input?: string): ConfigRun =>
+	runConfig(workspace, args, input, workspace.chainsFile, ["--project", project]);
+
+/** The get --project document of one workspace, asserting the run succeeded. */
+const getProjectDocument = (workspace: Workspace, project: string): GetDocument => {
+	const run = runProjectConfig(workspace, ["get"], project);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	return asRecord<GetDocument>(run.stdout);
+};
+
+/** One project's Chains file as written on disk, or undefined when the project has no file. */
+const readProjectFile = (workspace: Workspace, project: string): JsonObject | undefined => {
+	const path = projectFileFor(workspace, project);
+
+	if (!existsSync(path)) {
+		return undefined;
+	}
+
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	assert.ok(isJsonObject(parsed) && !Array.isArray(parsed), "the project file is not a JSON object");
+
+	return parsed;
 };
 
 /** Assert no planted credential appears in a piece of output. */
@@ -827,4 +877,463 @@ test("a role named __proto__ is stored as a role and shown by get", () => {
 	const document = asRecord<GetDocument>(run.stdout);
 
 	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "__proto__" }]);
+});
+
+test("get --project prints the project's effective Chains and no move-at fields", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", {
+		pm: [{ model: "codex-a/terra", thinking: "low" }],
+		work: [],
+		scout: [{ model: "claude-bridge/opus-5-5", thinking: "low" }],
+	});
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(document.fields.map((field) => field.id), ["roles", "chain.pm", "chain.scout"]);
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "scout" }]);
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "codex-a/terra", thinking: "low", seats: [], fast: false },
+	]);
+	assert.deepEqual(fieldOf(document, "chain.scout").value, [
+		{ model: "claude-bridge/opus-5-5", thinking: "low", seats: [], fast: false },
+	]);
+});
+
+test("get --project with no project file follows the Mac's Chains", () => {
+	const workspace = makeWorkspace();
+
+	const document = getProjectDocument(workspace, "local-clone");
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "work" }]);
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
+		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+	]);
+});
+
+test("get --project with a folder name reads chains-projects/<folder>.json", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "local-clone", { work: [{ model: "codex-b/sol", thinking: "off" }] });
+
+	const document = getProjectDocument(workspace, "local-clone");
+
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-b/sol", thinking: "off", seats: [], fast: false },
+	]);
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("set --project writes only the roles whose new value differs from the Mac's into the project file", () => {
+	const workspace = makeWorkspace();
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({
+			"chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }],
+			"chain.work": [
+				{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
+				{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+			],
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), {
+		pm: [{ model: "codex-a/terra", thinking: "low" }],
+	});
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(document.fields.map((field) => field.id), ["roles", "chain.pm", "chain.work"]);
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "codex-a/terra", thinking: "low", seats: [], fast: false },
+	]);
+});
+
+test("set --project drops a role set back to the Mac's value, and deletes a project file left with no roles", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", {
+		pm: [{ model: "codex-a/terra", thinking: "low" }],
+		work: [{ model: "codex-b/sol", thinking: "high" }],
+	});
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({
+			"chain.pm": [{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false }],
+			"chain.work": [
+				{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
+				{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+			],
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readProjectFile(workspace, "example/app"), undefined);
+	assert.ok(!existsSync(projectFileFor(workspace, "example/app")));
+});
+
+test("removing a Mac role in project scope writes an empty list for it", () => {
+	const workspace = makeWorkspace();
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput({ roles: [{ name: "pm" }] }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), { work: [] });
+	assert.deepEqual(fieldOf(asRecord<GetDocument>(run.stdout), "roles").value, [{ name: "pm" }]);
+});
+
+test("adding a role in project scope writes the new role into the project file", () => {
+	const workspace = makeWorkspace();
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({
+			roles: [{ name: "pm" }, { name: "work" }, { name: "scout" }],
+			"chain.scout": [{ model: "codex-a/sol", thinking: "low", seats: [], fast: false }],
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), {
+		scout: [{ model: "codex-a/sol", thinking: "low" }],
+	});
+});
+
+test("removing a project-only role in project scope drops it with no marker", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { scout: [{ model: "codex-a/sol", thinking: "low" }] });
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput({ roles: [{ name: "pm" }, { name: "work" }] }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), undefined);
+});
+
+test("a project's unchanged roles follow a later change to the Mac's Chains", () => {
+	const workspace = makeWorkspace();
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ ...initialChains, work: [{ model: "codex-b/sol", thinking: "medium" }] }, null, 2)}\n`,
+	);
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "codex-a/terra", thinking: "low", seats: [], fast: false },
+	]);
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-b/sol", thinking: "medium", seats: [], fast: false },
+	]);
+});
+
+test("a bad model in project scope is refused by its chain field and leaves both files unchanged", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+	const projectBefore = readFileSync(projectFileFor(workspace, "example/app"), "utf8");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.pm": [{ model: "only-a/exclusive", thinking: "high", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 1, run.stdout);
+
+	const refusal = asRecord<RefusalDocument>(run.stdout);
+
+	assert.equal(refusal.error.field, "chain.pm");
+	assert.ok(refusal.error.text.endsWith("."), refusal.error.text);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readFileSync(projectFileFor(workspace, "example/app"), "utf8"), projectBefore);
+});
+
+test("a moveAt value in project scope is refused by its field and leaves both files unchanged", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+	const projectBefore = readFileSync(projectFileFor(workspace, "example/app"), "utf8");
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput({ "moveAt.codex-a": 50 }));
+
+	assert.equal(run.status, 1, run.stdout);
+	assert.equal(asRecord<RefusalDocument>(run.stdout).error.field, "moveAt.codex-a");
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readFileSync(projectFileFor(workspace, "example/app"), "utf8"), projectBefore);
+});
+
+test("get --project refuses a name that would leave the chains-projects folder", () => {
+	const workspace = makeWorkspace();
+
+	for (const name of ["../evil", "example/app/extra", "/abs/path", "example/../evil", ""]) {
+		const run = runProjectConfig(workspace, ["get"], name);
+
+		assert.equal(run.status, 1, `${name}: ${run.stdout}`);
+
+		const refusal = asRecord<RefusalDocument>(run.stdout);
+
+		assert.equal(refusal.schema, "bar-config/1");
+		assert.equal(refusal.error.field, null);
+		assert.ok(refusal.error.text.endsWith("."), refusal.error.text);
+		assertNoSecret(run.stdout);
+	}
+
+	assert.ok(!existsSync(join(workspace.dir, "evil.json")));
+	assert.ok(!existsSync(join(workspace.dir, "chains-projects", "evil.json")));
+});
+
+test("set --project beside a linked Mac Chains file writes beside the file the link points at", () => {
+	const workspace = makeWorkspace();
+	const sharedDir = join(workspace.dir, "shared");
+	const sharedFile = join(sharedDir, "shared-chains.json");
+
+	mkdirSync(sharedDir, { recursive: true });
+	writeFileSync(sharedFile, readFileSync(workspace.chainsFile, "utf8"));
+	rmSync(workspace.chainsFile);
+	symlinkSync(sharedFile, workspace.chainsFile);
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const besideShared: unknown = JSON.parse(readFileSync(join(sharedDir, "chains-projects", "example", "app.json"), "utf8"));
+
+	assert.ok(isJsonObject(besideShared));
+	assert.deepEqual(besideShared.pm, [{ model: "codex-a/terra", thinking: "low" }]);
+	assert.ok(!existsSync(join(workspace.dir, "chains-projects")));
+});
+
+test("get --project offers a model only the project file names, and set --project accepts it back", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { scout: [{ model: "ext-bridge/opus-1", thinking: "high" }] });
+
+	const document = getProjectDocument(workspace, "example/app");
+	const modelField = fieldOf(document, "chain.scout").entryFields?.find((entryField) => entryField.id === "model");
+
+	assert.ok(modelField?.choices?.some((choice) => choice.id === "ext-bridge/opus-1"), "ext-bridge/opus-1 is not offered");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.scout": [{ model: "ext-bridge/opus-1", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), {
+		scout: [{ model: "ext-bridge/opus-1", thinking: "low" }],
+	});
+});
+
+test("a malformed project file is refused in project scope and leaves both files unchanged", () => {
+	const workspace = makeWorkspace();
+	const projectPath = projectFileFor(workspace, "example/app");
+
+	mkdirSync(join(projectPath, ".."), { recursive: true });
+	writeFileSync(projectPath, "not json\n");
+
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const get = runProjectConfig(workspace, ["get"], "example/app");
+
+	assert.equal(get.status, 1, get.stdout);
+	assert.equal(asRecord<RefusalDocument>(get.stdout).error.field, null);
+
+	const set = runProjectConfig(workspace, ["set"], "example/app", setInput({ "chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }] }));
+
+	assert.equal(set.status, 1, set.stdout);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readFileSync(projectPath, "utf8"), "not json\n");
+});
+
+test("set --project prints the same document as the next get --project", () => {
+	const workspace = makeWorkspace();
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({
+			roles: [{ name: "pm" }, { name: "scout" }],
+			"chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }],
+			"chain.scout": [{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true }],
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(asRecord(run.stdout), getProjectDocument(workspace, "example/app"));
+});
+
+test("set --project sends a role back to the Mac's value without writing it when the Mac stored it with fast false", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			accounts: { "codex-a": 98 },
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high", fast: false }],
+			work: initialChains.work,
+		}, null, 2)}\n`,
+	);
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.pm": [{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readProjectFile(workspace, "example/app"), undefined);
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			accounts: { "codex-a": 98 },
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "low", fast: false }],
+			work: initialChains.work,
+		}, null, 2)}\n`,
+	);
+	assert.deepEqual(fieldOf(getProjectDocument(workspace, "example/app"), "chain.pm").value, [
+		{ model: "claude-bridge/opus-5-5", thinking: "low", seats: [], fast: false },
+	]);
+});
+
+test("set --project refuses a reorder of the roles and leaves both files unchanged", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+	const projectBefore = readFileSync(projectFileFor(workspace, "example/app"), "utf8");
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput({ roles: [{ name: "work" }, { name: "pm" }] }));
+
+	assert.equal(run.status, 1, run.stdout);
+
+	const refusal = asRecord<RefusalDocument>(run.stdout);
+
+	assert.equal(refusal.error.field, "roles");
+	assert.ok(refusal.error.text.endsWith("."), refusal.error.text);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readFileSync(projectFileFor(workspace, "example/app"), "utf8"), projectBefore);
+});
+
+test("set --project refuses a role kept with an empty chain and leaves both files unchanged", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+	const projectBefore = readFileSync(projectFileFor(workspace, "example/app"), "utf8");
+
+	const emptied = runProjectConfig(workspace, ["set"], "example/app", setInput({ "chain.work": [] }));
+
+	assert.equal(emptied.status, 1, emptied.stdout);
+	assert.equal(asRecord<RefusalDocument>(emptied.stdout).error.field, "chain.work");
+
+	const addedEmpty = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ roles: [{ name: "pm" }, { name: "work" }, { name: "scout" }], "chain.scout": [] }),
+	);
+
+	assert.equal(addedEmpty.status, 1, addedEmpty.stdout);
+	assert.equal(asRecord<RefusalDocument>(addedEmpty.stdout).error.field, "chain.scout");
+
+	const addedBare = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ roles: [{ name: "pm" }, { name: "work" }, { name: "scout" }] }),
+	);
+
+	assert.equal(addedBare.status, 1, addedBare.stdout);
+	assert.equal(asRecord<RefusalDocument>(addedBare.stdout).error.field, "chain.scout");
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readFileSync(projectFileFor(workspace, "example/app"), "utf8"), projectBefore);
+});
+
+test("get --project drops a role whose project value is not a chain, as a session does, instead of showing the Mac's role", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: "garbage", work: [{ model: "codex-b/sol", thinking: "off" }] });
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(document.fields.map((field) => field.id), ["roles", "chain.work"]);
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "work" }]);
+});
+
+test("get --project drops a role with a malformed entry in its project chain, as a session does", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: 42, thinking: "high" }], work: [{ model: "codex-b/sol", thinking: "off" }] });
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "work" }]);
+});
+
+test("sending a get --project document straight back as set --project leaves the project file's roles as they were", () => {
+	const workspace = makeWorkspace();
+
+	writeProjectFile(workspace, "example/app", {
+		pm: [{ model: "codex-a/terra", thinking: "low" }],
+		work: [],
+		scout: [{ model: "sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true }],
+	});
+
+	const document = getProjectDocument(workspace, "example/app");
+	const values: JsonObject = {};
+
+	for (const field of document.fields) {
+		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
+		values[field.id] = field.value;
+	}
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), {
+		pm: [{ model: "codex-a/terra", thinking: "low" }],
+		work: [],
+		scout: [{ model: "sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true }],
+	});
 });

@@ -4,8 +4,8 @@
  * for the Factory's status page to show and change with no agent in between
  * (pi-chains-okq.8.3).
  *
- *   pi-chains-config get [--agent-dir <folder>]...
- *   pi-chains-config set [--agent-dir <folder>]... < set-document
+ *   pi-chains-config get [--project <owner/repo or folder>] [--agent-dir <folder>]...
+ *   pi-chains-config set [--project <owner/repo or folder>] [--agent-dir <folder>]... < set-document
  *
  * get prints { schema: "bar-config/1", source: "pi-chains", title, fields }:
  * one "roles" entries field (group "Chains"), one "chain.<role>" entries field
@@ -25,6 +25,31 @@
  * chains.json in the first given pi folder (the default pi folder when none
  * is given), as the extension reads it: a PI_CHAINS_FILE that names no file
  * is a pane's copy that does not exist yet, never the shared file.
+ *
+ * With --project <owner/repo or folder>, the program works on one project's
+ * effective Chains instead: the Mac's roles with the project's file (beside
+ * the Mac's Chains file after resolving links, at
+ * chains-projects/<owner>/<repo>.json or chains-projects/<folder>.json, as
+ * the extension finds it) in their place. get --project shows that effective
+ * Chains and no move-at fields, since move-at percents are Mac-only. set
+ * --project checks its values as a Mac set does, then writes only the roles
+ * whose new value differs from the Mac's into the project file: a role set
+ * back to the Mac's value leaves the file, a role removed for the project is
+ * written as an empty list, and a project file left with no roles is
+ * deleted, so the project follows the Mac for every role it did not change.
+ * A --project name that is not one folder or an owner/repo pair, or would
+ * leave the chains-projects folder, is refused before anything is read or
+ * written. Two project changes no project file can say are refused the
+ * same way, changing nothing: reordering the roles, since their order
+ * follows the Mac's (the roles field), and keeping a role with an empty
+ * chain, since an empty list in a project file removes the role (its
+ * chain.<role> field) — removing the name from roles removes the role.
+ * A successful set --project prints the document recomputed from the
+ * minimal project file just written, merged over the Mac's, so it is the
+ * next get --project. The project file is read by the extension's rules:
+ * a role whose value is not a valid Chain removes that role for the
+ * project, exactly as a session treats it, instead of falling back to
+ * the Mac's role.
  *
  * What this Mac can run comes from the pi folders given (--agent-dir,
  * repeatable; default pi's agent folder, PI_CODING_AGENT_DIR when set and
@@ -48,7 +73,7 @@
  * whose API no pi folder's files name is accepted back unchanged, as get
  * showed it.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -366,8 +391,8 @@ const chainEntryFields = (discovery) => [
 	{ id: "fast", name: "Fast", kind: "toggle" },
 ];
 
-/** The get document for one Chains file content and one discovery of what this Mac can run. */
-const getDocument = (file, discovery) => {
+/** The get document for one Chains file content and one discovery of what this Mac can run. Project scope shows no move-at fields, since those stay Mac-only. */
+const getDocument = (file, discovery, projectScope = false) => {
 	const thresholds = storedThresholds(file);
 
 	const fields = [
@@ -392,7 +417,7 @@ const getDocument = (file, discovery) => {
 		});
 	}
 
-	for (const login of discovery.logins) {
+	for (const login of projectScope ? [] : discovery.logins) {
 		const stored = thresholds[login];
 		const value = isPercent(stored) ? stored : discovery.defaultMoveAt(login);
 
@@ -429,12 +454,193 @@ const chainsPath = (agentDirs) => {
 	return override && existsSync(override) ? override : join(agentDirs[0], "chains.json");
 };
 
+/**
+ * The folder the Mac's Chains file lives in, after resolving links, as the
+ * extension resolves it: every pi folder linked to one Mac file shares the
+ * project files beside it. A file not there yet resolves through its folder.
+ */
+const chainsFileDir = (path) => {
+	try {
+		return dirname(realpathSync(path));
+	} catch {
+		try {
+			return dirname(realpathSync(dirname(path)));
+		} catch {
+			return dirname(path);
+		}
+	}
+};
+
+/** Whether a string can name one folder or file beside others: non-empty, and neither a dot segment nor a separator. */
+const isPathSegment = (value) => value.length > 0 && value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\");
+
+/**
+ * The project file for a --project name, beside the Mac's Chains file after
+ * resolving links: chains-projects/<owner>/<repo>.json for an owner/repo
+ * name, chains-projects/<folder>.json for one folder name, as the extension
+ * finds a project's file. Undefined when the name is neither, or any segment
+ * would leave the chains-projects folder, so such a name is refused.
+ */
+const projectChainsPath = (macPath, project) => {
+	const segments = project.split("/");
+
+	if ((segments.length !== 1 && segments.length !== 2) || !segments.every(isPathSegment)) {
+		return undefined;
+	}
+
+	const projectsDir = join(chainsFileDir(macPath), "chains-projects");
+
+	return segments.length === 2 ? join(projectsDir, segments[0], `${segments[1]}.json`) : join(projectsDir, `${segments[0]}.json`);
+};
+
+/**
+ * One stored entry as the extension reads it, in the form the Chains file
+ * stores: a plain entry as written, a seat group as its bare model with its
+ * seats, and a fast switch only when it is true (false and a non-boolean
+ * fast both run at the normal tier). Undefined when the entry is not one a
+ * session can run, by the extension's readEntry rules.
+ */
+const canonicalStoredEntry = (raw) => {
+	if (!isObject(raw)) {
+		return undefined;
+	}
+
+	const model = asString(raw.model);
+	const thinking = asString(raw.thinking);
+
+	if (model === undefined || thinking === undefined || !THINKING_LEVELS.includes(thinking)) {
+		return undefined;
+	}
+
+	if (raw.seats === undefined) {
+		const slash = model.indexOf("/");
+
+		if (slash <= 0 || slash === model.length - 1) {
+			return undefined;
+		}
+
+		return raw.fast === true ? { model, thinking, fast: true } : { model, thinking };
+	}
+
+	if (model.includes("/") || !Array.isArray(raw.seats)) {
+		return undefined;
+	}
+
+	const named = raw.seats.filter((seat) => typeof seat === "string" && seat.length > 0);
+	const unique = [...new Set(named)];
+
+	if (unique.length < 2 || unique.length !== raw.seats.length) {
+		return undefined;
+	}
+
+	return raw.fast === true ? { model, thinking, seats: unique, fast: true } : { model, thinking, seats: unique };
+};
+
+/** One stored Chain in canonical stored form, or undefined when the extension would not run it as a Chain: not a non-empty list, or an entry among them it cannot read. */
+const canonicalValidChain = (value) => {
+	if (!Array.isArray(value) || value.length === 0) {
+		return undefined;
+	}
+
+	const entries = value.map(canonicalStoredEntry);
+
+	return entries.some((entry) => entry === undefined) ? undefined : entries;
+};
+
+/**
+ * The effective Chains file for one project scope, read as the extension
+ * reads one: the Mac's file with the project's roles in their place — a
+ * valid project role replacing the Mac's whole, an empty project list
+ * removing the role, a malformed project role (not a valid Chain)
+ * removing it too, exactly as the extension takes a malformed role's
+ * Mac entries away rather than falling back to them, and a role only the
+ * project names added after the Mac's. The project's reserved "accounts"
+ * key is ignored, as the extension ignores it.
+ */
+const effectiveChainsFile = (macFile, projectFile) => {
+	const effective = { ...macFile };
+
+	for (const [role, value] of Object.entries(projectFile)) {
+		if (role === RESERVED_KEY) {
+			continue;
+		}
+
+		const chain = canonicalValidChain(value);
+
+		if (chain === undefined) {
+			delete effective[role];
+		} else {
+			setOwn(effective, role, chain);
+		}
+	}
+
+	return effective;
+};
+
+/** Whether two JSON values are the same value, key by key and entry by entry in order. */
+const jsonEqual = (left, right) => {
+	if (left === right) {
+		return true;
+	}
+
+	if (Array.isArray(left) && Array.isArray(right)) {
+		return left.length === right.length && left.every((value, index) => jsonEqual(value, right[index]));
+	}
+
+	if (isObject(left) && isObject(right)) {
+		const leftKeys = Object.keys(left);
+
+		return (
+			leftKeys.length === Object.keys(right).length &&
+			leftKeys.every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]))
+		);
+	}
+
+	return false;
+};
+
+/** One stored Chain as get shows it, entry by entry: the form both sides of a Mac comparison take. */
+const shownChain = (value) => value.map(entryAsShown);
+
+/**
+ * The project file content for one effective Chains: only the roles whose
+ * value differs from the Mac's, in the Mac's role order with project-only
+ * roles after them. Values are compared as get shows them, on both sides,
+ * so a Mac entry stored with an explicit fast false matches the same entry
+ * sent back without one — a representation-only difference writes nothing,
+ * and the role keeps following later Mac changes. A role the effective
+ * Chains no longer name but the Mac's do is written as an empty list, which
+ * removes it for the project; a role only the project named and no longer
+ * names is simply dropped. Roles written keep their canonical stored form
+ * when they are a Chain a session can run.
+ */
+const minimalProjectFile = (macFile, effectiveFile) => {
+	const macRoles = managedRoles(macFile);
+	const effectiveRoles = managedRoles(effectiveFile);
+	const ordered = [...macRoles, ...effectiveRoles.filter((role) => !macRoles.includes(role))];
+	const project = {};
+
+	for (const role of ordered) {
+		const inMac = macRoles.includes(role);
+		const inEffective = effectiveRoles.includes(role);
+
+		if (inEffective && inMac && jsonEqual(shownChain(effectiveFile[role]), shownChain(macFile[role]))) {
+			continue;
+		}
+
+		setOwn(project, role, inEffective ? (canonicalValidChain(effectiveFile[role]) ?? effectiveFile[role]) : []);
+	}
+
+	return project;
+};
+
 /** The default pi folder: PI_CODING_AGENT_DIR when set, else ~/.pi/agent, as the extension reads it. */
 const defaultAgentDir = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 
-/** Parse the command line: get or set, with repeatable --agent-dir flags wherever they stand. */
+/** Parse the command line: get or set, with repeatable --agent-dir flags and at most one --project flag wherever they stand. */
 const parseArgs = (argv) => {
 	let command;
+	let project;
 	const agentDirs = [];
 
 	for (let index = 0; index < argv.length; index++) {
@@ -450,10 +656,22 @@ const parseArgs = (argv) => {
 			agentDirs.push(dir);
 		} else if (arg.startsWith("--agent-dir=")) {
 			agentDirs.push(arg.slice("--agent-dir=".length));
+		} else if (arg === "--project" || arg.startsWith("--project=")) {
+			const name = arg === "--project" ? argv[++index] : arg.slice("--project=".length);
+
+			if (name === undefined) {
+				return { problem: "The --project flag needs an owner/repo or a folder name after it." };
+			}
+
+			if (project !== undefined) {
+				return { problem: "The --project flag is given more than once, and it names one project." };
+			}
+
+			project = name;
 		} else if (command === undefined && !arg.startsWith("-")) {
 			command = arg;
 		} else {
-			return { problem: `This program takes get or set, and --agent-dir folders; it does not take ${arg}.` };
+			return { problem: `This program takes get or set, --agent-dir folders and a --project name; it does not take ${arg}.` };
 		}
 	}
 
@@ -461,7 +679,7 @@ const parseArgs = (argv) => {
 		return { problem: "This program takes get to print the settings or set to change them." };
 	}
 
-	return { command, agentDirs: agentDirs.length > 0 ? agentDirs : [defaultAgentDir()] };
+	return { command, agentDirs: agentDirs.length > 0 ? agentDirs : [defaultAgentDir()], project };
 };
 
 /**
@@ -584,9 +802,16 @@ const rolesRefusal = (text) => ({ refusalField: "roles", refusalText: text });
 /**
  * Validate a set document and build the Chains file it writes, or refuse with
  * the field and sentence that name the first bad value. Keys the program does
- * not manage, and roles a set does not touch, are kept exactly as stored.
+ * not manage, and roles a set does not touch, are kept exactly as stored. In
+ * project scope the file is the project's effective Chains and move-at fields
+ * are not offered, so a moveAt value is refused like any unoffered field.
  */
-const applySet = (file, discovery, values) => {
+const applySet = (file, discovery, values, macFile) => {
+	// The Mac's file is given only in project scope, where the file worked on
+	// is the effective Chains. Move-at fields stay Mac-only, so project scope
+	// offers no login one.
+	const projectScope = macFile !== undefined;
+	const offeredMoveAtLogins = projectScope ? [] : discovery.logins;
 	const currentRoles = managedRoles(file);
 	let finalRoles = currentRoles;
 
@@ -620,6 +845,22 @@ const applySet = (file, discovery, values) => {
 		finalRoles = names;
 	}
 
+	// In project scope the merger puts the Mac's roles in the Mac's order and
+	// project-only roles after them, so any other order cannot be written:
+	// refuse it rather than print an order the next get will not show.
+	if (projectScope && values.roles !== undefined) {
+		const macRoles = managedRoles(macFile);
+
+		const expectedRoles = [
+			...macRoles.filter((role) => finalRoles.includes(role)),
+			...finalRoles.filter((role) => !macRoles.includes(role)),
+		];
+
+		if (!jsonEqual(expectedRoles, finalRoles)) {
+			return rolesRefusal("The roles field reorders the roles, but in project scope their order follows the Mac's roles.");
+		}
+	}
+
 	for (const key of Object.keys(values)) {
 		if (key === "roles") {
 			continue;
@@ -629,7 +870,7 @@ const applySet = (file, discovery, values) => {
 			continue;
 		}
 
-		if (key.startsWith("moveAt.") && discovery.logins.includes(key.slice("moveAt.".length))) {
+		if (key.startsWith("moveAt.") && offeredMoveAtLogins.includes(key.slice("moveAt.".length))) {
 			continue;
 		}
 
@@ -668,7 +909,27 @@ const applySet = (file, discovery, values) => {
 		convertedChains.set(role, entries);
 	}
 
-	for (const login of discovery.logins) {
+	// In project scope an empty list in the project file removes the role, so
+	// a role the set keeps may not carry an empty chain: refuse it, naming
+	// its chain field, instead of printing a role the next get drops.
+	// Removing the name from roles is how a role is removed. A role the set
+	// does not mention keeps whatever chain it already has.
+	if (projectScope) {
+		for (const role of finalRoles) {
+			const field = `chain.${role}`;
+			const chain = convertedChains.get(role) ?? file[role];
+			const offered = values[field] !== undefined || values.roles !== undefined;
+
+			if (offered && (!Array.isArray(chain) || chain.length === 0)) {
+				return {
+					refusalField: field,
+					refusalText: `The ${field} field has an empty chain for a role it keeps, but an empty list in a project file removes that role, so take the role out of the roles field to remove it.`,
+				};
+			}
+		}
+	}
+
+	for (const login of offeredMoveAtLogins) {
 		const field = `moveAt.${login}`;
 
 		if (values[field] === undefined) {
@@ -703,7 +964,7 @@ const applySet = (file, discovery, values) => {
 		setOwn(result, role, entries);
 	}
 
-	const moveAtLogins = discovery.logins.filter((login) => values[`moveAt.${login}`] !== undefined);
+	const moveAtLogins = offeredMoveAtLogins.filter((login) => values[`moveAt.${login}`] !== undefined);
 
 	if (moveAtLogins.length > 0) {
 		const stored = storedThresholds(file);
@@ -761,10 +1022,37 @@ const main = () => {
 		refuse(null, "The Chains file is not a JSON object this program can read.");
 	}
 
-	const discovery = discover(parsed.agentDirs, read.file);
+	// In project scope the file worked on is the project's effective Chains:
+	// the Mac's file with the project file's roles in their place. The Mac's
+	// file itself is read again for the minimal-diff write below and is never
+	// written in this scope.
+	let projectPath;
+	let effectiveFile = read.file;
+
+	if (parsed.project !== undefined) {
+		projectPath = projectChainsPath(path, parsed.project);
+
+		if (projectPath === undefined) {
+			refuse(
+				null,
+				`The --project name ${JSON.stringify(parsed.project)} is not an owner/repo or a folder name, so no project file can be found for it.`,
+			);
+		}
+
+		const projectRead = readJsonObject(projectPath);
+
+		if ("problem" in projectRead) {
+			refuse(null, "The project's Chains file is not a JSON object this program can read.");
+		}
+
+		effectiveFile = effectiveChainsFile(read.file, projectRead.file);
+	}
+
+	const inProjectScope = projectPath !== undefined;
+	const discovery = discover(parsed.agentDirs, effectiveFile);
 
 	if (parsed.command === "get") {
-		print(getDocument(read.file, discovery));
+		print(getDocument(effectiveFile, discovery, inProjectScope));
 
 		return;
 	}
@@ -781,19 +1069,38 @@ const main = () => {
 		refuse(null, "The set input on standard input is not a bar-config/1 document with values.");
 	}
 
-	const applied = applySet(read.file, discovery, input.values);
+	const applied = applySet(effectiveFile, discovery, input.values, inProjectScope ? read.file : undefined);
 
 	if ("refusalField" in applied) {
 		refuse(applied.refusalField, applied.refusalText);
 	}
 
+	// In project scope the printed document is recomputed from the minimal
+	// project file just written, merged over the Mac's by the same merger
+	// get uses, so a successful set prints exactly the next get --project.
+	let printedFile = applied.file;
+	let printedDiscovery = discovery;
+
 	try {
-		writeChainsFile(path, applied.file);
+		if (!inProjectScope) {
+			writeChainsFile(path, applied.file);
+		} else {
+			const minimal = minimalProjectFile(read.file, applied.file);
+
+			if (Object.keys(minimal).length === 0) {
+				rmSync(projectPath, { force: true });
+			} else {
+				writeChainsFile(projectPath, minimal);
+			}
+
+			printedFile = effectiveChainsFile(read.file, minimal);
+			printedDiscovery = discover(parsed.agentDirs, printedFile);
+		}
 	} catch {
 		refuse(null, "The Chains file could not be written, so nothing was changed.");
 	}
 
-	print(getDocument(applied.file, discovery));
+	print(getDocument(printedFile, printedDiscovery, inProjectScope));
 };
 
 main();
