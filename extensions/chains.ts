@@ -107,7 +107,24 @@
  * or its API, since its models speak several APIs; such a login is read only through the usage
  * service, never through the Claude or Codex header path. An answer with no reading — no key, a
  * failed fetch, no rolling meter — changes nothing
- * and reports nothing, as an answer with no usage headers does for Claude and Codex. A login's
+ * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
+ * exception is the footer status below, which says the login's usage is unknown.
+ *
+ * After each answer, the pane publishes one footer status under the key chains-usage: the
+ * answering login's name, how much of its 5-hour window is spent in percent and when the
+ * window resets ("claude-bridge 5h 42% · resets 19:30"), colored green, yellow, orange or red
+ * by how full the window is, or "<login> 5h usage unknown" in gray when the login is known
+ * but no reading for it is still ahead of its reset time. The planned move and the status read
+ * the same per-login reading, recorded before either uses it, so they never disagree, and
+ * publishing the status adds no provider request of its own: the numbers are the ones this
+ * answer already carried (OpenCode Go's are the usage check this extension already makes).
+ * When the reset time a status shows passes, the status turns to unknown until a new reading
+ * arrives. Only a TUI session publishes — a session with no interface (print or RPC mode)
+ * publishes nothing and is not failed by it — because chains draws no footer itself: pi shows
+ * the status on its own third footer line, and a footer add-on can place the chains-usage key
+ * wherever it likes.
+ *
+ * A login's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
  * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
  * its provider's default otherwise: 95 percent for a login whose models use a Claude API —
@@ -324,6 +341,21 @@ type LastRoutedHolder = { current: RoutedRequest | undefined };
 
 /** One 5-hour reading from a provider answer: how much of the window is spent, in percent, and when it resets. */
 type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
+
+/**
+ * The footer status key this extension publishes its 5-hour usage under: pi shows it on its
+ * own third footer line, and a footer add-on that places status keys (such as pi-footer)
+ * finds it by this key alone. The text is plain text with its own ANSI color.
+ */
+const USAGE_STATUS_KEY = "chains-usage";
+
+/** ANSI escapes for the status text: a fg color by band, gray for unknown, and the reset that ends either. Orange has no standard ANSI code, so it takes the 256-color palette's. */
+const ANSI_RESET = "\u001b[0m";
+const ANSI_GREEN = "\u001b[32m";
+const ANSI_YELLOW = "\u001b[33m";
+const ANSI_ORANGE = "\u001b[38;5;208m";
+const ANSI_RED = "\u001b[31m";
+const ANSI_GRAY = "\u001b[90m";
 
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
@@ -1176,6 +1208,105 @@ const fiveHourReading = (
 	return undefined;
 };
 
+/**
+ * Each login's latest 5-hour reading in this pi process, keyed by login. This is the one
+ * reading both readers use: applying a reading records it here before the planned-mark logic
+ * runs, and the footer status is drawn from the same entry, so the text never disagrees with
+ * the planned move the reading caused.
+ */
+const fiveHourReadings = new Map<string, FiveHourReading>();
+
+/**
+ * How to publish one session's footer status, captured from its handler ctx while that ctx is
+ * live: setStatus may still be called after the handler returns (a late OpenCode Go reading,
+ * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
+ * the captured ctx throws that stale-ctx error instead, which the publisher catches.
+ */
+type UsageStatusPublisher = (text: string) => void;
+
+/** One session's footer status: the login its last answer came from, how to publish it, and the timer that turns a shown reset time to unknown when it passes. */
+type UsageStatus = { account: string; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
+
+/** Each session's footer status, by session id. */
+const usageStatuses = new Map<string, UsageStatus>();
+
+/**
+ * The ANSI color of a percent spent, by the bands usage-bar colors its windows with (its
+ * `severity` in ContentView.swift: orange from 60 percent, red from 85), with yellow from
+ * 40 percent below orange: green below 40, yellow 40 to 59, orange 60 to 84, red from 85.
+ */
+const usageColorOf = (percent: number): string =>
+	percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : percent >= 40 ? ANSI_YELLOW : ANSI_GREEN;
+
+/**
+ * The footer status text for one login: "<login> 5h <percent>% · resets <HH:MM>" in the band's
+ * color when a reading for the login is still ahead of its reset time, else "<login> 5h usage
+ * unknown" in gray. A reading whose reset time has passed counts as unknown until a new one
+ * arrives, so the text never shows a reset time in the past as if it were still ahead.
+ */
+const usageStatusText = (account: string, now: number): string => {
+	const reading = fiveHourReadings.get(account);
+
+	if (!reading || reading.resetsAt <= now) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
+
+	const percent = Math.round(reading.percent);
+	const reset = new Date(reading.resetsAt);
+	const resetTime = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
+
+	return `${usageColorOf(percent)}${account} 5h ${percent}% \u00b7 resets ${resetTime}${ANSI_RESET}`;
+};
+
+/**
+ * Publish one session's footer status for the login its last answer came from, and re-arm the
+ * timer that turns the text to unknown when the shown reset time passes. It never throws: a
+ * publisher called through a stale ctx throws pi's stale-ctx error, and that becomes no
+ * status, never a crashed answer or a crashed late reading.
+ */
+const publishUsageStatus = (sessionKey: string): void => {
+	const status = usageStatuses.get(sessionKey);
+
+	if (status === undefined) {return;}
+
+	if (status.timer !== undefined) {
+		clearTimeout(status.timer);
+		status.timer = undefined;
+	}
+
+	const now = Date.now();
+
+	try {
+		status.publisher(usageStatusText(status.account, now));
+	} catch {
+		return;
+	}
+
+	const reading = fiveHourReadings.get(status.account);
+
+	if (reading && reading.resetsAt > now) {
+		const timer = setTimeout(() => {
+			status.timer = undefined;
+			publishUsageStatus(sessionKey);
+		}, reading.resetsAt - now);
+
+		timer.unref();
+		status.timer = timer;
+	}
+};
+
+/** Record which login a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
+const registerUsageStatusPublisher = (sessionKey: string, account: string, publisher: UsageStatusPublisher): void => {
+	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
+};
+
+/** Forget one session's footer status and its reset timer: the session is gone, so nothing may publish for it again. */
+const clearUsageStatus = (sessionKey: string): void => {
+	const status = usageStatuses.get(sessionKey);
+
+	if (status?.timer !== undefined) {clearTimeout(status.timer);}
+
+	usageStatuses.delete(sessionKey);
+};
+
 /** The "provider/model" a seat sends requests to, the key a failed seat is recorded under. */
 const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, at)}/${entries[at.entry].model}`;
 
@@ -1810,6 +1941,10 @@ const openCodeGoFiveHourReading = async (
  * leaves the login; below it, it clears the mark. Setting and clearing each write one routing
  * line. A failed write is reported once and never thrown into the response being read.
  *
+ * The reading is recorded as the login's latest before either reader uses it, and the session
+ * that answered on the login republishes its footer status from that same entry, so the
+ * planned move and the status cannot disagree.
+ *
  * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
  * that ctx was live, because an OpenCode Go reading is applied when its fetch arrives, which
  * may be after the session was disposed and its ctx went stale. The catch reports through the
@@ -1822,6 +1957,8 @@ const applyFiveHourReading = (
 ): void => {
 	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
 
+	fiveHourReadings.set(routedRequest.account, reading);
+
 	try {
 		if (reading.percent >= reading.threshold) {
 			if (setPlannedMark(routedRequest.account, reading.resetsAt, reading.percent, captured.mode)) {
@@ -1833,6 +1970,8 @@ const applyFiveHourReading = (
 	} catch (error) {
 		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
 	}
+
+	publishUsageStatus(captured.session ?? "");
 };
 
 /**
@@ -1871,6 +2010,17 @@ const onProviderResponse = (
 	// reading is applied whenever its fetch arrives, when this ctx may be stale.
 	const captured: CapturedContext = capturedOf(ctx);
 	const routed = { ...routedRequest };
+	const sessionKey = captured.session ?? "";
+
+	// This answer came from this login, so it is the login the session's footer status now
+	// describes. The publisher is captured while the ctx is live and publishes only in TUI
+	// mode: a session with no interface (print or RPC) publishes no status, and an OpenCode Go
+	// reading applied after the handler returns publishes through the same captured publisher.
+	registerUsageStatusPublisher(sessionKey, routed.account, (text) => {
+		if (captured.mode !== "tui") {return;}
+
+		ctx.ui.setStatus(USAGE_STATUS_KEY, text);
+	});
 
 	// An OpenCode Go login is known by its models' base URL, and its reading comes only from its
 	// usage service on a successful answer, never from headers its models' APIs report.
@@ -1879,16 +2029,19 @@ const onProviderResponse = (
 
 		const fetchedAt = openCodeGoUsageFetchedAt.get(routed.account);
 
-		if (fetchedAt !== undefined && now - fetchedAt < OPENCODE_GO_USAGE_INTERVAL_MS) {return;}
+		if (fetchedAt !== undefined && now - fetchedAt < OPENCODE_GO_USAGE_INTERVAL_MS) {
+			publishUsageStatus(sessionKey);
+
+			return;
+		}
 
 		openCodeGoUsageFetchedAt.set(routed.account, now);
 
 		const controller = new AbortController();
-		const pendingKey = captured.session ?? "";
-		const pending = pendingOpenCodeGoUsageFetches.get(pendingKey) ?? new Set<AbortController>();
+		const pending = pendingOpenCodeGoUsageFetches.get(sessionKey) ?? new Set<AbortController>();
 
 		pending.add(controller);
-		pendingOpenCodeGoUsageFetches.set(pendingKey, pending);
+		pendingOpenCodeGoUsageFetches.set(sessionKey, pending);
 
 		// The fetch's own timeout, on a timer that alone does not hold the process open: the
 		// fetch's socket (or a shutdown's abort) is what ends it, never a session waiting on it.
@@ -1911,7 +2064,10 @@ const onProviderResponse = (
 			.then((reading) => {
 				// A fetch aborted by session shutdown drops its reading, even if a stand-in
 				// service answers anyway: the next answer fetches again after the interval.
-				if (reading && !controller.signal.aborted) {applyFiveHourReading(reading, routed, captured);}
+				if (!controller.signal.aborted) {
+					if (reading) {applyFiveHourReading(reading, routed, captured);}
+					else {publishUsageStatus(sessionKey);}
+				}
 			})
 			.catch(() => undefined)
 			.finally(() => {
@@ -1920,8 +2076,8 @@ const onProviderResponse = (
 
 				// Only this fetch's own set: shutdown may have cleared the map and a newer
 				// fetch (a reloaded session) registered a fresh set under the same key.
-				if (pending.size === 0 && pendingOpenCodeGoUsageFetches.get(pendingKey) === pending) {
-					pendingOpenCodeGoUsageFetches.delete(pendingKey);
+				if (pending.size === 0 && pendingOpenCodeGoUsageFetches.get(sessionKey) === pending) {
+					pendingOpenCodeGoUsageFetches.delete(sessionKey);
 				}
 			});
 
@@ -1931,6 +2087,7 @@ const onProviderResponse = (
 	const reading = fiveHourReading(routed.api, routed.account, moveThresholds, event.headers, now);
 
 	if (reading) {applyFiveHourReading(reading, routed, captured);}
+	else {publishUsageStatus(sessionKey);}
 };
 
 /**
@@ -2781,6 +2938,7 @@ export default function chains(pi: ExtensionAPI): void {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);
 		clearResumeTimer(resumes.timers, sessionKey);
 		// Abort this session's usage fetches still in flight: a print-mode run ends here, and a fetch that

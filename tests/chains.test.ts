@@ -19,6 +19,7 @@ const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
+const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -202,6 +203,9 @@ const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
 
+/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. */
+type StatusRecord = { key: string; text: string | null };
+
 /** What one pi process printed, asked its provider, and wrote to its session and the Mac's marks. */
 type PiOutput = {
 	status: number | null;
@@ -215,6 +219,8 @@ type PiOutput = {
 	marks: SharedMarks;
 	/** The Mac's planned marks, from the shared file, by login to reset time and reading. */
 	plannedMarks: Record<string, PlannedMark>;
+	/** Every footer status the recording interface stub saw, in the order pi received them. */
+	statuses: Array<StatusRecord>;
 };
 
 type Options = {
@@ -278,6 +284,10 @@ type Options = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
 	openCodeGoUsageDelayMs?: number;
+	/** Record every footer status the session publishes, through the recording interface stub. */
+	recordStatus?: boolean;
+	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
+	tuiSettleMs?: number;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -314,6 +324,8 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The file the recording interface stub appends each published footer status to, when a test records them. */
+	statusLog?: string;
 	runs: number;
 };
 
@@ -436,6 +448,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 
 	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
 
+	if (options.recordStatus) {workspace.statusLog = join(dir, "statuses.jsonl");}
+
 	if (options.openCodeGoUsage !== undefined) {
 		workspace.openCodeGoUsage = join(dir, "opencode-go-usage.json");
 		writeFileSync(workspace.openCodeGoUsage, JSON.stringify(options.openCodeGoUsage));
@@ -461,6 +475,8 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
 	}
+
+	if (options.recordStatus) {extensions.push("-e", statusRecorderExtension);}
 
 	if (options.cachedCompaction) {
 		assert.ok(cachedCompactionExtension, "the cached-compaction add-on is not installed where this Mac keeps it; set PI_CACHED_COMPACTION_EXTENSION to its index.ts");
@@ -531,6 +547,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
+	if (workspace.statusLog !== undefined) {env.CHAINS_TEST_STATUS_LOG = workspace.statusLog;}
+	else {delete env.CHAINS_TEST_STATUS_LOG;}
+
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
 
@@ -549,6 +568,7 @@ const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number |
 		accounts: readAccounts(accountsPath(workspace)),
 		marks: readMarks(accountsPath(workspace)),
 		plannedMarks: readPlannedMarks(accountsPath(workspace)),
+		statuses: workspace.statusLog !== undefined ? readJsonLines<StatusRecord>(workspace.statusLog) : [],
 	};
 };
 
@@ -774,6 +794,9 @@ const runPiTuiIn = async (
 ): Promise<PiOutput> => {
 	const launch = launchPiIn(workspace, args, options);
 	const env = { ...launch.env, TERM: launch.env.TERM || "xterm-256color" };
+
+	if (options.tuiSettleMs !== undefined) {env.CHAINS_TEST_TUI_SETTLE_MS = String(options.tuiSettleMs);}
+
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
 
 	const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
@@ -857,6 +880,14 @@ const runPi = (args: Array<string>, options: Options = {}): PiOutput => {
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+};
+
+/** The last footer status published under the chains-usage key, as the person would see it, or undefined when none was published or it was cleared. */
+const usageStatusOf = (run: PiOutput): string | undefined => {
+	const records = run.statuses.filter((record) => record.key === "chains-usage");
+	const last = records.at(-1);
+
+	return last?.text ?? undefined;
 };
 
 /** The roles `pi --list-models chain` offers, read from its table of models. */
@@ -3810,6 +3841,218 @@ test("a routed request sent at the priority tier adds \"serviceTier\": \"priorit
 		const falls = readRoutingLog(workspace).filter((line) => line.event === "fall_after_usage_limit");
 		assert.equal(falls.length, 1, JSON.stringify(readRoutingLog(workspace)));
 		assert.equal(falls[0].serviceTier, "priority");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** The reset time a status shows, as hours and minutes in local time, for a reset time in epoch milliseconds. */
+const resetsHHMM = (resetMs: number): string => {
+	const at = new Date(resetMs);
+
+	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+};
+
+test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its login, percent and reset time in yellow at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[33mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after an anthropic answer carrying 5-hour headers, the footer status names the anthropic login", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "anthropic/opus", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "anthropic/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[33manthropic 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Codex answer whose 300-minute window carries the reading, the footer status shows it in yellow at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const headers = {
+		headers: {
+			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("secondary", 42, 300, resetSeconds).headers,
+		},
+	};
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": headers },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[33mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after OpenCode Go's usage check answers, the footer status shows its rolling percent and reset time", async () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 500 });
+		assert.equal(usageStatusOf(run), `\u001b[33mopencode-go 5h 42% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 10 percent shows the footer status in green", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.1, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 10% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 70 percent shows the footer status in orange", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.7, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 70% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex answer with no usage headers shows the login's usage as unknown in gray", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the shown reset time passes, the footer status turns to unknown until a new reading arrives", async () => {
+	const resetSeconds = Math.floor((Date.now() + 2000) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 4000 });
+		assert.equal(usageStatusOf(run), "\u001b[90mclaude-bridge 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with no interface publishes no footer status in print mode and does not fail", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const printed = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	assert.equal(usageStatusOf(printed), undefined);
+	assert.equal(printed.status, 0);
+});
+
+test("a session with no interface publishes no footer status in RPC mode and does not fail", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const rpc = await runPiRpcIn(workspace, [{ prompt: "say hello" }], { recordStatus: true });
+		assert.equal(usageStatusOf(rpc), undefined);
+		assert.equal(rpc.status, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("one header reading both sets the footer status and writes the planned mark that moves the next message", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 95% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+		assert.equal(run.plannedMarks["claude-bridge"].utilization, 95);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
