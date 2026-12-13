@@ -429,6 +429,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"codex-a": [model("terra"), model("luna")],
 		"codex-b": [model("terra"), model("sol")],
 		"claude-bridge": [model("opus"), model("claude-opus-5-5")],
+		anthropic: [model("opus")],
 		"opencode-go": [
 			model("flash"),
 			model("deepseek-v4.1-flash"),
@@ -443,6 +444,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"codex-a": "openai-codex-responses",
 		"codex-b": "openai-codex-responses",
 		"claude-bridge": "claude-bridge",
+		anthropic: "anthropic-messages",
 		"opencode-go-b": "anthropic-messages",
 	};
 	// OpenCode Go logins point at its inference service, under the paths its models use there;
