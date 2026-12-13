@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -564,6 +564,105 @@ const runPiTogetherIn = (
 			return outputOfLaunch(workspace, launch, status, stdout, stderr);
 		}),
 	);
+
+/**
+ * Run one pi session in RPC mode through a sequence of prompts in a single process, running
+ * each step's `after` once that prompt's run has settled and before the next prompt is sent.
+ * A test changes the Chains file from `after`, between two prompts of one session, as a person
+ * editing the file between messages would, and reads back every request the session made.
+ */
+const runPiRpcIn = async (
+	workspace: Workspace,
+	steps: Array<{ prompt: string; after?: () => void }>,
+	options: Options = {},
+): Promise<PiOutput> => {
+	const launch = launchPiIn(workspace, ["--mode", "rpc", "--model", "chain/work"], options);
+	const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
+
+	let buffered = "";
+	let settled = 0;
+	let stderr = "";
+	const records: Array<JsonObject> = [];
+
+	child.stdout.on("data", (chunk: Buffer) => {
+		buffered += chunk.toString();
+
+		const lines = buffered.split("\n");
+		buffered = lines.pop() ?? "";
+
+		for (const line of lines) {
+			if (!line.trim()) {continue;}
+
+			try {
+				const parsed: unknown = JSON.parse(line);
+
+				if (isJsonObject(parsed)) {
+					records.push(parsed);
+
+					if (parsed.type === "agent_settled") {settled++;}
+				}
+			} catch {
+				// A non-JSON line on stdout is not a protocol record; the requests log is the evidence.
+			}
+		}
+	});
+
+	child.stderr.on("data", (chunk: Buffer) => {
+		stderr += chunk.toString();
+	});
+
+	const exited = new Promise<number | null>((resolve) => {
+		child.on("close", (status) => resolve(status));
+	});
+
+	const waitForSettled = async (expected: number): Promise<void> => {
+		const deadline = Date.now() + 60_000;
+
+		while (settled < expected) {
+			if (Date.now() > deadline) {
+				child.kill("SIGKILL");
+				throw new Error(`the RPC session never settled after prompt ${expected}; stderr ended: ${stderr.slice(-500)}`);
+			}
+
+			await new Promise((resolve) => {
+				setTimeout(resolve, 20);
+			});
+		}
+	};
+
+	for (const [index, step] of steps.entries()) {
+		child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
+		await waitForSettled(index + 1);
+		step.after?.();
+	}
+
+	child.stdin.end();
+
+	const status = await Promise.race([
+		exited,
+		new Promise<null>((resolve) => {
+			setTimeout(() => resolve(null), 10_000);
+		}).then((value) => {
+			child.kill("SIGKILL");
+
+			return value;
+		}),
+	]);
+
+	const output = outputOfLaunch(workspace, launch, status, records.map((record) => JSON.stringify(record)).join("\n"), stderr);
+
+	if (!options.expectFailure) {assert.equal(status, 0, stderr);}
+
+	return output;
+};
+
+/** Rewrite a workspace's Chains file as a person editing it would, with a later modification time so the change is unmistakable. */
+const rewriteChainsFile = (workspace: Workspace, contents: string): void => {
+	writeFileSync(workspace.chainsFile, contents);
+
+	const later = new Date(Date.now() + 2000);
+	utimesSync(workspace.chainsFile, later, later);
+};
 
 /**
  * Run one pi session in a TUI, under the pseudo-terminal the fixture driver opens for it,
@@ -1514,6 +1613,236 @@ test("a used-up account is skipped for every model on it, not only the model tha
 		["codex-b", "sol", "high"],
 	]);
 	assert.deepEqual(Object.keys(run.accounts), ["codex-a"]);
+});
+
+test("a Chains file reordered between two prompts of one session sends the second prompt to the new first entry", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/beta", thinking: "max" },
+								{ model: "test/alpha", thinking: "high" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a thinking level changed between two prompts of one session reaches the second prompt", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => rewriteChainsFile(workspace, JSON.stringify({ work: [{ model: "test/alpha", thinking: "max" }] })),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "max"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a seat list changed between two prompts of one session sends the second prompt to the new first seat", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(workspace, JSON.stringify({ work: [seatsEntry("terra", ["codex-b", "codex-a"])] })),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["codex-b", "terra", "high"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a malformed Chains file edit keeps the last good entries and is reported once per change", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello", after: () => rewriteChainsFile(workspace, "{ not json") },
+			{ prompt: "say goodbye" },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+		assert.equal(run.stderr.split("is not valid JSON").length - 1, 1, run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role added to and a role removed from the Chains file shows one line naming /reload and registers nothing", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+							extra: [{ model: "test/beta", thinking: "max" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+		assert.equal(run.stderr.split("run /reload").length - 1, 1, run.stderr);
+		assert.match(run.stderr, /adds role "extra"/);
+		assert.match(run.stderr, /removes role "scout"/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a seat that answered last and was removed by a Chains file edit makes the next route start from the top of the Chain", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/beta", thinking: "max" },
+								{ model: "opencode-go/flash", thinking: "high" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Chains file re-read writes one chains_reloaded line to the routing log", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/beta", thinking: "max" },
+								{ model: "test/alpha", thinking: "high" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+
+		const reloads = readRoutingLog(workspace).filter((line) => line.event === "chains_reloaded");
+		assert.equal(reloads.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(reloads[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a session that fell to a lower entry climbs back to the top entry on the person's next message when its mark is removed", () => {

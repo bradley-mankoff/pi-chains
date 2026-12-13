@@ -103,7 +103,7 @@
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
  * back on a new message from the person, a mark set, a mark cleared, a planned mark set, a planned
- * mark cleared, a planned move and a retry probe claimed.
+ * mark cleared, a planned move, a retry probe claimed and a Chains file re-read that validated.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -118,11 +118,18 @@
  *
  * Every role's model is registered once, when pi loads this extension, and never from a
  * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). The session handlers read
- * the handler's ctx and the shared file only, and ask pi to compact through the ctx they were
- * handed, never through pi.*. So a Run's nodes share the Chains its
- * extension loaded, and a role added to the file is selectable from the next pi process,
- * which is the next Run.
+ * shares one loaded extension between its nodes (pi-agent/README.md). Registration stays
+ * once-only, but the entries behind a registered role live in a holder the router reads at
+ * each request: before routing, the extension checks the Chains file's modification time and
+ * size against its last read, and when either changed it reads and validates the file again
+ * and replaces each registered role's entries in its holder, so an edit (a reordered Chain, a
+ * changed model, thinking level or seat list) reaches every live pane at its next request,
+ * Run nodes included, with no /reload. A file that fails validation keeps the last good
+ * entries for every role and is reported once per change, as a malformed file is at load. A
+ * role the edit adds or removes cannot be registered or unregistered in a live session, so
+ * it is reported in one line naming /reload, and the removed role keeps its last good entries
+ * until then. The session handlers read the handler's ctx and the shared file only, and ask
+ * pi to compact through the ctx they were handed, never through pi.*.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -210,8 +217,26 @@ type JsonObject = { [key: string]: JsonValue };
 /** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
 type SharedFile = JsonObject;
 
-/** One read of the Chains file: the Chains by role, each login's move threshold from "accounts", and the report for each malformed role or accounts entry. */
-type ChainsRead = { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds };
+/**
+ * One read of the Chains file: the Chains by role, each login's move threshold from "accounts",
+ * the report for each malformed role or accounts entry, and every role the file names, malformed
+ * ones included — or the problem that kept the whole file from being read as one JSON object.
+ */
+type ChainsRead =
+	| { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds; rolesInFile: Array<string> }
+	| { problem: string };
+
+/** The current entries of one registered role. The router reads through this holder at each request, so a re-read Chains file replaces the entries in place and every live pane sees them at its next request. */
+type ChainHolder = { entries: Chain };
+
+/** Every registered role's holder, keyed by role. Registration is once-only, so this set of roles never changes in a live session. */
+type ChainsHolders = Record<string, ChainHolder>;
+
+/** When the Chains file last changed, as its path, modification time and size name it. */
+type ChainsFileStamp = { path: string; mtimeMs: number; size: number };
+
+/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), and the stamp of the file as last read. */
+type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp };
 
 /** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
 type MoveThresholds = Record<string, number>;
@@ -237,7 +262,7 @@ type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, or a retry probe. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, or a Chains file re-read that validated. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
@@ -247,7 +272,8 @@ type RoutingEventKind =
 	| "planned_mark_cleared"
 	| "planned_mark_set"
 	| "planned_move"
-	| "retry_probe";
+	| "retry_probe"
+	| "chains_reloaded";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
 type RoutingLine = {
@@ -545,7 +571,7 @@ const readJsonObject = (path: string): { file: JsonObject } | { problem: string 
 const readChains = (path: string): ChainsRead => {
 	const read = readJsonObject(path);
 
-	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`], moveThresholds: {} };}
+	if ("problem" in read) {return { problem: read.problem };}
 
 	const chains: Chains = {};
 	const moveThresholds: MoveThresholds = {};
@@ -584,7 +610,7 @@ const readChains = (path: string): ChainsRead => {
 		chains[key] = chain.entries;
 	}
 
-	return { chains, errors, moveThresholds };
+	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
 };
 
 // One report per process, so a broken file does not fill a Run's log on every request.
@@ -1177,6 +1203,98 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 	writeRoutingLog(line, now, details.mode);
 };
 
+/** The Chains file's stamp: its path, modification time and size, with -1 for the time and size when the file is not there. */
+const stampOfChainsFile = (path: string): ChainsFileStamp => {
+	try {
+		const stats = statSync(path);
+
+		return { path, mtimeMs: stats.mtimeMs, size: stats.size };
+	} catch {
+		return { path, mtimeMs: -1, size: -1 };
+	}
+};
+
+/**
+ * Re-read the Chains file when it changed since the last read, and replace each registered
+ * role's entries in its holder. Called at each route (and before a planned move is worked
+ * out, which runs just before the route it prepares for), never from a registration: roles
+ * are registered once at load, so a role the edit adds or removes is reported in one line
+ * naming /reload and is not registered or unregistered, and a removed role keeps its last
+ * good entries. A file that fails validation as a whole keeps the last good entries for
+ * every role; a role whose own entry is malformed likewise keeps its holder, while the
+ * file's valid roles still replace theirs. Each outcome is reported once per change, not
+ * once per request: the stamp is taken before the read, so later requests see no change
+ * until the file changes again. A validated re-read writes one chains_reloaded line. A
+ * failure to re-read at all never stops the request.
+ */
+const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: string): void => {
+	const captured = capturedOf(ctx);
+	const path = chainsPath();
+	const stamp = stampOfChainsFile(path);
+
+	if (stamp.path === live.stamp.path && stamp.mtimeMs === live.stamp.mtimeMs && stamp.size === live.stamp.size) {return;}
+
+	live.stamp = stamp;
+
+	// Once per change, the way a malformed file is reported at load: stderr in print, json and
+	// rpc sessions, a warning line in the pane in the TUI, where a mid-session stderr write
+	// would land over the input box.
+	const reportChange = (problem: string): void => {
+		if (captured.mode === "tui") {
+			try {
+				ctx.ui.notify(problem, "warning");
+			} catch {
+				// A report that cannot be shown never stops the request.
+			}
+
+			return;
+		}
+
+		console.error(problem);
+	};
+
+	try {
+		const read = readChains(path);
+
+		if ("problem" in read) {
+			reportChange(`chains: ${read.problem}`);
+
+			return;
+		}
+
+		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
+		// nothing else; removed comes from every role the file names, so a role still named there,
+		// malformed or not, keeps its last good entries and is not reported as removed.
+		const added = Object.keys(read.chains).filter((name) => !(name in live.holders));
+		const removed = Object.keys(live.holders).filter((name) => !read.rolesInFile.includes(name));
+
+		for (const [name, entries] of Object.entries(read.chains)) {
+			const holder = live.holders[name];
+
+			if (holder) {holder.entries = entries;}
+		}
+
+		for (const login of Object.keys(live.moveThresholds)) {delete live.moveThresholds[login];}
+
+		Object.assign(live.moveThresholds, read.moveThresholds);
+
+		for (const error of read.errors) {reportChange(error);}
+
+		if (added.length > 0 || removed.length > 0) {
+			const changes = [
+				...added.map((name) => `adds role "${name}"`),
+				...removed.map((name) => `removes role "${name}"`),
+			].join(" and ");
+
+			reportChange(`chains: ${path} ${changes}; run /reload to register the new role list`);
+		}
+
+		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
+	} catch (error) {
+		reportChange(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`);
+	}
+};
+
 /** The turn a session already took, when the state pi keeps on its branch holds one. */
 const turnOf = (state: unknown): number | undefined => (isObject(state) ? readTurn(state.turn) : undefined);
 
@@ -1189,8 +1307,8 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, lastRouted: LastRoutedHolder): void => {
-	const usedUpMessage = (marks: Marks): string =>
+const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: ChainHolder, lastRouted: LastRoutedHolder): void => {
+	const usedUpMessage = (entries: Chain, marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
@@ -1204,6 +1322,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 		// ignores it and returns the Chain entry thinking for the physical request instead.
 		thinkingLevels: ["off"],
 		route(request, ctx) {
+			refreshChainsIfChanged(live, ctx, role);
+
+			const entries = holder.entries;
 			const now = Date.now();
 			const file = readAccountsFile(ctx.mode);
 			const marks = marksOf(file);
@@ -1334,7 +1455,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 					order.find(hasUsage);
 			}
 
-			if (chosen === undefined) {throw new Error(usedUpMessage(marks));}
+			if (chosen === undefined) {throw new Error(usedUpMessage(entries, marks));}
 
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
@@ -1342,7 +1463,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 
 			if (!model) {
 				throw new Error(
-					`chains: ${path} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
+					`chains: ${chainsPath()} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
 
@@ -1665,12 +1786,12 @@ const onProviderResponse = (
  * reading that wanted it marked may have arrived with this very answer, and only a later reading
  * below the threshold or the reset time passing clears it.
  */
-const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
+const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return;}
 
-	const entries = registered[model.id];
+	const entries = holders[model.id]?.entries;
 
 	if (!entries) {return;}
 
@@ -1793,12 +1914,14 @@ type PendingPlannedMoves = Map<string, PlannedMove>;
  * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
  * else to go.
  */
-const plannedMoveFor = (ctx: ExtensionContext, registered: Chains): Omit<PlannedMove, "compacted"> | undefined => {
+const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMove, "compacted"> | undefined => {
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return undefined;}
 
-	const entries = registered[model.id];
+	refreshChainsIfChanged(live, ctx, model.id);
+
+	const entries = live.holders[model.id]?.entries;
 
 	if (!entries) {return undefined;}
 
@@ -1942,7 +2065,7 @@ const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> 
  */
 const preparePlannedMove = async (
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): Promise<PlannedMove | undefined> => {
 	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
@@ -1951,7 +2074,7 @@ const preparePlannedMove = async (
 
 	if (pending.has(key)) {return undefined;}
 
-	const move = plannedMoveFor(ctx, registered);
+	const move = plannedMoveFor(ctx, live);
 
 	if (!move) {return undefined;}
 
@@ -1974,10 +2097,10 @@ const preparePlannedMove = async (
 const onAgentSettled = async (
 	_event: AgentSettledEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): Promise<void> => {
-	const prepared = await preparePlannedMove(ctx, registered, pending);
+	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	if (prepared?.compacted) {
 		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
@@ -2000,10 +2123,10 @@ const onAgentSettled = async (
 const onInput = async (
 	_event: InputEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): Promise<InputEventResult | undefined> => {
-	const prepared = await preparePlannedMove(ctx, registered, pending);
+	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	return prepared ? { action: "continue" } : undefined;
 };
@@ -2026,7 +2149,7 @@ const onInput = async (
 const onBeforeAgentStart = (
 	event: BeforeAgentStartEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): BeforeAgentStartEventResult | undefined => {
 	if (event.messageType !== "user") {return undefined;}
@@ -2038,7 +2161,7 @@ const onBeforeAgentStart = (
 
 	pending.delete(key);
 
-	const fresh = plannedMoveFor(ctx, registered);
+	const fresh = plannedMoveFor(ctx, live);
 
 	if (!fresh) {return undefined;}
 
@@ -2085,7 +2208,7 @@ const onBeforeAgentStart = (
 const onBeforeSettle = (
 	event: AgentBeforeSettleEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	holders: ChainsHolders,
 ): AgentBeforeSettleEventResult | undefined => {
 	if (event.outcome !== "error") {return undefined;}
 
@@ -2093,7 +2216,7 @@ const onBeforeSettle = (
 
 	if (!model || model.provider !== "chain") {return undefined;}
 
-	const entries = registered[model.id];
+	const entries = holders[model.id]?.entries;
 
 	if (!entries) {return undefined;}
 
@@ -2144,20 +2267,29 @@ const onBeforeSettle = (
 
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
-	const { chains, errors, moveThresholds } = readChains(path);
+	const read = readChains(path);
+	const chains: Chains = "problem" in read ? {} : read.chains;
+	const errors: Array<string> = "problem" in read ? [`chains: ${read.problem}`] : read.errors;
+	const moveThresholds: MoveThresholds = "problem" in read ? {} : read.moveThresholds;
+
+	const holders: ChainsHolders = Object.fromEntries(
+		Object.entries(chains).map(([role, entries]): [string, ChainHolder] => [role, { entries }]),
+	);
+
+	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path) };
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
 
-	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, lastRouted);}
+	for (const [role, holder] of Object.entries(holders)) {register(pi, live, role, holder, lastRouted);}
 
 	for (const error of errors) {console.error(error);}
 
-	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
-	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
-	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, moveThresholds));
-	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
-	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
-	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
+	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, holders));
+	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders));
+	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves));
+	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, live, pendingMoves));
+	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, live, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
