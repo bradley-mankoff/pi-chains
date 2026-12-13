@@ -1,0 +1,799 @@
+#!/usr/bin/env node
+/**
+ * pi-chains-config: the Mac's Chains and move-at percents as bar-config/1 settings,
+ * for the Factory's status page to show and change with no agent in between
+ * (pi-chains-okq.8.3).
+ *
+ *   pi-chains-config get [--agent-dir <folder>]...
+ *   pi-chains-config set [--agent-dir <folder>]... < set-document
+ *
+ * get prints { schema: "bar-config/1", source: "pi-chains", title, fields }:
+ * one "roles" entries field (group "Chains"), one "chain.<role>" entries field
+ * per role (model choice, thinking choice, seats choices, fast toggle) and one
+ * "moveAt.<login>" number field per signed-in login (group "Move to the next
+ * login at", 1 to 100 percent). An entry's model is named "provider/model", as
+ * a plain Chains entry names it; its seats are empty for a plain entry (the
+ * model's own provider serves it) and the ordered logins for a seat group.
+ *
+ * set reads { schema, values } on standard input, any subset of the fields.
+ * It checks every value against what this Mac can run, then either writes the
+ * whole Chains file atomically (keys it does not manage are kept), exits 0 and
+ * prints the new get document, or changes nothing, exits 1 and prints
+ * { schema, error: { field, text } } with one plain sentence naming the field.
+ *
+ * The Chains file is PI_CHAINS_FILE when it names an existing file, else
+ * chains.json in the first given pi folder (the default pi folder when none
+ * is given), as the extension reads it: a PI_CHAINS_FILE that names no file
+ * is a pane's copy that does not exist yet, never the shared file.
+ *
+ * What this Mac can run comes from the pi folders given (--agent-dir,
+ * repeatable; default pi's agent folder, PI_CODING_AGENT_DIR when set and
+ * ~/.pi/agent otherwise): model choices are only the models every given folder
+ * knows, from its models.json custom providers and its models-store.json
+ * catalogues, each named "provider/model", plus every model the Chains file
+ * itself already names, since a provider an extension registers (as
+ * claude-bridge does) appears in neither file yet is a model this Mac runs;
+ * seat choices and move-at fields are the logins signed in across those
+ * folders, read from auth.json by provider name only. A credential is never
+ * copied into a field, printed or written: auth.json values and any apiKey in
+ * models.json are ignored outright.
+ *
+ * A seat group (seats naming more than one login) is stored as the bare model
+ * with its seats, and the extension rejects a seat group whose bare model
+ * carries a slash, so set refuses such a combination and get never offers a
+ * stored one as a model choice; the same model as a plain entry stands.
+ * Sending a get document straight back changes nothing it need not: a
+ * moveAt value equal to a login's provider default, with no stored value, is
+ * not written as an explicit threshold, and a stored fast switch on a model
+ * whose API no pi folder's files name is accepted back unchanged, as get
+ * showed it.
+ */
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+
+const SCHEMA = "bar-config/1";
+const SOURCE = "pi-chains";
+const TITLE = "Chains";
+
+// The thinking levels a Chain entry may use, matching extensions/chains.ts:
+// pi's levels through xhigh, and max, which this Mac's Chains already use.
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+// The APIs that take a service tier: fast is refused on every other model.
+const TIER_APIS = new Set(["openai-codex-responses", "openai-responses"]);
+
+// A login's default move-at percent follows the API its models speak, as in
+// extensions/chains.ts: Claude logins 95, Codex logins 90, OpenCode Go 95 by
+// its base URL. A login on no known API keeps 95, the commonest default.
+const CLAUDE_APIS = new Set(["anthropic-messages", "claude-bridge"]);
+const CODEX_API = "openai-codex-responses";
+const OPENCODE_GO_BASE_URL_PREFIX = "https://opencode.ai/inference/go/";
+const FALLBACK_MOVE_AT = 95;
+
+// The Chains file's reserved top-level key: move thresholds, never a role.
+const RESERVED_KEY = "accounts";
+
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+const asString = (value) => (typeof value === "string" ? value : undefined);
+
+/** Whether a value is a move-at percent: a number from 1 to 100, as the Chains file stores it. */
+const isPercent = (value) => typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 100;
+
+/**
+ * Assign one own data property, so a role or login named "__proto__" is stored
+ * in the file as itself instead of setting the object's prototype and vanishing.
+ */
+const setOwn = (object, key, value) => {
+	Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true });
+};
+
+/**
+ * Read one JSON file as an object. A missing file reads as an empty object, as
+ * the extension reads a Chains file before its first copy exists; any other
+ * problem — unreadable, invalid JSON, not an object — comes back as the reason.
+ */
+const readJsonObject = (path) => {
+	let text;
+
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if (isObject(error) && error.code === "ENOENT") {
+			return { file: {} };
+		}
+
+		return { problem: true };
+	}
+
+	try {
+		const parsed = JSON.parse(text);
+
+		return isObject(parsed) ? { file: parsed } : { problem: true };
+	} catch {
+		return { problem: true };
+	}
+};
+
+/**
+ * One pi folder's part of what this Mac can run: its models by "provider/model"
+ * with the API each speaks, its providers' APIs and base URLs (for move-at
+ * defaults), and its signed-in logins by name only. The values inside
+ * auth.json and any apiKey inside models.json are credentials; this reads the
+ * names and model rows and never copies a credential anywhere.
+ */
+const folderKnowledge = (dir) => {
+	const models = new Map();
+	const providerApis = new Map();
+	const providerBaseUrls = new Map();
+
+	const noteProvider = (provider, api, baseUrl) => {
+		if (!providerApis.has(provider)) {
+			providerApis.set(provider, new Set());
+			providerBaseUrls.set(provider, new Set());
+		}
+
+		if (api !== undefined) {
+			providerApis.get(provider).add(api);
+		}
+
+		if (baseUrl !== undefined) {
+			providerBaseUrls.get(provider).add(baseUrl);
+		}
+	};
+
+	const noteModel = (provider, model, providerApi, providerBaseUrl) => {
+		if (!isObject(model)) {
+			return;
+		}
+
+		const id = asString(model.id);
+
+		if (id === undefined || id.length === 0 || !provider) {
+			return;
+		}
+
+		const api = asString(model.api) ?? providerApi;
+		const baseUrl = asString(model.baseUrl) ?? providerBaseUrl;
+
+		noteProvider(provider, api, baseUrl);
+		models.set(`${provider}/${id}`, api);
+	};
+
+	const modelsFile = readJsonObject(join(dir, "models.json"));
+
+	if (!("problem" in modelsFile) && isObject(modelsFile.file.providers)) {
+		for (const [provider, config] of Object.entries(modelsFile.file.providers)) {
+			if (!isObject(config)) {
+				continue;
+			}
+
+			const providerApi = asString(config.api);
+			const providerBaseUrl = asString(config.baseUrl);
+
+			noteProvider(provider, providerApi, providerBaseUrl);
+
+			if (Array.isArray(config.models)) {
+				for (const model of config.models) {
+					noteModel(provider, model, providerApi, providerBaseUrl);
+				}
+			}
+		}
+	}
+
+	const modelsStore = readJsonObject(join(dir, "models-store.json"));
+
+	if (!("problem" in modelsStore)) {
+		for (const [storedProvider, entry] of Object.entries(modelsStore.file)) {
+			if (!isObject(entry) || !Array.isArray(entry.models)) {
+				continue;
+			}
+
+			for (const model of entry.models) {
+				if (isObject(model)) {
+					noteModel(asString(model.provider) ?? storedProvider, model, undefined, undefined);
+				}
+			}
+		}
+	}
+
+	const auth = readJsonObject(join(dir, "auth.json"));
+	const logins = "problem" in auth ? [] : Object.keys(auth.file);
+
+	return { models, providerApis, providerBaseUrls, logins };
+};
+
+/**
+ * Every model the Chains file itself names, as "provider/model": a plain
+ * entry's model as written, and a seat group's bare model under each of its
+ * seats. A provider an extension registers appears in no models file, yet a
+ * model here is one this Mac already runs, so it belongs among the choices
+ * beside the models the folders' files list. A stored seat group whose bare
+ * model carries a slash is one no pane can run, so it adds no choice: not the
+ * bare model, and not that model under any of its seats.
+ */
+const chainsModels = (file) => {
+	const named = new Set();
+
+	for (const [key, value] of Object.entries(file)) {
+		if (key === RESERVED_KEY || !Array.isArray(value)) {
+			continue;
+		}
+
+		for (const raw of value) {
+			if (!isObject(raw)) {
+				continue;
+			}
+
+			const model = asString(raw.model);
+
+			if (model === undefined || model.length === 0) {
+				continue;
+			}
+
+			if (model.includes("/")) {
+				if (!(Array.isArray(raw.seats) && raw.seats.length > 0)) {
+					named.add(model);
+				}
+
+				continue;
+			}
+
+			if (Array.isArray(raw.seats)) {
+				for (const seat of raw.seats) {
+					if (typeof seat === "string" && seat.length > 0) {
+						named.add(`${seat}/${model}`);
+					}
+				}
+			}
+		}
+	}
+
+	return named;
+};
+
+/**
+ * What every given pi folder offers together: the models every folder knows
+ * (with an API), plus every model the Chains file names, the logins signed in
+ * across the folders, and each login's default move-at percent from what its
+ * providers' models speak.
+ */
+const discover = (agentDirs, file) => {
+	const folders = agentDirs.map(folderKnowledge);
+	const modelApis = new Map();
+
+	for (const qualified of folders[0]?.models.keys() ?? []) {
+		if (!folders.every((folder) => folder.models.has(qualified))) {
+			continue;
+		}
+
+		const api = folders.map((folder) => folder.models.get(qualified)).find((candidate) => candidate !== undefined);
+
+		modelApis.set(qualified, api);
+	}
+
+	for (const qualified of chainsModels(file)) {
+		if (!modelApis.has(qualified)) {
+			modelApis.set(qualified, undefined);
+		}
+	}
+
+	const loginSet = new Set(folders.flatMap((folder) => folder.logins));
+	const logins = [...loginSet].sort((left, right) => left.localeCompare(right));
+	const modelChoices = [...modelApis.keys()].sort((left, right) => left.localeCompare(right));
+
+	const defaultMoveAt = (login) => {
+		const apis = new Set(folders.flatMap((folder) => [...(folder.providerApis.get(login) ?? [])]));
+		const baseUrls = new Set(folders.flatMap((folder) => [...(folder.providerBaseUrls.get(login) ?? [])]));
+
+		if ([...baseUrls].some((baseUrl) => baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX))) {
+			return 95;
+		}
+
+		if (apis.has(CODEX_API)) {
+			return 90;
+		}
+
+		if ([...apis].some((api) => CLAUDE_APIS.has(api))) {
+			return 95;
+		}
+
+		return FALLBACK_MOVE_AT;
+	};
+
+	return { modelApis, modelChoices, logins, defaultMoveAt };
+};
+
+/** A role of the Chains file: any top-level key but the reserved one whose value is its Chain list. */
+const managedRoles = (file) =>
+	Object.keys(file).filter((key) => key !== RESERVED_KEY && Array.isArray(file[key]));
+
+/** The file's move thresholds as stored, when they are an object; anything else names none. */
+const storedThresholds = (file) => (isObject(file[RESERVED_KEY]) ? file[RESERVED_KEY] : {});
+
+/**
+ * One stored Chain entry as a get entry shows it. A plain entry's model already
+ * reads "provider/model" and its seats show empty, meaning its own provider; a
+ * seat group's bare model takes its first seat as the provider, so the model
+ * value is always one of the choices.
+ */
+const entryAsShown = (raw) => {
+	if (!isObject(raw)) {
+		return { model: "", thinking: "", seats: [], fast: false };
+	}
+
+	const model = asString(raw.model) ?? "";
+	let shownModel = model;
+	let seats = [];
+
+	if (Array.isArray(raw.seats)) {
+		seats = raw.seats.filter((seat) => typeof seat === "string");
+
+		if (!model.includes("/") && seats.length > 0) {
+			shownModel = `${seats[0]}/${model}`;
+		}
+	}
+
+	return {
+		model: shownModel,
+		thinking: asString(raw.thinking) ?? "",
+		seats,
+		fast: raw.fast === true,
+	};
+};
+
+/** The entry fields every "chain.<role>" field carries, built from what this Mac can run. */
+const chainEntryFields = (discovery) => [
+	{
+		id: "model",
+		name: "Model",
+		kind: "choice",
+		choices: discovery.modelChoices.map((id) => ({ id, text: id })),
+	},
+	{
+		id: "thinking",
+		name: "Thinking",
+		kind: "choice",
+		choices: THINKING_LEVELS.map((id) => ({ id, text: id })),
+	},
+	{
+		id: "seats",
+		name: "Seats",
+		kind: "choices",
+		choices: discovery.logins.map((id) => ({ id, text: id })),
+	},
+	{ id: "fast", name: "Fast", kind: "toggle" },
+];
+
+/** The get document for one Chains file content and one discovery of what this Mac can run. */
+const getDocument = (file, discovery) => {
+	const thresholds = storedThresholds(file);
+
+	const fields = [
+		{
+			id: "roles",
+			name: "Roles",
+			kind: "entries",
+			group: "Chains",
+			entryFields: [{ id: "name", name: "Name", kind: "text" }],
+			value: managedRoles(file).map((name) => ({ name })),
+		},
+	];
+
+	for (const role of managedRoles(file)) {
+		fields.push({
+			id: `chain.${role}`,
+			name: role,
+			kind: "entries",
+			group: "Chains",
+			entryFields: chainEntryFields(discovery),
+			value: file[role].map(entryAsShown),
+		});
+	}
+
+	for (const login of discovery.logins) {
+		const stored = thresholds[login];
+		const value = isPercent(stored) ? stored : discovery.defaultMoveAt(login);
+
+		fields.push({
+			id: `moveAt.${login}`,
+			name: login,
+			kind: "number",
+			group: "Move to the next login at",
+			min: 1,
+			max: 100,
+			unit: "percent",
+			value,
+		});
+	}
+
+	return { schema: SCHEMA, source: SOURCE, title: TITLE, fields };
+};
+
+/** Print one JSON document on standard output. */
+const print = (document) => {
+	process.stdout.write(`${JSON.stringify(document, null, 2)}\n`);
+};
+
+/** Refuse: print the refusal document and exit 1, having changed nothing. */
+const refuse = (field, text) => {
+	print({ schema: SCHEMA, error: { field, text } });
+	process.exit(1);
+};
+
+/** The Chains file to work on: PI_CHAINS_FILE when it names an existing file, else chains.json in the first pi folder. */
+const chainsPath = (agentDirs) => {
+	const override = process.env.PI_CHAINS_FILE;
+
+	return override && existsSync(override) ? override : join(agentDirs[0], "chains.json");
+};
+
+/** The default pi folder: PI_CODING_AGENT_DIR when set, else ~/.pi/agent, as the extension reads it. */
+const defaultAgentDir = () => process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+
+/** Parse the command line: get or set, with repeatable --agent-dir flags wherever they stand. */
+const parseArgs = (argv) => {
+	let command;
+	const agentDirs = [];
+
+	for (let index = 0; index < argv.length; index++) {
+		const arg = argv[index];
+
+		if (arg === "--agent-dir") {
+			const dir = argv[++index];
+
+			if (dir === undefined) {
+				return { problem: "The --agent-dir flag needs a folder after it." };
+			}
+
+			agentDirs.push(dir);
+		} else if (arg.startsWith("--agent-dir=")) {
+			agentDirs.push(arg.slice("--agent-dir=".length));
+		} else if (command === undefined && !arg.startsWith("-")) {
+			command = arg;
+		} else {
+			return { problem: `This program takes get or set, and --agent-dir folders; it does not take ${arg}.` };
+		}
+	}
+
+	if (command !== "get" && command !== "set") {
+		return { problem: "This program takes get to print the settings or set to change them." };
+	}
+
+	return { command, agentDirs: agentDirs.length > 0 ? agentDirs : [defaultAgentDir()] };
+};
+
+/**
+ * Validate one set entry against the choices, returning the sentence that
+ * refuses it or the file entry it becomes. A seat group is stored as the bare
+ * model with its seats, as the Chains file writes it, and is refused unless
+ * every seat login serves that model, and a seat group whose bare model
+ * carries a slash is refused outright, since the extension rejects it and no
+ * pane can run it; fast is checked against the API of every seat's model, not
+ * only the named provider's, except that a stored fast switch sent back
+ * exactly as get showed it stands when no pi folder's files name that
+ * model's API. Empty seats (or the model's own provider alone) store as a
+ * plain entry naming "provider/model".
+ */
+const convertEntry = (raw, role, index, discovery, storedShownEntries = []) => {
+	const field = `chain.${role}`;
+	const where = `entry ${index + 1} of the ${field} field`;
+
+	if (!isObject(raw)) {
+		return { refusal: `The ${where} is not an entry with a model, a thinking level, seats and a fast switch.` };
+	}
+
+	for (const key of Object.keys(raw)) {
+		if (!["model", "thinking", "seats", "fast"].includes(key)) {
+			return { refusal: `The ${where} carries ${key}, which this field does not offer.` };
+		}
+	}
+
+	const model = asString(raw.model);
+
+	if (model === undefined || !discovery.modelApis.has(model)) {
+		return { refusal: `The ${where} names the model ${JSON.stringify(raw.model)}, which is not a model every pi folder on this Mac knows.` };
+	}
+
+	const thinking = asString(raw.thinking);
+
+	if (thinking === undefined || !THINKING_LEVELS.includes(thinking)) {
+		return { refusal: `The ${where} names the thinking level ${JSON.stringify(raw.thinking)}, which pi-chains does not offer.` };
+	}
+
+	const seats = raw.seats === undefined ? [] : raw.seats;
+
+	if (!Array.isArray(seats) || seats.some((seat) => typeof seat !== "string")) {
+		return { refusal: `The seats of the ${where} are not a list of logins.` };
+	}
+
+	for (const seat of seats) {
+		if (!discovery.logins.includes(seat)) {
+			return { refusal: `The ${where} names the login ${seat}, which is not signed in on this Mac.` };
+		}
+	}
+
+	if (new Set(seats).size !== seats.length) {
+		return { refusal: `The seats of the ${where} repeat a login.` };
+	}
+
+	const slash = model.indexOf("/");
+	const provider = model.slice(0, slash);
+	const bareModel = model.slice(slash + 1);
+
+	if (seats.length === 1 && seats[0] !== provider) {
+		return { refusal: `The ${where} lists one seat login that is not the model's own provider, so it would name no usable Chain entry.` };
+	}
+
+	if (seats.length > 1 && bareModel.includes("/")) {
+		return {
+			refusal: `The ${where} names the model ${model} with seats, but a seat group's bare model carries no slash, so no pane can run it as a seat group.`,
+		};
+	}
+
+	if (seats.length > 1) {
+		for (const seat of seats) {
+			if (!discovery.modelApis.has(`${seat}/${bareModel}`)) {
+				return { refusal: `The ${where} names the login ${seat}, which does not serve the model ${bareModel}.` };
+			}
+		}
+	}
+
+	const fast = raw.fast === undefined ? false : raw.fast;
+
+	if (typeof fast !== "boolean") {
+		return { refusal: `The fast switch of the ${where} is not true or false.` };
+	}
+
+	if (fast) {
+		const served = seats.length > 1 ? seats.map((seat) => `${seat}/${bareModel}`) : [model];
+		const sentSeats = Array.isArray(raw.seats) ? raw.seats : [];
+
+		const storedEntryUnchanged = storedShownEntries.some(
+			(entry) =>
+				entry.model === model &&
+				entry.thinking === thinking &&
+				entry.fast === true &&
+				entry.seats.length === sentSeats.length &&
+				entry.seats.every((seat, seatIndex) => seat === sentSeats[seatIndex]),
+		);
+
+		for (const qualified of served) {
+			const api = discovery.modelApis.get(qualified);
+
+			if (!TIER_APIS.has(api) && !(api === undefined && storedEntryUnchanged)) {
+				return { refusal: `The ${where} turns fast on for ${qualified}, whose API has no service tier.` };
+			}
+		}
+	}
+
+	const entry =
+		seats.length === 0 || seats.length === 1 ? { model, thinking } : { model: bareModel, thinking, seats: [...seats] };
+
+	if (fast) {
+		entry.fast = true;
+	}
+
+	return { entry };
+};
+
+/** Refuse a set document on the roles field, with the one sentence that names it. */
+const rolesRefusal = (text) => ({ refusalField: "roles", refusalText: text });
+
+/**
+ * Validate a set document and build the Chains file it writes, or refuse with
+ * the field and sentence that name the first bad value. Keys the program does
+ * not manage, and roles a set does not touch, are kept exactly as stored.
+ */
+const applySet = (file, discovery, values) => {
+	const currentRoles = managedRoles(file);
+	let finalRoles = currentRoles;
+
+	if (values.roles !== undefined) {
+		if (!Array.isArray(values.roles)) {
+			return rolesRefusal("The roles field is not a list of role names.");
+		}
+
+		const names = [];
+
+		for (const entry of values.roles) {
+			if (!isObject(entry) || Object.keys(entry).some((key) => key !== "name") || asString(entry.name) === undefined) {
+				return rolesRefusal("Each entry of the roles field is a name, and nothing beside it.");
+			}
+
+			if (entry.name.trim().length === 0) {
+				return rolesRefusal("The roles field has an empty role name.");
+			}
+
+			if (entry.name === RESERVED_KEY) {
+				return rolesRefusal('The roles field names "accounts", which is reserved for the move-at percents and is never a role.');
+			}
+
+			if (names.includes(entry.name)) {
+				return rolesRefusal(`The roles field repeats the role name ${entry.name}.`);
+			}
+
+			names.push(entry.name);
+		}
+
+		finalRoles = names;
+	}
+
+	for (const key of Object.keys(values)) {
+		if (key === "roles") {
+			continue;
+		}
+
+		if (key.startsWith("chain.") && finalRoles.includes(key.slice("chain.".length))) {
+			continue;
+		}
+
+		if (key.startsWith("moveAt.") && discovery.logins.includes(key.slice("moveAt.".length))) {
+			continue;
+		}
+
+		return {
+			refusalField: key,
+			refusalText: `The ${key} field is not one pi-chains-config offers for this Mac.`,
+		};
+	}
+
+	const convertedChains = new Map();
+
+	for (const role of finalRoles) {
+		const field = `chain.${role}`;
+
+		if (values[field] === undefined) {
+			continue;
+		}
+
+		if (!Array.isArray(values[field])) {
+			return { refusalField: field, refusalText: `The ${field} field is not a list of Chain entries.` };
+		}
+
+		const entries = [];
+		const storedShownEntries = Array.isArray(file[role]) ? file[role].map(entryAsShown) : [];
+
+		for (const [index, raw] of values[field].entries()) {
+			const converted = convertEntry(raw, role, index, discovery, storedShownEntries);
+
+			if ("refusal" in converted) {
+				return { refusalField: field, refusalText: converted.refusal };
+			}
+
+			entries.push(converted.entry);
+		}
+
+		convertedChains.set(role, entries);
+	}
+
+	for (const login of discovery.logins) {
+		const field = `moveAt.${login}`;
+
+		if (values[field] === undefined) {
+			continue;
+		}
+
+		const percent = values[field];
+
+		if (!isPercent(percent)) {
+			return {
+				refusalField: field,
+				refusalText: `The ${field} field is ${JSON.stringify(percent)}, which is not a percent from 1 to 100.`,
+			};
+		}
+	}
+
+	const result = { ...file };
+
+	if (values.roles !== undefined) {
+		const kept = new Map(currentRoles.filter((role) => finalRoles.includes(role)).map((role) => [role, file[role]]));
+
+		for (const role of currentRoles) {
+			delete result[role];
+		}
+
+		for (const role of finalRoles) {
+			setOwn(result, role, convertedChains.get(role) ?? kept.get(role) ?? []);
+		}
+	}
+
+	for (const [role, entries] of convertedChains) {
+		setOwn(result, role, entries);
+	}
+
+	const moveAtLogins = discovery.logins.filter((login) => values[`moveAt.${login}`] !== undefined);
+
+	if (moveAtLogins.length > 0) {
+		const stored = storedThresholds(file);
+		const thresholds = { ...stored };
+
+		for (const login of moveAtLogins) {
+			const percent = values[`moveAt.${login}`];
+			const hasStored = isPercent(stored[login]);
+
+			if (!hasStored && percent === discovery.defaultMoveAt(login)) {
+				delete thresholds[login];
+			} else {
+				setOwn(thresholds, login, percent);
+			}
+		}
+
+		if (Object.keys(thresholds).length > 0) {
+			result[RESERVED_KEY] = thresholds;
+		} else {
+			delete result[RESERVED_KEY];
+		}
+	}
+
+	return { file: result };
+};
+
+/**
+ * Write the whole Chains file atomically: a temporary file beside it, renamed
+ * over it in one move, so no reader sees half of it. When the path is a link
+ * to the one shared file, the link's target is replaced and the link stands.
+ */
+const writeChainsFile = (path, file) => {
+	const target = existsSync(path) ? realpathSync(path) : path;
+	const dir = dirname(target);
+
+	mkdirSync(dir, { recursive: true });
+
+	const temp = join(dir, `.${basename(target)}.${process.pid}.tmp`);
+
+	writeFileSync(temp, `${JSON.stringify(file, null, 2)}\n`);
+	renameSync(temp, target);
+};
+
+const main = () => {
+	const parsed = parseArgs(process.argv.slice(2));
+
+	if ("problem" in parsed) {
+		refuse(null, parsed.problem);
+	}
+
+	const path = chainsPath(parsed.agentDirs);
+	const read = readJsonObject(path);
+
+	if ("problem" in read) {
+		refuse(null, "The Chains file is not a JSON object this program can read.");
+	}
+
+	const discovery = discover(parsed.agentDirs, read.file);
+
+	if (parsed.command === "get") {
+		print(getDocument(read.file, discovery));
+
+		return;
+	}
+
+	let input;
+
+	try {
+		input = JSON.parse(readFileSync(0, "utf8"));
+	} catch {
+		refuse(null, "The set input on standard input is not a bar-config/1 document with values.");
+	}
+
+	if (!isObject(input) || input.schema !== SCHEMA || !isObject(input.values)) {
+		refuse(null, "The set input on standard input is not a bar-config/1 document with values.");
+	}
+
+	const applied = applySet(read.file, discovery, input.values);
+
+	if ("refusalField" in applied) {
+		refuse(applied.refusalField, applied.refusalText);
+	}
+
+	try {
+		writeChainsFile(path, applied.file);
+	} catch {
+		refuse(null, "The Chains file could not be written, so nothing was changed.");
+	}
+
+	print(getDocument(applied.file, discovery));
+};
+
+main();

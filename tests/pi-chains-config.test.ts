@@ -1,0 +1,830 @@
+/**
+ * pi-chains-config is the settings program the status page calls, checked at its
+ * command-line seam (pi-chains-okq.8): run as a subprocess with a temporary Chains
+ * file and temporary pi folders, feeding set documents on standard input and
+ * checking the printed document, the exit code and the file on disk.
+ *
+ * Each temporary pi folder holds the files pi itself keeps there: models.json for
+ * custom providers, models-store.json for fetched catalogues and auth.json for
+ * sign-ins. The credentials planted in those files are secrets a test must never
+ * see in any output of the program.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const root = join(import.meta.dirname, "..");
+const configProgram = join(root, "bin", "pi-chains-config.mjs");
+
+const SECRET_A = "SECRET-MODELS-A";
+const SECRET_B = "SECRET-AUTH-B";
+const SECRET_CLAUDE = "SECRET-CLAUDE-KEY";
+const SECRET_STORE = "SECRET-STORE-TOKEN";
+
+/** One choice in a get document: the id a set value carries and the text the page shows. */
+type Choice = { id: string; text: string };
+
+/** One field of a get document, as far as these tests read it. */
+type SettingsField = {
+	id: string;
+	name: string;
+	kind: string;
+	group?: string;
+	unit?: string;
+	min?: number;
+	max?: number;
+	value: unknown;
+	choices?: Array<Choice>;
+	entryFields?: Array<SettingsField>;
+};
+
+/** The get document pi-chains-config prints. */
+type GetDocument = { schema: string; source: string; title: string; fields: Array<SettingsField> };
+
+/** The refusal document a bad set prints instead. */
+type RefusalDocument = { schema: string; error: { field: string | null; text: string } };
+
+/** One JSON value a test writes to a file or feeds on standard input: the fixtures hold only JSON. */
+type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
+
+/** One JSON object a test writes or feeds: field values are JSON, never functions. */
+type JsonObject = { [key: string]: JsonValue };
+
+/** Whether a value is one JSON object: the documents hold only objects at the top. */
+const isJsonObject = (value: unknown): value is object =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Read a printed document as the record these tests expect, failing the test when it is not one. */
+const asRecord = <T>(text: string): T => {
+	const value: unknown = JSON.parse(text);
+
+	assert.ok(isJsonObject(value), `expected a JSON object, got: ${text}`);
+
+	return value;
+};
+
+/** One temporary Mac for the settings program: a Chains file and two pi folders. */
+type Workspace = {
+	dir: string;
+	chainsFile: string;
+	agentDirs: Array<string>;
+};
+
+/** The Chains file these tests start from, with a key the program does not manage. */
+const initialChains = {
+	accounts: { "codex-a": 98 },
+	pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+	work: [
+		{ model: "sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
+		{ model: "codex-a/terra", thinking: "max" },
+	],
+	"future-key": { anything: true },
+};
+
+/** Write one pi folder: its providers, catalogue and sign-ins, credentials planted inside. */
+const writeAgentFolder = (
+	dir: string,
+	providers: JsonObject,
+	logins: JsonObject,
+): void => {
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
+	writeFileSync(
+		join(dir, "models-store.json"),
+		JSON.stringify({
+			deepseek: {
+				models: [{ id: "deepseek-v4", api: "openai-completions", provider: "deepseek", baseUrl: "https://example.invalid" }],
+			},
+		}),
+	);
+	writeFileSync(join(dir, "auth.json"), JSON.stringify(logins));
+};
+
+/** Make the temporary Mac: two pi folders that agree on most models, and one Chains file. */
+const makeWorkspace = (): Workspace => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-config-"));
+	const chainsFile = join(dir, "chains.json");
+	const agentA = join(dir, "agent-a");
+	const agentB = join(dir, "agent-b");
+
+	writeFileSync(chainsFile, `${JSON.stringify(initialChains, null, 2)}\n`);
+
+	writeAgentFolder(
+		agentA,
+		{
+			"codex-a": {
+				api: "openai-codex-responses",
+				apiKey: SECRET_A,
+				models: [{ id: "sol" }, { id: "terra" }],
+			},
+			"codex-b": {
+				api: "openai-codex-responses",
+				models: [{ id: "sol", api: "openai-codex-responses" }],
+			},
+			"claude-bridge": {
+				api: "claude-bridge",
+				apiKey: SECRET_CLAUDE,
+				models: [{ id: "opus-5-5" }],
+			},
+			"only-a": {
+				api: "openai-responses",
+				models: [{ id: "exclusive" }],
+			},
+		},
+		{
+			"codex-a": { type: "oauth", access: SECRET_STORE, refresh: SECRET_B },
+			"codex-b": { type: "api_key", key: SECRET_B },
+			"claude-bridge": { type: "api_key", key: SECRET_CLAUDE },
+			"lonely-login": { type: "api_key", key: SECRET_B },
+		},
+	);
+
+	writeAgentFolder(
+		agentB,
+		{
+			"codex-a": {
+				api: "openai-codex-responses",
+				apiKey: SECRET_A,
+				models: [{ id: "sol" }, { id: "terra" }],
+			},
+			"codex-b": {
+				api: "openai-codex-responses",
+				models: [{ id: "sol", api: "openai-codex-responses" }],
+			},
+			"claude-bridge": {
+				api: "claude-bridge",
+				models: [{ id: "opus-5-5" }],
+			},
+		},
+		{
+			"codex-a": { type: "oauth", access: SECRET_A },
+			"claude-bridge": { type: "api_key", key: SECRET_CLAUDE },
+		},
+	);
+
+	return { dir, chainsFile, agentDirs: [agentA, agentB] };
+};
+
+/** What one run of the settings program printed and left on disk. */
+type ConfigRun = { status: number | null; stdout: string; fileText: string };
+
+/** Run pi-chains-config as a subprocess against one workspace, feeding set input when given. */
+const runConfig = (
+	workspace: Workspace,
+	args: Array<string>,
+	input?: string,
+	chainsFileEnv: string = workspace.chainsFile,
+): ConfigRun => {
+	const env = { ...process.env, PI_CHAINS_FILE: chainsFileEnv };
+
+	delete env.PI_CODING_AGENT_DIR;
+
+	const agentArgs = workspace.agentDirs.flatMap((agentDir) => ["--agent-dir", agentDir]);
+
+	const run = spawnSync(process.execPath, [configProgram, ...args, ...agentArgs], {
+		encoding: "utf8",
+		env,
+		input,
+	});
+
+	return {
+		status: run.status,
+		stdout: run.stdout,
+		fileText: readFileSync(workspace.chainsFile, "utf8"),
+	};
+};
+
+/** The get document of one workspace, asserting the run succeeded. */
+const getDocument = (workspace: Workspace): GetDocument => {
+	const run = runConfig(workspace, ["get"]);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	return asRecord<GetDocument>(run.stdout);
+};
+
+/** One field of a get document by id. */
+const fieldOf = (document: GetDocument, id: string): SettingsField => {
+	const field = document.fields.find((candidate) => candidate.id === id);
+
+	assert.ok(field, `get document has no field ${id}; it has ${document.fields.map((entry) => entry.id).join(", ")}`);
+
+	return field;
+};
+
+/** The set document that carries these values on standard input. */
+const setInput = (values: JsonObject): string => JSON.stringify({ schema: "bar-config/1", values });
+
+/** Assert one set was refused in one sentence naming its field, leaving the file byte for byte the same. */
+const expectRefusal = (workspace: Workspace, values: JsonObject, field: string): void => {
+	const before = readFileSync(workspace.chainsFile, "utf8");
+	const run = runConfig(workspace, ["set"], setInput(values));
+
+	assert.equal(run.status, 1, run.stdout);
+
+	const refusal = asRecord<RefusalDocument>(run.stdout);
+
+	assert.equal(refusal.schema, "bar-config/1");
+	assert.equal(refusal.error.field, field);
+	assert.ok(refusal.error.text.endsWith("."), refusal.error.text);
+	assert.ok(!refusal.error.text.includes("\n"), refusal.error.text);
+	assert.equal(run.fileText, before);
+	assertNoSecret(run.stdout);
+};
+
+/** Replace both pi folders' providers and sign-ins with three logins that share one model name. */
+const writeSharedSeatProviders = (workspace: Workspace): void => {
+	for (const agentDir of workspace.agentDirs) {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					p: { api: "openai-responses", apiKey: SECRET_A, models: [{ id: "m" }] },
+					s1: { api: "openai-codex-responses", models: [{ id: "m" }] },
+					s2: { api: "openai-completions", models: [{ id: "m" }] },
+				},
+			}),
+		);
+		writeFileSync(
+			join(agentDir, "auth.json"),
+			JSON.stringify({
+				p: { type: "api_key", key: SECRET_B },
+				s1: { type: "api_key", key: SECRET_B },
+				s2: { type: "api_key", key: SECRET_B },
+			}),
+		);
+	}
+};
+
+/** Give both pi folders two logins whose providers serve a model whose id carries a slash, as OpenRouter-style ids do. */
+const writeSlashModelProviders = (workspace: Workspace): void => {
+	for (const agentDir of workspace.agentDirs) {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					ora: { api: "openai-responses", apiKey: SECRET_A, models: [{ id: "openai/gpt-x" }] },
+					orb: { api: "openai-responses", models: [{ id: "openai/gpt-x" }] },
+				},
+			}),
+		);
+		writeFileSync(
+			join(agentDir, "auth.json"),
+			JSON.stringify({
+				ora: { type: "api_key", key: SECRET_B },
+				orb: { type: "api_key", key: SECRET_B },
+			}),
+		);
+	}
+};
+
+/** Assert no planted credential appears in a piece of output. */
+const assertNoSecret = (text: string): void => {
+	for (const secret of [SECRET_A, SECRET_B, SECRET_CLAUDE, SECRET_STORE]) {
+		assert.ok(!text.includes(secret), `output contains a credential: ${text}`);
+	}
+};
+
+test("get prints a bar-config/1 document with the roles field, one entries field per role and one move-at field per signed-in login", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+
+	assert.equal(document.schema, "bar-config/1");
+	assert.equal(document.source, "pi-chains");
+	assert.deepEqual(
+		document.fields.map((field) => field.id),
+		[
+			"roles",
+			"chain.pm",
+			"chain.work",
+			"moveAt.claude-bridge",
+			"moveAt.codex-a",
+			"moveAt.codex-b",
+			"moveAt.lonely-login",
+		],
+	);
+
+	const roles = fieldOf(document, "roles");
+
+	assert.equal(roles.kind, "entries");
+	assert.equal(roles.group, "Chains");
+	assert.deepEqual(roles.entryFields?.map((entryField) => entryField.id), ["name"]);
+	assert.deepEqual(roles.value, [{ name: "pm" }, { name: "work" }]);
+
+	const pm = fieldOf(document, "chain.pm");
+
+	assert.equal(pm.kind, "entries");
+	assert.equal(pm.group, "Chains");
+	assert.deepEqual(
+		pm.entryFields?.map((entryField) => [entryField.id, entryField.kind]),
+		[
+			["model", "choice"],
+			["thinking", "choice"],
+			["seats", "choices"],
+			["fast", "toggle"],
+		],
+	);
+	assert.deepEqual(pm.value, [{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false }]);
+
+	const work = fieldOf(document, "chain.work");
+
+	assert.deepEqual(work.value, [
+		{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
+		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+	]);
+
+	const moveAt = fieldOf(document, "moveAt.codex-a");
+
+	assert.equal(moveAt.kind, "number");
+	assert.equal(moveAt.group, "Move to the next login at");
+	assert.equal(moveAt.min, 1);
+	assert.equal(moveAt.max, 100);
+	assert.equal(moveAt.unit, "percent");
+});
+
+test("get offers only models every given pi folder knows, and seats are the logins signed in across those folders", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+	const pm = fieldOf(document, "chain.pm");
+	const modelField = pm.entryFields?.find((entryField) => entryField.id === "model");
+	const seatsField = pm.entryFields?.find((entryField) => entryField.id === "seats");
+	const thinkingField = pm.entryFields?.find((entryField) => entryField.id === "thinking");
+
+	assert.deepEqual(
+		modelField?.choices?.map((choice) => choice.id),
+		["claude-bridge/opus-5-5", "codex-a/sol", "codex-a/terra", "codex-b/sol", "deepseek/deepseek-v4"],
+	);
+	assert.deepEqual(
+		seatsField?.choices?.map((choice) => choice.id),
+		["claude-bridge", "codex-a", "codex-b", "lonely-login"],
+	);
+	assert.deepEqual(
+		thinkingField?.choices?.map((choice) => choice.id),
+		["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+	);
+});
+
+test("get shows each login's own move-at percent, or its provider's default when the Chains file names none", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+
+	assert.equal(fieldOf(document, "moveAt.codex-a").value, 98);
+	assert.equal(fieldOf(document, "moveAt.codex-b").value, 90);
+	assert.equal(fieldOf(document, "moveAt.claude-bridge").value, 95);
+});
+
+test("get never prints a credential from the pi folders it reads", () => {
+	const workspace = makeWorkspace();
+	const run = runConfig(workspace, ["get"]);
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+});
+
+test("a good set writes the Chains file, keeps keys it does not manage, exits 0 and prints the new get document", () => {
+	const workspace = makeWorkspace();
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({
+			roles: [{ name: "pm" }, { name: "work" }, { name: "scout" }],
+			"chain.scout": [{ model: "claude-bridge/opus-5-5", thinking: "low", seats: [], fast: false }],
+			"moveAt.codex-b": 88,
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "work" }, { name: "scout" }]);
+	assert.equal(fieldOf(document, "moveAt.codex-b").value, 88);
+	assert.deepEqual(fieldOf(document, "chain.scout").value, [
+		{ model: "claude-bridge/opus-5-5", thinking: "low", seats: [], fast: false },
+	]);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written["future-key"], { anything: true });
+	assert.deepEqual(written.accounts, { "codex-a": 98, "codex-b": 88 });
+	assert.deepEqual(written.scout, [{ model: "claude-bridge/opus-5-5", thinking: "low" }]);
+	assert.deepEqual(written.work, initialChains.work);
+	assert.deepEqual(
+		readdirSync(workspace.dir).filter((name) => name.endsWith(".tmp")),
+		[],
+	);
+});
+
+test("adding a name to roles adds an empty role, and removing one removes the role", () => {
+	const workspace = makeWorkspace();
+	const added = runConfig(workspace, ["set"], setInput({ roles: [{ name: "pm" }, { name: "work" }, { name: "new" }] }));
+
+	assert.equal(added.status, 0, added.stdout);
+
+	const afterAdd: unknown = JSON.parse(added.fileText);
+
+	assert.ok(isJsonObject(afterAdd));
+	assert.deepEqual(afterAdd.new, []);
+
+	const removed = runConfig(workspace, ["set"], setInput({ roles: [{ name: "pm" }] }));
+
+	assert.equal(removed.status, 0, removed.stdout);
+
+	const afterRemove: unknown = JSON.parse(removed.fileText);
+
+	assert.ok(isJsonObject(afterRemove));
+	assert.ok(!("work" in afterRemove));
+	assert.ok(!("new" in afterRemove));
+	assert.deepEqual(afterRemove.pm, initialChains.pm);
+});
+
+test("set refuses a model outside the choices", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(
+		workspace,
+		{ "chain.pm": [{ model: "only-a/exclusive", thinking: "high", seats: [], fast: false }] },
+		"chain.pm",
+	);
+});
+
+test("set refuses a seat login outside the choices", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(
+		workspace,
+		{ "chain.work": [{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "ghost-login"], fast: false }] },
+		"chain.work",
+	);
+});
+
+test("set refuses an unknown thinking level", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(
+		workspace,
+		{ "chain.pm": [{ model: "claude-bridge/opus-5-5", thinking: "turbo", seats: [], fast: false }] },
+		"chain.pm",
+	);
+});
+
+test("set refuses fast on a model with no service tier", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(
+		workspace,
+		{ "chain.pm": [{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: true }] },
+		"chain.pm",
+	);
+});
+
+test("set refuses an empty role name", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(workspace, { roles: [{ name: "pm" }, { name: "" }] }, "roles");
+});
+
+test("set refuses a repeated role name", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(workspace, { roles: [{ name: "pm" }, { name: "pm" }] }, "roles");
+});
+
+test("set refuses the reserved role name accounts", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(workspace, { roles: [{ name: "accounts" }] }, "roles");
+});
+
+test("set refuses a move-at percent below 1", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(workspace, { "moveAt.codex-a": 0 }, "moveAt.codex-a");
+});
+
+test("set refuses a move-at percent above 100", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(workspace, { "moveAt.codex-a": 101 }, "moveAt.codex-a");
+});
+
+test("set through a linked Chains file replaces the file the link points at and keeps the link", () => {
+	const workspace = makeWorkspace();
+	const sharedFile = join(workspace.dir, "shared-chains.json");
+
+	writeFileSync(sharedFile, readFileSync(workspace.chainsFile, "utf8"));
+	rmSync(workspace.chainsFile);
+	symlinkSync(sharedFile, workspace.chainsFile);
+
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.codex-a": 77 }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.ok(lstatSync(workspace.chainsFile).isSymbolicLink());
+
+	const shared: unknown = JSON.parse(readFileSync(sharedFile, "utf8"));
+
+	assert.ok(isJsonObject(shared));
+	assert.deepEqual(shared.accounts, { "codex-a": 77 });
+});
+
+test("set with only a move-at percent leaves the Chains themselves as they were", () => {
+	const workspace = makeWorkspace();
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.claude-bridge": 97 }));
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.pm, initialChains.pm);
+	assert.deepEqual(written.work, initialChains.work);
+	assert.deepEqual(written.accounts, { "codex-a": 98, "claude-bridge": 97 });
+	assert.ok(existsSync(workspace.chainsFile));
+});
+
+test("get offers a model the Chains file names but no pi folder's files list", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ext-bridge/opus-1", thinking: "high" }] }, null, 2)}\n`,
+	);
+
+	const document = getDocument(workspace);
+
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "ext-bridge/opus-1", thinking: "high", seats: [], fast: false },
+	]);
+
+	const modelField = fieldOf(document, "chain.pm").entryFields?.find((entryField) => entryField.id === "model");
+
+	assert.ok(modelField?.choices?.some((choice) => choice.id === "ext-bridge/opus-1"), "ext-bridge/opus-1 is not offered");
+});
+
+test("set accepts a model the Chains file names but no pi folder's files list", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ext-bridge/opus-1", thinking: "high" }] }, null, 2)}\n`,
+	);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.pm": [{ model: "ext-bridge/opus-1", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.pm, [{ model: "ext-bridge/opus-1", thinking: "low" }]);
+});
+
+test("get uses chains.json in the first pi folder when PI_CHAINS_FILE names no file", () => {
+	const workspace = makeWorkspace();
+	const paneCopy = join(workspace.dir, "pane-copy.json");
+
+	writeFileSync(
+		join(workspace.agentDirs[0], "chains.json"),
+		`${JSON.stringify({ pm: [{ model: "codex-a/sol", thinking: "high" }] }, null, 2)}\n`,
+	);
+
+	const run = runConfig(workspace, ["get"], undefined, paneCopy);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }]);
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "codex-a/sol", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("set writes chains.json in the first pi folder when PI_CHAINS_FILE names no file, and creates nothing at that path", () => {
+	const workspace = makeWorkspace();
+	const paneCopy = join(workspace.dir, "pane-copy.json");
+	const agentChains = join(workspace.agentDirs[0], "chains.json");
+
+	writeFileSync(agentChains, `${JSON.stringify({ pm: [{ model: "codex-a/sol", thinking: "high" }] }, null, 2)}\n`);
+
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.codex-a": 77 }), paneCopy);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.ok(!existsSync(paneCopy), "the pane copy named by PI_CHAINS_FILE was created");
+
+	const written: unknown = JSON.parse(readFileSync(agentChains, "utf8"));
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.accounts, { "codex-a": 77 });
+	assert.deepEqual(written.pm, [{ model: "codex-a/sol", thinking: "high" }]);
+});
+
+test("set refuses a seat group when a seat login does not serve the model", () => {
+	const workspace = makeWorkspace();
+
+	expectRefusal(
+		workspace,
+		{ "chain.work": [{ model: "codex-a/terra", thinking: "high", seats: ["codex-a", "codex-b"], fast: false }] },
+		"chain.work",
+	);
+});
+
+test("set refuses fast on a seat group when a seat's model has no service tier", () => {
+	const workspace = makeWorkspace();
+
+	writeSharedSeatProviders(workspace);
+
+	expectRefusal(
+		workspace,
+		{ "chain.work": [{ model: "p/m", thinking: "high", seats: ["s1", "s2"], fast: true }] },
+		"chain.work",
+	);
+});
+
+test("set accepts a seat group when every seat serves the model", () => {
+	const workspace = makeWorkspace();
+
+	writeSharedSeatProviders(workspace);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.work": [{ model: "p/m", thinking: "high", seats: ["s1", "s2"], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.work, [{ model: "m", thinking: "high", seats: ["s1", "s2"] }]);
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "s1/m", thinking: "high", seats: ["s1", "s2"], fast: false },
+	]);
+});
+
+test("set accepts fast on a seat group when every seat's model takes a service tier", () => {
+	const workspace = makeWorkspace();
+
+	writeSharedSeatProviders(workspace);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.work": [{ model: "p/m", thinking: "high", seats: ["p", "s1"], fast: true }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.work, [{ model: "m", thinking: "high", seats: ["p", "s1"], fast: true }]);
+});
+
+test("set refuses a seat group whose bare model carries a slash, since no pane can run it as a seat group", () => {
+	const workspace = makeWorkspace();
+
+	writeSlashModelProviders(workspace);
+
+	expectRefusal(
+		workspace,
+		{ "chain.work": [{ model: "ora/openai/gpt-x", thinking: "high", seats: ["ora", "orb"], fast: false }] },
+		"chain.work",
+	);
+});
+
+test("set accepts a plain entry whose model id carries a slash", () => {
+	const workspace = makeWorkspace();
+
+	writeSlashModelProviders(workspace);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.work": [{ model: "ora/openai/gpt-x", thinking: "high", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.work, [{ model: "ora/openai/gpt-x", thinking: "high" }]);
+});
+
+test("get does not offer a stored seat group with a slash in its bare model as a model choice", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "openai/gpt-x", thinking: "high", seats: ["ora", "orb"] }] }, null, 2)}\n`,
+	);
+
+	const document = getDocument(workspace);
+	const modelField = fieldOf(document, "chain.pm").entryFields?.find((entryField) => entryField.id === "model");
+
+	assert.ok(
+		!modelField?.choices?.some((choice) => choice.id === "openai/gpt-x" || choice.id === "ora/openai/gpt-x" || choice.id === "orb/openai/gpt-x"),
+		"get offers the unrunnable seat group as a model choice",
+	);
+});
+
+test("set sending every move-at percent back as get showed it writes no default as an explicit value", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+	const values: JsonObject = {};
+
+	for (const field of document.fields) {
+		if (field.id.startsWith("moveAt.")) {
+			const percent = field.value;
+
+			assert.ok(typeof percent === "number", `${field.id} shows no percent in get`);
+			values[field.id] = percent;
+		}
+	}
+
+	const run = runConfig(workspace, ["set"], setInput(values));
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.accounts, { "codex-a": 98 });
+});
+
+test("set accepts a stored fast switch on a model only the Chains file names, sent back as get showed it", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ext-bridge/opus-1", thinking: "high", fast: true }] }, null, 2)}\n`,
+	);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.pm": [{ model: "ext-bridge/opus-1", thinking: "high", seats: [], fast: true }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.pm, [{ model: "ext-bridge/opus-1", thinking: "high", fast: true }]);
+});
+
+test("set refuses turning fast on for a model only the Chains file names when it was not already on", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ext-bridge/opus-1", thinking: "high" }] }, null, 2)}\n`,
+	);
+
+	expectRefusal(
+		workspace,
+		{ "chain.pm": [{ model: "ext-bridge/opus-1", thinking: "high", seats: [], fast: true }] },
+		"chain.pm",
+	);
+});
+
+test("a role named __proto__ is stored as a role and shown by get", () => {
+	const workspace = makeWorkspace();
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({
+			roles: [{ name: "__proto__" }],
+			"chain.__proto__": [{ model: "codex-a/sol", thinking: "high", seats: [], fast: false }],
+		}),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.ok(Object.hasOwn(written, "__proto__"), "the written file has no __proto__ role");
+	assert.deepEqual(written["__proto__"], [{ model: "codex-a/sol", thinking: "high" }]);
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "__proto__" }]);
+});
