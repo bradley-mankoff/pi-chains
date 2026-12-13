@@ -469,14 +469,16 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	const agentDir = options.agentDir ?? workspace.agentDir;
 	const sessionsBefore = new Set(sessionFiles(join(agentDir, "sessions")));
 	// An AI node of a Run does not pass -e: it loads the extension from its agent
-	// folder's extensions/, the way pi discovers an installed extension.
-	const extensions = options.fromPiFolder ? ["-e", testProvider] : ["-ne", "-e", testProvider, "-e", chainsExtension];
+	// folder's extensions/, the way pi discovers an installed extension. The status
+	// recorder loads first when a test records statuses: it wraps setStatus at session
+	// start, so a status the Chains extension publishes at its own session start is
+	// recorded too, not only the ones published after an answer.
+	const recorderFirst = options.recordStatus ? ["-e", statusRecorderExtension] : [];
+	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, "-e", chainsExtension];
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
 	}
-
-	if (options.recordStatus) {extensions.push("-e", statusRecorderExtension);}
 
 	if (options.cachedCompaction) {
 		assert.ok(cachedCompactionExtension, "the cached-compaction add-on is not installed where this Mac keeps it; set PI_CACHED_COMPACTION_EXTENSION to its index.ts");
@@ -882,13 +884,20 @@ const runPi = (args: Array<string>, options: Options = {}): PiOutput => {
 	}
 };
 
-/** The last footer status published under the chains-usage key, as the person would see it, or undefined when none was published or it was cleared. */
-const usageStatusOf = (run: PiOutput): string | undefined => {
-	const records = run.statuses.filter((record) => record.key === "chains-usage");
-	const last = records.at(-1);
+/** Every footer status published under one key, in the order pi received them. */
+const statusRecordsOf = (run: PiOutput, key: string): Array<StatusRecord> => run.statuses.filter((record) => record.key === key);
 
-	return last?.text ?? undefined;
-};
+/** The last footer status published under one key, as the person would see it, or undefined when none was published or it was cleared. */
+const lastStatusOf = (run: PiOutput, key: string): string | undefined => statusRecordsOf(run, key).at(-1)?.text ?? undefined;
+
+/** The last footer status published under the chains-usage key, as the person would see it, or undefined when none was published or it was cleared. */
+const usageStatusOf = (run: PiOutput): string | undefined => lastStatusOf(run, "chains-usage");
+
+/** Every footer status published under the chains-model key, in the order pi received them. */
+const modelStatusRecordsOf = (run: PiOutput): Array<StatusRecord> => statusRecordsOf(run, "chains-model");
+
+/** The last footer status published under the chains-model key, as the person would see it, or undefined when none was published or it was cleared. */
+const modelStatusOf = (run: PiOutput): string | undefined => lastStatusOf(run, "chains-model");
 
 /** The roles `pi --list-models chain` offers, read from its table of models. */
 const listedRoles = (stdout: string): Array<string> =>
@@ -4037,6 +4046,89 @@ test("a session with no interface publishes no footer status in RPC mode and doe
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+test("after an answer on chain/pm, the chains-model status reads as pi's footer does for the model that answered", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/pm"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) pm → claude-opus-5-5 • high\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("before the first answer on a Chain role, the chains-model status reads the role alone", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/pm"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusRecordsOf(run)[0]?.text, "\u001b[90m(chain) pm\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a fallback, the chains-model status names the model and thinking level that answered", async () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work → sol • max\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a hand-picked model, the chains-model status reads its provider, model and thinking level", async () => {
+	const workspace = makeWorkspace({
+		settings: { defaultThinkingLevel: "high" },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/claude-opus-5-5"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(claude-bridge) claude-opus-5-5 • high\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a hand-picked reasoning model at thinking off, the chains-model status reads thinking off", async () => {
+	const workspace = makeWorkspace({
+		settings: { defaultThinkingLevel: "off" },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/claude-opus-5-5"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(claude-bridge) claude-opus-5-5 • thinking off\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with no interface publishes no chains-model status in print mode and does not fail", () => {
+	const run = runPi(["-p", "--model", "chain/pm", "say hello"], {
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	assert.deepEqual(modelStatusRecordsOf(run), []);
+	assert.equal(run.status, 0);
 });
 
 test("one header reading both sets the footer status and writes the planned mark that moves the next message", async () => {

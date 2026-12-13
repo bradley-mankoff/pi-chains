@@ -124,6 +124,16 @@
  * the status on its own third footer line, and a footer add-on can place the chains-usage key
  * wherever it likes.
  *
+ * Beside it, the pane publishes a second footer status under the key chains-model: the whole
+ * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role before
+ * its first answer, "(chain) pm → claude-opus-5-5 • high" after an answer from that model at
+ * that thinking level (the arrow names the model and level the latest answer came from, so a
+ * fallback or a climb replaces it), and "(provider) model • <level>" for a model picked by hand,
+ * with "• thinking off" for a reasoning model at the off level. It updates at session start,
+ * on a model switch and a thinking-level change, before each run and at each turn's end; with
+ * no model it clears the status, and only a TUI session publishes it, as the usage status does.
+ * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
+ *
  * A login's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
  * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
@@ -348,6 +358,14 @@ type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
  * finds it by this key alone. The text is plain text with its own ANSI color.
  */
 const USAGE_STATUS_KEY = "chains-usage";
+
+/**
+ * The footer status key this extension publishes its model display under: the whole display
+ * pi's own footer shows today, such as "(chain) pm → claude-opus-5-5 • high". A footer add-on
+ * that replaces pi's footer finds it by this key alone and places it where pi's footer did.
+ * The text is plain text in gray, the way pi's footer dims the display it replaces.
+ */
+const MODEL_STATUS_KEY = "chains-model";
 
 /** ANSI escapes for the status text: a fg color by band, gray for unknown, and the reset that ends either. Orange has no standard ANSI code, so it takes the 256-color palette's. */
 const ANSI_RESET = "\u001b[0m";
@@ -2139,6 +2157,11 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	const { message } = event;
 	const answered = message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
 
+	// The turn has appended its answer, so a Chain role's chains-model status now names the
+	// model and thinking level that answered — a fallback's or a climb's answer included.
+	// A failed or aborted answer leaves the previous successful one named, as pi's footer does.
+	publishModelStatus(ctx);
+
 	// A turn that answered ends any pending timed resume, on whatever model it answered: the
 	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
 	// a timer waits, without ever passing an input handler that would have cancelled it, and
@@ -2180,6 +2203,25 @@ const branchOf = (ctx: ExtensionContext): ReturnType<ExtensionContext["sessionMa
 	}
 };
 
+/**
+ * The branch's latest successful assistant answer, as pi's footer reads it: a failed or
+ * aborted answer is skipped, so a fallback's or a climb's answer is the one named, and
+ * none is named before the first answer. Undefined when no answer has succeeded.
+ */
+const latestSuccessfulAnswerOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>) => {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {continue;}
+
+		return entry.message;
+	}
+
+	return undefined;
+};
+
 /** This session's seat turn, when the router state pi keeps on its branch holds one. */
 const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefined => {
 	const branch = branchOf(ctx);
@@ -2197,6 +2239,73 @@ const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefi
 	}
 
 	return undefined;
+};
+
+/**
+ * The model display pi's own footer shows, as the chains-model text, for the model a
+ * handler's ctx selects now: the provider in parentheses, the model or role id,
+ * " • <level>" for a reasoning model (" • thinking off" at the off level), and for a
+ * Chain role with an answer behind it, " → <model>" with " • <level>" when that answer
+ * named a level. Pi shows the provider only when several are available and the line fits;
+ * the status always shows it, so a footer add-on can place the display whole. Its thinking
+ * level is the level the handler was called for when it names one (a thinking-level
+ * change), else the ctx's. The text is gray, in pi-chains' own ANSI, as the usage status is.
+ * Undefined when no model is selected, or the ctx has gone stale, so publishing becomes a
+ * clear that never throws.
+ */
+const modelStatusTextOf = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): string | undefined => {
+	let model: ExtensionContext["model"];
+
+	try {
+		model = ctx.model;
+	} catch {
+		return undefined;
+	}
+
+	if (!model) {return undefined;}
+
+	let level: ThinkingLevel | undefined = thinkingLevel;
+
+	if (level === undefined) {
+		try {
+			level = ctx.thinkingLevel;
+		} catch {
+			level = undefined;
+		}
+	}
+
+	let text = `(${model.provider}) ${model.id}`;
+
+	if (model.reasoning === true) {
+		text += level === undefined || level === "off" ? " • thinking off" : ` • ${level}`;
+	}
+
+	if (model.provider === "chain") {
+		const branch = branchOf(ctx);
+		const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
+
+		if (answered) {
+			text += ` → ${answered.model}${answered.thinkingLevel ? ` • ${answered.thinkingLevel}` : ""}`;
+		}
+	}
+
+	return `${ANSI_GRAY}${text}${ANSI_RESET}`;
+};
+
+/**
+ * Publish one session's chains-model status from its ctx, clearing it when no model is
+ * selected. Only a TUI session publishes: a session with no interface (print or RPC mode)
+ * publishes nothing, as the usage status does. It never throws, so a stale ctx or a status
+ * pi refuses becomes no status, never a stopped session.
+ */
+const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): void => {
+	if (modeOf(ctx) !== "tui") {return;}
+
+	try {
+		ctx.ui.setStatus(MODEL_STATUS_KEY, modelStatusTextOf(ctx, thinkingLevel));
+	} catch {
+		// A status that cannot be published never stops the session.
+	}
 };
 
 /**
@@ -2286,20 +2395,10 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 
 	if (!branch) {return undefined;}
 
-	let seat: SeatRef | undefined;
-
-	for (let index = branch.length - 1; index >= 0 && seat === undefined; index--) {
-		const entry = branch[index];
-
-		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
-
-		if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") {continue;}
-
-		// Only the latest successful answer names the seat: an older one on this Chain is not
-		// where the session sits now.
-		seat = seatRefOf(entries, entry.message);
-		break;
-	}
+	// Only the latest successful answer names the seat: an older one on this Chain is not
+	// where the session sits now.
+	const answered = latestSuccessfulAnswerOf(branch);
+	const seat = answered ? seatRefOf(entries, answered) : undefined;
 
 	if (!seat) {return undefined;}
 
@@ -2661,6 +2760,10 @@ const onSessionStart = (
 	live: LiveChains,
 	resumes: ResumeState,
 ): void => {
+	// The pane shows its model display from the start: the role alone before its first
+	// answer, or the latest answer's model and level on a resumed branch.
+	publishModelStatus(ctx);
+
 	const role = usageStopRoleOf(ctx, live);
 
 	if (role) {scheduleResumeTimer(pi, resumes, live, ctx, role, "due now");}
@@ -2713,6 +2816,9 @@ const onModelSelect = (
 	ctx: ExtensionContext,
 	resumes: ResumeState,
 ): void => {
+	// The display follows the selection at once: a hand-picked model, or another role.
+	publishModelStatus(ctx);
+
 	const sessionKey = sessionKeyOf(ctx);
 	const pending = resumes.timers.get(sessionKey);
 
@@ -2774,6 +2880,10 @@ const onBeforeAgentStart = (
 	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): BeforeAgentStartEventResult | undefined => {
+	// Before the run's first request, the status still reads as it did at session start —
+	// the role alone on a Chain role that has not answered yet.
+	publishModelStatus(ctx);
+
 	if (event.messageType !== "user") {return undefined;}
 
 	const key = sessionIdOf(ctx) ?? "";
@@ -2931,7 +3041,10 @@ export default function chains(pi: ExtensionAPI): void {
 	// change (the /think command, or cycling levels) all mean the pane is theirs again.
 	pi.on("model_select", (event, ctx) => onModelSelect(event, ctx, resumes));
 	pi.on("user_bash", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
-	pi.on("thinking_level_select", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
+	pi.on("thinking_level_select", (event, ctx) => {
+		clearResumeTimerFor(resumes, ctx);
+		publishModelStatus(ctx, event.level);
+	});
 	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, live, pendingMoves, pi, resumes));
 	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, live, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => {
