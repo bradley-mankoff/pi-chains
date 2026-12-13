@@ -42,8 +42,11 @@
  * written. Two project changes no project file can say are refused the
  * same way, changing nothing: reordering the roles, since their order
  * follows the Mac's (the roles field), and keeping a role with an empty
- * chain, since an empty list in a project file removes the role (its
- * chain.<role> field) — removing the name from roles removes the role.
+ * chain the project sets for itself, since an empty list in a project file
+ * removes the role (its chain.<role> field) — removing the name from roles
+ * removes the role. An empty chain inherited unchanged from the Mac is not
+ * refused: it is left out of the project file, so the project keeps
+ * following the Mac for that role.
  * A successful set --project prints the document recomputed from the
  * minimal project file just written, merged over the Mac's, so it is the
  * next get --project. The project file is read by the extension's rules:
@@ -55,10 +58,11 @@
  * repeatable; default pi's agent folder, PI_CODING_AGENT_DIR when set and
  * ~/.pi/agent otherwise). A session started in a pi folder writes that
  * folder's registered-model list to registered-models.json there — every model
- * pi registers in the folder, by provider, model id and API, no credential in
- * it — so a model an extension registers at run time (as claude-bridge does:
- * its claude models appear in neither models.json nor models-store.json) is
- * named there, and stays named after the last role naming it moves off it.
+ * pi registers in the folder whose provider has configured auth there, by
+ * provider, model id and API, no credential in it — so a model an extension
+ * registers at run time (as claude-bridge does: its claude models appear in
+ * neither models.json nor models-store.json) is named there, and stays named
+ * after the last role naming it moves off it.
  * When every given folder has such a list, model choices are only the models
  * every folder's list names, each named "provider/model" as the Chains file
  * names it, and a model the Chains file names that no list holds (a hand-typed
@@ -654,6 +658,10 @@ const jsonEqual = (left, right) => {
 /** One stored Chain as get shows it, entry by entry: the form both sides of a Mac comparison take. */
 const shownChain = (value) => value.map(entryAsShown);
 
+/** Whether two stored Chains are the same as get shows them, entry by entry. */
+const shownChainsEqual = (left, right) =>
+	Array.isArray(left) && Array.isArray(right) && jsonEqual(shownChain(left), shownChain(right));
+
 /**
  * The project file content for one effective Chains: only the roles whose
  * value differs from the Mac's, in the Mac's role order with project-only
@@ -676,7 +684,7 @@ const minimalProjectFile = (macFile, effectiveFile) => {
 		const inMac = macRoles.includes(role);
 		const inEffective = effectiveRoles.includes(role);
 
-		if (inEffective && inMac && jsonEqual(shownChain(effectiveFile[role]), shownChain(macFile[role]))) {
+		if (inEffective && inMac && shownChainsEqual(effectiveFile[role], macFile[role])) {
 			continue;
 		}
 
@@ -965,14 +973,24 @@ const applySet = (file, discovery, values, macFile) => {
 	// a role the set keeps may not carry an empty chain: refuse it, naming
 	// its chain field, instead of printing a role the next get drops.
 	// Removing the name from roles is how a role is removed. A role the set
-	// does not mention keeps whatever chain it already has.
+	// does not mention keeps whatever chain it already has. The one exception
+	// is an empty chain the role inherits unchanged from the Mac: the person
+	// never set it for the project, minimalProjectFile leaves such a role out
+	// of the project file, and the project keeps following the Mac when the
+	// Mac fills that role in. Compared as get shows both sides, as
+	// minimalProjectFile compares them, so a representation-only difference
+	// (an explicit fast false, say) still counts as unchanged.
 	if (projectScope) {
 		for (const role of finalRoles) {
 			const field = `chain.${role}`;
 			const chain = convertedChains.get(role) ?? file[role];
+			const macChain = macFile[role];
+
+			const inheritedFromMacUnchanged = shownChainsEqual(chain, macChain);
+
 			const offered = values[field] !== undefined || values.roles !== undefined;
 
-			if (offered && (!Array.isArray(chain) || chain.length === 0)) {
+			if (offered && !inheritedFromMacUnchanged && (!Array.isArray(chain) || chain.length === 0)) {
 				return {
 					refusalField: field,
 					refusalText: `The ${field} field has an empty chain for a role it keeps, but an empty list in a project file removes that role, so take the role out of the roles field to remove it.`,

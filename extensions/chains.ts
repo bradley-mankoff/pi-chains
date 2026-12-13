@@ -24,10 +24,11 @@
  * When a session starts in a pi folder, and again when a re-read of the Chains files registers
  * or unregisters a chain role, pi-chains writes that folder's registered-model list to
  * registered-models.json in the folder (pi's agent folder, as above): every model pi has
- * registered there, by provider, model id and the API it speaks, the chain roles themselves
- * excluded, and no credential in it — a model object can carry provider headers, so only those
- * three fields are ever written. pi-chains-config offers the models every given folder's list
- * names, which is how a model an extension registers at run time (such as pi-claude-bridge's)
+ * registered there whose provider has configured auth in that folder, by provider, model id
+ * and the API it speaks, the chain roles themselves excluded, and no credential in it — a
+ * model object can carry provider headers, so only those three fields are ever written.
+ * pi-chains-config offers the models every given folder's list names, which is how a model an
+ * extension registers at run time (such as pi-claude-bridge's)
  * becomes a choice there even though no models file names it, and stays one after the last role
  * naming it moves off it. A folder with no list yet — no session has started there since this
  * writing began — is read by pi-chains-config from its models files instead. A failed write is
@@ -2830,10 +2831,14 @@ const scheduleResumeTimer = (
 
 /**
  * Write this pi folder's registered-model list, registered-models.json in pi's agent folder:
- * every model pi has registered there by provider, model id and API, deduplicated and sorted,
+ * every available model pi has registered there — getAvailable(), the models whose provider
+ * has configured auth in this folder — by provider, model id and API, deduplicated and sorted,
  * the chain roles excluded because they are pi-chains' own virtual models, never a physical
- * model a Chain entry can name. Only those three fields leave the registry: a model object
- * can carry provider headers, and a credential is never written. The list is written to a
+ * model a Chain entry can name. Pi's whole built-in catalogue is registered whether or not
+ * anyone is signed in for a provider, so listing getAll() would offer about seventeen hundred
+ * models no pane in this folder can reach; an extension's provider with a configured login
+ * (pi-claude-bridge's, say) stays listed. Only those three fields leave the registry: a model
+ * object can carry provider headers, and a credential is never written. The list is written to a
  * temporary file beside it and renamed over it in one move, so no reader sees half of it. A failure
  * to read the registry or write the file is reported once and never stops the session: the
  * settings program falls back to the folder's models files while no list stands there.
@@ -2844,7 +2849,7 @@ const writeRegisteredModels = (ctx: ExtensionContext): void => {
 	try {
 		const listed = new Map<string, { provider: string; id: string; api?: string }>();
 
-		for (const model of ctx.modelRegistry.getAll()) {
+		for (const model of ctx.modelRegistry.getAvailable()) {
 			if (typeof model.provider !== "string" || model.provider.length === 0 || model.provider === "chain") {continue;}
 
 			if (typeof model.id !== "string" || model.id.length === 0) {continue;}

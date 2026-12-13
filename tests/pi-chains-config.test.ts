@@ -1400,6 +1400,67 @@ test("get falls back to the folder files and the Chains file's own models when a
 	assert.ok(choices.includes("codex-a/sol"), "codex-a/sol is not offered");
 });
 
+test("set --project accepts an empty role it inherits unchanged from the Mac, sent straight back from get", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }], review: [] }, null, 2)}\n`,
+	);
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const document = getProjectDocument(workspace, "example/app");
+	const values: JsonObject = {};
+
+	for (const field of document.fields) {
+		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
+		values[field.id] = field.value;
+	}
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readProjectFile(workspace, "example/app"), undefined);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+});
+
+test("set --project accepts an empty role it inherits unchanged from the Mac when adding a role", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }], review: [] }, null, 2)}\n`,
+	);
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const addingARole = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({
+			roles: [{ name: "pm" }, { name: "review" }, { name: "scout" }],
+			"chain.review": [],
+			"chain.scout": [{ model: "codex-a/sol", thinking: "high", seats: [], fast: false }],
+		}),
+	);
+
+	assert.equal(addingARole.status, 0, addingARole.stdout);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), { scout: [{ model: "codex-a/sol", thinking: "high" }] });
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+});
+
+test("set --project still refuses an empty chain on a role the Mac fills, naming its chain field", () => {
+	const workspace = makeWorkspace();
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput({ "chain.pm": [] }));
+
+	assert.equal(run.status, 1, run.stdout);
+	assert.equal(asRecord<RefusalDocument>(run.stdout).error.field, "chain.pm");
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.equal(readProjectFile(workspace, "example/app"), undefined);
+});
+
 test("sending a get --project document straight back as set --project leaves the project file's roles as they were", () => {
 	const workspace = makeWorkspace();
 

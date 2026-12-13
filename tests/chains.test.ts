@@ -4425,7 +4425,7 @@ test("fast: true on an entry of another API warns again after the Chains file is
 	}
 });
 
-test("starting a session writes the pi folder's registered-model list, including a model only an extension registers and no credential", () => {
+test("starting a session writes the pi folder's registered-model list, including a model only an extension registers, excluding a built-in model whose provider has no login, and no credential", () => {
 	const workspace = makeWorkspace();
 
 	try {
@@ -4443,7 +4443,11 @@ test("starting a session writes the pi folder's registered-model list, including
 		);
 		assert.ok(
 			models.some((model) => model.provider === "claude-bridge" && model.id === "claude-opus-5-5" && model.api === "claude-bridge"),
-			"the list has no claude-bridge/claude-opus-5-5",
+			"the list has no claude-bridge/claude-opus-5-5, the extension model's provider having a configured login",
+		);
+		assert.ok(
+			!models.some((model) => model.provider === "google"),
+			"the list holds a google model, a built-in model of a provider with no login in this folder",
 		);
 		assert.ok(!models.some((model) => model.provider === "chain"), "the list offers a chain role as a physical model");
 		assert.ok(!text.includes("test-key"), "the list carries a credential");
