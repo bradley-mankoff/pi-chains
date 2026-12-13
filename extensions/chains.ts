@@ -38,7 +38,38 @@
  * It then continues the session from agent_before_settle, so the next request goes to the next
  * seat or the next entry of the Chain; an expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
- * time.
+ * time. When a run ends that way — the route threw that used-up error and the turn then
+ * settled without the person aborting it — that error message stays on the session's branch
+ * as its last assistant message, and the extension starts one in-process timer, in that
+ * pane, for the earliest reset time among the
+ * Chain's accounts: the time the provider's message gave, or twenty minutes after the mark
+ * when it gave none. When the timer fires and the session is idle, the timer sends a custom
+ * message through pi.sendMessage with triggerTurn whose visible text is "Usage is back on
+ * <account>; carrying on", naming the account whose time came; that turn's request goes to
+ * that account by the climb, and if it runs out again the new mark sets the next timer. No
+ * request is sent while waiting. A run the person aborted with Escape sets no timer, and
+ * anything the person types cancels a pending one: a typed message or shell command, a
+ * model switch (the /model command and model cycling included, which pi shows this
+ * extension as model_select, never as input) and a thinking-level change each clear it,
+ * and at fire time the timer also reads the session's model and sends nothing when it is
+ * no longer chain/<role>, so a command this extension cannot observe cannot leave an
+ * unrequested turn on a model the person switched to. Sending from the timer's own callback,
+ * outside any session handler, is the one place pi-chains calls pi.* after registration:
+ * the session handlers only record the stop and arm the timer. The stop itself needs no
+ * record of its own: it already is the branch's last assistant message, so when a session
+ * starts again on that branch — a resumed session, or /reload, which the Factory's install
+ * step does to Manager panes — session_start reads that last message and, while the
+ * session's model is still chain/<role>, arms the timer again from the shared file's
+ * marks. On that re-arm, a Chain account with no mark counts as due now and wins over a
+ * marked account: at the stop every account carried a mark, so a missing one means
+ * another pane answered on that account and cleared it, and the resume fires at once
+ * naming that account instead of waiting for a later reset or never resuming at all.
+ * One narrow gap is accepted, and nothing is persisted for it: a stop the person aborted
+ * at the settle boundary, or cancelled by a shell command or a thinking-level change,
+ * still leaves the used-up error as the branch's last assistant message, so a later
+ * reload or resume on that branch re-arms the timer even though the person stopped or
+ * cancelled it. The timer is cleared on session_shutdown, so a print-mode run that
+ * stopped for usage still exits at once.
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
@@ -111,7 +142,8 @@
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
  * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
- * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed and a Chains file re-read that validated.
+ * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed, a
+ * resume timer set, a resume fired and a Chains file re-read that validated.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -137,7 +169,8 @@
  * role the edit adds or removes cannot be registered or unregistered in a live session, so
  * it is reported in one line naming /reload, and the removed role keeps its last good entries
  * until then. The session handlers read the handler's ctx and the shared file only, and ask
- * pi to compact through the ctx they were handed, never through pi.*.
+ * pi to compact through the ctx they were handed, never through pi.*; the timed resume
+ * above is sent by its timer callback, not by a handler.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -183,6 +216,8 @@ import type {
 	ExtensionMode,
 	InputEvent,
 	InputEventResult,
+	ModelSelectEvent,
+	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -270,7 +305,7 @@ type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, or a Chains file re-read that validated. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
@@ -281,6 +316,8 @@ type RoutingEventKind =
 	| "planned_mark_set"
 	| "planned_move"
 	| "retry_probe"
+	| "resume_fired"
+	| "resume_timer_set"
 	| "chains_reloaded";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
@@ -341,6 +378,9 @@ const failedUntil = new Map<string, number>();
 
 /** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
 const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
+/** The longest delay one setTimeout accepts (about 24.8 days): a reset further out re-arms itself when this runs out. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** How long a writer waits to take the routing log's lock before appending without it, so its line is not lost. */
 const ROUTING_LOG_LOCK_WAIT_MS = 10_000;
@@ -2113,6 +2153,216 @@ const preparePlannedMove = async (
 	return prepared;
 };
 
+/** A run that ended because the route threw the used-up error for every entry, recorded at agent_before_settle until its agent_settled arms the resume timer. */
+type PendingUsageStop = { role: string };
+
+/** Usage stops waiting for their settle, by session id, so two sessions never share one. */
+type PendingUsageStops = Map<string, PendingUsageStop>;
+
+/**
+ * One pane's pending timed resume: its timer, the role and account whose reset time it waits
+ * for, that time, the account's seat for the routing lines, and what the fire needs from the
+ * settling session — its ctx, to ask whether it is idle when the timer fires, and the mode
+ * and session id read while that ctx was live, for the routing line. The ctx is held only
+ * until the timer fires or session shutdown clears it, and a use that finds it stale (the
+ * session was replaced) drops the resume instead of throwing.
+ */
+type ResumeTimer = {
+	timer: ReturnType<typeof setTimeout>;
+	role: string;
+	account: string;
+	resetsAt: number;
+	seat: RoutingSeat;
+	ctx: ExtensionContext;
+	captured: CapturedContext;
+};
+
+/** Pending resume timers, one per pane, by session id. */
+type ResumeTimers = Map<string, ResumeTimer>;
+
+/**
+ * One extension's timed-resume state for every pane: the timers waiting to fire and the usage
+ * stops waiting for their settle. The two travel together through the handlers that record a
+ * stop, arm its timer and cancel it, so they are held as one value rather than passed as two.
+ */
+type ResumeState = { timers: ResumeTimers; stops: PendingUsageStops };
+
+/** The key a pane's per-session state is filed under: its session id, or none. */
+const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
+
+/** Whether an assistant error message is the route's used-up stop for this role: every entry used up, so the run ended there. */
+const isUsedUpStop = (errorMessage: string | undefined, role: string): boolean => errorMessage?.startsWith(`chain/${role} is used up`) ?? false;
+
+/** Clear one pane's pending resume timer, when it has one. */
+const clearResumeTimer = (timers: ResumeTimers, sessionKey: string): void => {
+	const pending = timers.get(sessionKey);
+
+	if (pending === undefined) {return;}
+
+	clearTimeout(pending.timer);
+	timers.delete(sessionKey);
+};
+
+/** Clear the pending resume timer of the session this context belongs to, when it has one. */
+const clearResumeTimerFor = (resumes: ResumeState, ctx: ExtensionContext): void => {
+	clearResumeTimer(resumes.timers, sessionKeyOf(ctx));
+};
+
+/**
+ * Arm one pane's resume timer to fire at its reset time, replacing any timer it already had.
+ * The timer alone does not hold the process open: a session that ends clears it on
+ * session_shutdown, so a print-mode run exits at once either way. A reset further out than
+ * one timer accepts re-arms itself when the first firing finds the time has not come yet.
+ * Firing while the session is not idle, or through a stale ctx, sends nothing: the session
+ * is running or gone, and a run of its own that runs out again arms the next timer.
+ */
+const armResumeTimer = (pi: ExtensionAPI, timers: ResumeTimers, sessionKey: string, resume: Omit<ResumeTimer, "timer">): void => {
+	const fire = (): void => {
+		if (timers.get(sessionKey)?.resetsAt !== resume.resetsAt) {return;}
+
+		if (Date.now() < resume.resetsAt) {
+			armResumeTimer(pi, timers, sessionKey, resume);
+
+			return;
+		}
+
+		timers.delete(sessionKey);
+
+		let idle: boolean;
+
+		try {
+			idle = resume.ctx.isIdle();
+		} catch {
+			return;
+		}
+
+		if (!idle) {return;}
+
+		// The person may have switched the session off this Chain by a command no handler
+		// here saw (a built-in or extension command emits no input): a resume turn on that
+		// model would be work nobody asked for, labelled for the Chain's account, so a
+		// session no longer on chain/<role> gets no turn and no resume_fired line.
+		let model: ExtensionContext["model"];
+
+		try {
+			model = resume.ctx.model;
+		} catch {
+			return;
+		}
+
+		if (!model || model.provider !== "chain" || model.id !== resume.role) {return;}
+
+		logRoutingEvent({ event: "resume_fired", role: resume.role, mode: resume.captured.mode, session: resume.captured.session, from: null, to: resume.seat, resetsAt: resume.resetsAt });
+
+		try {
+			pi.sendMessage(
+				{ customType: "chains", content: `Usage is back on ${resume.account}; carrying on`, display: true },
+				{ triggerTurn: true },
+			);
+		} catch (error) {
+			reportOnce(`chains: cannot send the timed resume for ${resume.account}: ${errorMessage(error)}`, resume.captured.mode);
+		}
+	};
+
+	const timer = setTimeout(fire, Math.min(Math.max(resume.resetsAt - Date.now(), 0), MAX_TIMER_MS));
+
+	timer.unref();
+	timers.set(sessionKey, { ...resume, timer });
+};
+
+/**
+ * Start the one resume timer for a session that stopped with every entry used up, for the
+ * earliest reset time among its Chain's accounts, and write its resume_timer_set line. The
+ * earliest account is the one the resume message names when the timer fires. At the settle
+ * that follows the stop, no timer starts when no account of the Chain carries a mark:
+ * nothing is known to come back. On the session_start re-derive instead, a Chain account
+ * with no mark counts as due now and wins over a marked account's later reset time: at the
+ * stop every account carried a mark, so a missing one means another pane answered on that
+ * account and cleared it, and waiting for the remaining marks — or, when every mark was
+ * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ */
+const scheduleResumeTimer = (
+	pi: ExtensionAPI,
+	resumes: ResumeState,
+	live: LiveChains,
+	ctx: ExtensionContext,
+	role: string,
+	missingMark: "due now" | "when marked",
+): void => {
+	refreshChainsIfChanged(live, ctx, role);
+
+	const entries = live.holders[role]?.entries;
+
+	if (!entries) {return;}
+
+	const marks = marksOf(readAccountsFile(ctx.mode));
+	const now = Date.now();
+	let earliest: { account: string; resetsAt: number; seat: RoutingSeat } | undefined;
+
+	for (const [entry, item] of entries.entries()) {
+		for (const [seat, account] of item.seats.entries()) {
+			const resetsAt = marks[account]?.resetsAt ?? (missingMark === "due now" ? now : undefined);
+
+			if (resetsAt !== undefined && (earliest === undefined || resetsAt < earliest.resetsAt)) {
+				earliest = { account, resetsAt, seat: routingSeatOf(entries, { entry, seat }) };
+			}
+		}
+	}
+
+	if (earliest === undefined) {return;}
+
+	const sessionKey = sessionKeyOf(ctx);
+	const captured = capturedOf(ctx);
+
+	clearResumeTimer(resumes.timers, sessionKey);
+	armResumeTimer(pi, resumes.timers, sessionKey, { role, account: earliest.account, resetsAt: earliest.resetsAt, seat: earliest.seat, ctx, captured });
+	logRoutingEvent({ event: "resume_timer_set", role, ...captured, from: null, to: earliest.seat, resetsAt: earliest.resetsAt });
+};
+
+const usageStopRoleOf = (ctx: ExtensionContext, live: LiveChains): string | undefined => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain" || !live.holders[model.id]) {return undefined;}
+
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
+
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		// Only the branch's last assistant message can be the stop: anything answered after
+		// it — including an aborted answer — means the session is not stopped for usage now.
+		return entry.message.stopReason === "error" && isUsedUpStop(entry.message.errorMessage, model.id) ? model.id : undefined;
+	}
+
+	return undefined;
+};
+
+/**
+ * At session start, arm the timed resume again when this session stopped for usage in an
+ * earlier life: its branch's last assistant message is the route's used-up error and its
+ * model is still that Chain role. The timer comes from the shared file's marks, as at the
+ * stop — except that a Chain account whose mark another pane has since cleared counts as
+ * due now, so the resume fires at once on that account rather than waiting for a mark
+ * that is still out or never firing when none remain — and writing its resume_timer_set
+ * line is the only trace; nothing is sent until it fires. A fresh session has no such
+ * message, so it arms nothing.
+ */
+const onSessionStart = (
+	_event: SessionStartEvent,
+	ctx: ExtensionContext,
+	pi: ExtensionAPI,
+	live: LiveChains,
+	resumes: ResumeState,
+): void => {
+	const role = usageStopRoleOf(ctx, live);
+
+	if (role) {scheduleResumeTimer(pi, resumes, live, ctx, role, "due now");}
+};
+
 /**
  * When a turn ends and the session has settled idle, compact for a planned move while the answering
  * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
@@ -2122,11 +2372,23 @@ const preparePlannedMove = async (
  * is asked only once per move.
  */
 const onAgentSettled = async (
-	_event: AgentSettledEvent,
+	event: AgentSettledEvent,
 	ctx: ExtensionContext,
 	live: LiveChains,
 	pending: PendingPlannedMoves,
+	pi: ExtensionAPI,
+	resumes: ResumeState,
 ): Promise<void> => {
+	const sessionKey = sessionKeyOf(ctx);
+	const pendingStop = resumes.stops.get(sessionKey);
+
+	resumes.stops.delete(sessionKey);
+
+	// A run that ended because every entry was used up arms its one resume timer here, at the
+	// settle, unless the person aborted it: an aborted settle, or one no used-up stop preceded,
+	// sets no timer.
+	if (pendingStop && !event.aborted) {scheduleResumeTimer(pi, resumes, live, ctx, pendingStop.role, "when marked");}
+
 	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	if (prepared?.compacted) {
@@ -2138,6 +2400,30 @@ const onAgentSettled = async (
 };
 
 /**
+ * When pi selects a new model — the /model command, model cycling, or a restore — cancel
+ * this session's pending resume timer unless the model selected is still the Chain role
+ * the timer waits for. pi shows these commands as model_select, never as input, so input
+ * alone cannot cancel for them.
+ */
+const onModelSelect = (
+	event: ModelSelectEvent,
+	ctx: ExtensionContext,
+	resumes: ResumeState,
+): void => {
+	const sessionKey = sessionKeyOf(ctx);
+	const pending = resumes.timers.get(sessionKey);
+
+	if (!pending) {return;}
+
+	// Re-selecting this same Chain role keeps its timer; any other model — a direct model
+	// picked with /model, a cycled-to model, another role — means the person has taken the
+	// pane elsewhere, so the pending resume is cancelled, as a typed message cancels it.
+	if (event.model.provider === "chain" && event.model.id === pending.role) {return;}
+
+	clearResumeTimer(resumes.timers, sessionKey);
+};
+
+/**
  * At a new message from the person, when the session was idle on a login past its threshold — the
  * mark set by another session's reading, so no settled moment of this session's followed it —
  * compact through pi first and wait for it, so the add-on's warm-cache compaction on the login that
@@ -2145,14 +2431,20 @@ const onAgentSettled = async (
  * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
  * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
  * is streaming is left alone: compacting then would abort the running turn, and the request routes
- * past the planned login by the router's own rules.
+ * past the planned login by the router's own rules. Anything the person types also cancels
+ * a pending resume timer, in onInput below, before any planned move is prepared.
  */
 const onInput = async (
-	_event: InputEvent,
+	event: InputEvent,
 	ctx: ExtensionContext,
 	live: LiveChains,
 	pending: PendingPlannedMoves,
+	resumes: ResumeState,
 ): Promise<InputEventResult | undefined> => {
+	// Anything the person types — in the TUI, or as an RPC prompt — cancels a pending resume
+	// timer: the person has taken the pane back, and their message starts its own run.
+	if (event.source === "interactive" || event.source === "rpc") {clearResumeTimerFor(resumes, ctx);}
+
 	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	return prepared ? { action: "continue" } : undefined;
@@ -2224,7 +2516,9 @@ const onBeforeAgentStart = (
 
 /**
  * Mark an account whose final error says it ran out, then ask pi for one more request so
- * the next seat or the next entry answers. The models are already registered; this handler
+ * the next seat or the next entry answers. When the final error is the route's own used-up
+ * error, every entry was used up, so the handler only records the stop for the timed resume
+ * its settle arms. The models are already registered; this handler
  * only reads ctx and files, never pi.*. Its notice reaches a TUI session as the
  * display:true chat message below, so it stays off stderr there: in the alternate
  * screen a mid-session stderr write lands where the cursor is, over the input box,
@@ -2236,6 +2530,7 @@ const onBeforeSettle = (
 	event: AgentBeforeSettleEvent,
 	ctx: ExtensionContext,
 	holders: ChainsHolders,
+	resumes: ResumeState,
 ): AgentBeforeSettleEventResult | undefined => {
 	if (event.outcome !== "error") {return undefined;}
 
@@ -2250,6 +2545,15 @@ const onBeforeSettle = (
 	const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
 
 	if (!last || last.role !== "assistant" || last.stopReason !== "error" || !last.errorMessage) {return undefined;}
+
+	// The route threw its used-up error because every entry was used up: no seat answered this
+	// message, so there is no seat to mark or fall from. Record the stop for the settle, which
+	// arms the resume timer unless the person aborted the run, and let the turn end here.
+	if (isUsedUpStop(last.errorMessage, model.id)) {
+		resumes.stops.set(sessionKeyOf(ctx), { role: model.id });
+
+		return undefined;
+	}
 
 	const seat = seatRefOf(entries, last);
 
@@ -2306,21 +2610,31 @@ export default function chains(pi: ExtensionAPI): void {
 	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path) };
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
+	const resumes: ResumeState = { timers: new Map(), stops: new Map() };
 
 	for (const [role, holder] of Object.entries(holders)) {register(pi, live, role, holder, lastRouted);}
 
 	for (const error of errors) {console.error(error);}
 
+	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
 	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, holders));
-	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders));
+	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
-	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves));
-	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, live, pendingMoves));
+	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves, resumes));
+	// The person typing a command pi never shows as input cancels a pending resume timer
+	// too: a model switch (above), a shell command typed with !, and a thinking-level
+	// change (the /think command, or cycling levels) all mean the pane is theirs again.
+	pi.on("model_select", (event, ctx) => onModelSelect(event, ctx, resumes));
+	pi.on("user_bash", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
+	pi.on("thinking_level_select", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
+	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, live, pendingMoves, pi, resumes));
 	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, live, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+		resumes.stops.delete(sessionKey);
+		clearResumeTimer(resumes.timers, sessionKey);
 		// Abort this session's usage fetches still in flight: a print-mode run ends here, and a fetch that
 		// outlived its session would hold the process open until its timeout (and then apply its
 		// reading through a stale ctx). Aborted, its reading is dropped and the run exits at once.

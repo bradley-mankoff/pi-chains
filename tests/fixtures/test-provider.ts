@@ -49,6 +49,11 @@
  * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
  * the session is still active, which print mode would otherwise exit past.
  *
+ * CHAINS_TEST_BEFORE_SETTLE_DELAY_MS is how long this provider's agent_before_settle handler waits
+ * when the turn's last assistant message is the Chains route's used-up error: a test can send an
+ * abort during that wait, while the run is at its settle boundary with every entry marked used up,
+ * as a person pressing Escape at that moment would.
+ *
  * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
  * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
  * answer a rolling 5-hour reading without the extension spending a real request on the service:
@@ -287,6 +292,18 @@ const headersFor = (requested: Model<Api>, attempt: number): Record<string, stri
 };
 
 export default function testProvider(pi: ExtensionAPI): void {
+	// Wait at the settle boundary while a turn ends on the Chains route's used-up error, when a
+	// test names the wait, so the test can abort the run during that wait, as a person pressing
+	// Escape at that moment would.
+	pi.on("agent_before_settle", async (event) => {
+		const delayMs = testSettingNumber("CHAINS_TEST_BEFORE_SETTLE_DELAY_MS");
+		const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
+
+		if (delayMs > 0 && last?.role === "assistant" && last.errorMessage?.includes("is used up")) {
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		}
+	});
+
 	// At each new message, remove the named login's planned mark from the shared file, as another
 	// session's lower reading or the passing of the reset would while this session sits idle. The
 	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
@@ -304,6 +321,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 				model: requested.id,
 				reasoning: options?.reasoning ?? null,
 				accounts: sharedAccounts(),
+				arrivedAt: Date.now(),
 			})}\n`,
 		);
 		const key = `${requested.provider}/${requested.id}`;

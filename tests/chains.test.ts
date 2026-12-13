@@ -59,8 +59,8 @@ type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Recor
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
 
-/** The marks each request found in the shared file when it arrived, as the provider logged them. */
-type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks };
+/** The marks each request found in the shared file when it arrived, as the provider logged them, and when it arrived in epoch milliseconds. */
+type Request = { provider: string; model: string; reasoning: string | null; accounts: SharedMarks; arrivedAt?: number };
 
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
@@ -256,6 +256,10 @@ type Options = {
 	cacheRead?: number;
 	/** How long, in milliseconds, the probe tool waits when it runs. */
 	probeDelayMs?: number;
+	/** How long the test provider's settle-boundary handler waits on a used-up stop, so a test can abort the run there. */
+	beforeSettleDelayMs?: number;
+	/** Resume this session file instead of starting a new session, as pi --session does. */
+	sessionFile?: string;
 	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
 	openCodeGoUsage?: JsonValue;
 	/** Stand in for an OpenCode Go usage service that never answers, for a test that a session never waits on it. */
@@ -286,6 +290,8 @@ type Workspace = {
 	cacheRead?: number;
 	/** How long the probe tool waits, when a test sets one. */
 	probeDelayMs?: number;
+	/** How long the test provider waits at a used-up settle boundary, when a test sets one. */
+	beforeSettleDelayMs?: number;
 	/** OpenCode Go's usage-service payload file, when a test sets one. */
 	openCodeGoUsage?: string;
 	/** Whether the usage service never answers, when a test sets one. */
@@ -386,6 +392,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		inputClearsPlannedAccount: options.inputClearsPlannedAccount,
 		cacheRead: options.cacheRead,
 		probeDelayMs: options.probeDelayMs,
+		beforeSettleDelayMs: options.beforeSettleDelayMs,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 	};
@@ -488,6 +495,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (workspace.probeDelayMs !== undefined) {env.CHAINS_TEST_PROBE_DELAY_MS = String(workspace.probeDelayMs);}
 	else {delete env.CHAINS_TEST_PROBE_DELAY_MS;}
 
+	if (workspace.beforeSettleDelayMs !== undefined) {env.CHAINS_TEST_BEFORE_SETTLE_DELAY_MS = String(workspace.beforeSettleDelayMs);}
+	else {delete env.CHAINS_TEST_BEFORE_SETTLE_DELAY_MS;}
+
 	if (workspace.openCodeGoUsage !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE = workspace.openCodeGoUsage;}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE;}
 
@@ -587,6 +597,13 @@ const runPiTogetherIn = (
 		}),
 	);
 
+/** Wait the given number of milliseconds, for a test that lets a reset time pass while a session sits idle. */
+const sleep = async (ms: number): Promise<void> => {
+	await new Promise((resolve) => {
+		setTimeout(resolve, ms);
+	});
+};
+
 /**
  * Run one pi session in RPC mode through a sequence of prompts in a single process, running
  * each step's `after` once that prompt's run has settled and before the next prompt is sent.
@@ -595,10 +612,16 @@ const runPiTogetherIn = (
  */
 const runPiRpcIn = async (
 	workspace: Workspace,
-	steps: Array<{ prompt: string; after?: () => void } | { compact: true; after?: () => void }>,
+	steps: Array<
+		| { prompt: string; after?: () => void | Promise<void>; abortAfterMs?: number }
+		| { compact: true; after?: () => void | Promise<void> }
+		| { waitForSettled: number; timeoutMs?: number; after?: () => void | Promise<void> }
+		| { waitMs: number; after?: () => void | Promise<void> }
+		| { setModel: { provider: string; modelId: string }; after?: () => void | Promise<void> }
+	>,
 	options: Options = {},
 ): Promise<PiOutput> => {
-	const launch = launchPiIn(workspace, ["--mode", "rpc", "--model", "chain/work"], options);
+	const launch = launchPiIn(workspace, options.sessionFile ? ["--mode", "rpc", "--session", options.sessionFile, "--model", "chain/work"] : ["--mode", "rpc", "--model", "chain/work"], options);
 	const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
 
 	let buffered = "";
@@ -637,8 +660,8 @@ const runPiRpcIn = async (
 		child.on("close", (status) => resolve(status));
 	});
 
-	const waitFor = async (description: string, reached: () => boolean): Promise<void> => {
-		const deadline = Date.now() + 60_000;
+	const waitFor = async (description: string, reached: () => boolean, timeoutMs = 60_000): Promise<void> => {
+		const deadline = Date.now() + timeoutMs;
 
 		while (!reached()) {
 			if (Date.now() > deadline) {
@@ -646,25 +669,41 @@ const runPiRpcIn = async (
 				throw new Error(`the RPC session never ${description}; stderr ended: ${stderr.slice(-500)}`);
 			}
 
-			await new Promise((resolve) => {
-				setTimeout(resolve, 20);
-			});
+			await sleep(20);
 		}
 	};
 
 	let prompts = 0;
 
-	for (const [index, step] of steps.entries()) {
-		if ("compact" in step) {
-			child.stdin.write(`${JSON.stringify({ id: `compact-${index}`, type: "compact" })}\n`);
-			await waitFor(`answered compact-${index}`, () => records.some((record) => record.id === `compact-${index}`));
-		} else {
-			child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
-			prompts++;
-			await waitFor(`settled after prompt ${prompts}`, () => settled >= prompts);
-		}
+	try {
+		for (const [index, step] of steps.entries()) {
+			if ("waitMs" in step) {
+				await sleep(step.waitMs);
+			} else if ("setModel" in step) {
+				child.stdin.write(`${JSON.stringify({ id: `set-model-${index}`, type: "set_model", provider: step.setModel.provider, modelId: step.setModel.modelId })}\n`);
+				await waitFor(`answered set-model-${index}`, () => records.some((record) => record.id === `set-model-${index}`));
+			} else if ("waitForSettled" in step) {
+				await waitFor(`settled ${step.waitForSettled} times`, () => settled >= step.waitForSettled, step.timeoutMs);
+			} else if ("compact" in step) {
+				child.stdin.write(`${JSON.stringify({ id: `compact-${index}`, type: "compact" })}\n`);
+				await waitFor(`answered compact-${index}`, () => records.some((record) => record.id === `compact-${index}`));
+			} else {
+				child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
+				prompts++;
 
-		step.after?.();
+				if (step.abortAfterMs !== undefined) {
+					await sleep(step.abortAfterMs);
+					child.stdin.write(`${JSON.stringify({ type: "abort" })}\n`);
+				}
+
+				await waitFor(`settled after prompt ${prompts}`, () => settled >= prompts);
+			}
+
+			await step.after?.();
+		}
+	} catch (error) {
+		child.kill("SIGKILL");
+		throw error;
 	}
 
 	child.stdin.end();
@@ -1510,6 +1549,302 @@ test("when every account in a Chain is used up, the session stops with an error 
 	}
 
 	assert.doesNotMatch(run.stdout, /answered by/);
+});
+
+test("a pane stopped with every entry used up carries on by itself at the earliest reset time, with nothing typed", async () => {
+	const resetA = new Date(Date.now() + 6000).toISOString();
+	const resetB = new Date(Date.now() + 12_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetB },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitForSettled: 2, timeoutMs: 20_000 }]);
+
+		assertReached(run, [["codex-a", "terra", "high"]]);
+
+		const request = run.requests[0];
+		assert.ok(request.arrivedAt !== undefined && request.arrivedAt >= Date.parse(resetA) - 500, `the only request reached the provider before codex-a's reset time: ${JSON.stringify(request)}`);
+		assert.ok(JSON.stringify(run.session).includes("Usage is back on codex-a; carrying on"), JSON.stringify(run.session));
+
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		const fired = lines.filter((line) => line.event === "resume_fired");
+		assert.equal(timerSets.length, 1, JSON.stringify(lines));
+		assert.equal(timerSets[0].to?.account, "codex-a");
+		assert.equal(timerSets[0].resetsAt, resetA);
+		assert.equal(fired.length, 1, JSON.stringify(lines));
+		assert.equal(fired[0].to?.account, "codex-a");
+		assert.ok(Date.parse(fired[0].time) >= Date.parse(resetA) - 500, JSON.stringify(fired[0]));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a resume try that runs out again sets a new timer, twenty minutes out when the new message names no reset time", async () => {
+	const before = Date.now();
+	const resetA = new Date(before + 4000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetA },
+		failures: {
+			"codex-a/terra": { message: limitFor("codex-a").message, times: 1 },
+			"codex-b/terra": { message: limitFor("codex-b").message, times: 1 },
+		},
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ waitForSettled: 2, timeoutMs: 20_000 },
+			{ waitMs: 2000 },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "max"],
+		]);
+
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.equal(timerSets.length, 2, JSON.stringify(lines));
+		assert.equal(timerSets[0].to?.account, "codex-a");
+		assert.equal(timerSets[0].resetsAt, resetA);
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 1, JSON.stringify(lines));
+
+		const secondReset = Date.parse(timerSets[1].resetsAt ?? "");
+		assert.ok(secondReset >= before + 20 * 60_000 - 10_000 && secondReset <= Date.now() + 20 * 60_000 + 10_000, JSON.stringify(timerSets[1]));
+		assert.equal(timerSets[1].resetsAt, run.accounts["codex-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("typing anything cancels a pending resume timer", async () => {
+	const resetA = new Date(Date.now() + 6000).toISOString();
+	const resetB = new Date(Date.now() + 9000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetB },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello", after: () => writeAccounts(accountsPath(workspace), {}) },
+			{ prompt: "say hello again" },
+			{ waitMs: 7000 },
+		]);
+
+		assertReached(run, [["codex-a", "terra", "high"]]);
+
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 1, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("switching to a direct model with /model cancels a pending resume timer, and no turn starts on that model when the reset time passes", async () => {
+	const resetA = new Date(Date.now() + 6000).toISOString();
+	const resetB = new Date(Date.now() + 9000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetB },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ setModel: { provider: "codex-b", modelId: "terra" } },
+			{ waitMs: 7000 },
+		]);
+
+		assertReached(run, []);
+
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 1, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a run the person aborted at its used-up stop sets no resume timer, though every entry carries a mark", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		failures: {
+			"codex-a/terra": { message: limitFor("codex-a").message, times: 1 },
+			"codex-b/terra": { message: limitFor("codex-b").message, times: 1 },
+		},
+		beforeSettleDelayMs: 4000,
+	});
+
+	try {
+		// Both entries fail with their limit message and are marked; the route then throws its
+		// used-up error for every entry. The abort lands while the run sits at that settle
+		// boundary (the test provider waits there), so the stop is recorded and the settle is
+		// aborted: the abort guard alone decides whether a timer is armed from the marks.
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello", abortAfterMs: 2500 }]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.accounts).sort(), ["codex-a", "codex-b"], JSON.stringify(run.accounts));
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "resume_timer_set").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane that stopped for usage in an earlier process carries on by itself when a fresh process resumes its session", async () => {
+	const resetA = new Date(Date.now() + 9000).toISOString();
+	const resetB = new Date(Date.now() + 12_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetB },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [{ prompt: "say hello" }]);
+		assertReached(first, []);
+
+		const session = firstSessionFile(workspace);
+		const second = await runPiRpcIn(workspace, [{ waitForSettled: 1, timeoutMs: 25_000 }], { sessionFile: session });
+
+		assertReached(second, [["codex-a", "terra", "high"]]);
+
+		const request = second.requests[0];
+		assert.ok(request.arrivedAt !== undefined && request.arrivedAt >= Date.parse(resetA) - 500, `the resume request reached the provider before codex-a's reset time: ${JSON.stringify(request)}`);
+		assert.ok(readFileSync(session, "utf8").includes("Usage is back on codex-a; carrying on"), readFileSync(session, "utf8"));
+
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 2, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 1, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane restarted after one account's mark was cleared elsewhere carries on at once on that account, ahead of a marked account", async () => {
+	const resetB = new Date(Date.now() + 90_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": new Date(Date.now() + 60_000).toISOString(), "codex-b": resetB },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [{ prompt: "say hello" }]);
+		assertReached(first, []);
+
+		const session = firstSessionFile(workspace);
+
+		// Another pane answered on codex-a and cleared its mark while this pane was stopped, so
+		// codex-a has usage now even though codex-b is still marked an hour's window out.
+		writeAccounts(accountsPath(workspace), { "codex-b": resetB });
+
+		const restartedAt = Date.now();
+		const second = await runPiRpcIn(workspace, [{ waitForSettled: 1, timeoutMs: 25_000 }], { sessionFile: session });
+
+		assertReached(second, [["codex-a", "terra", "high"]]);
+
+		const request = second.requests[0];
+		assert.ok(request.arrivedAt !== undefined && request.arrivedAt >= restartedAt - 500 && request.arrivedAt < Date.parse(resetB) - 60_000, `the resume request did not reach the provider at once on the cleared account: ${JSON.stringify(request)}`);
+		assert.ok(readFileSync(session, "utf8").includes("Usage is back on codex-a; carrying on"), readFileSync(session, "utf8"));
+
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		const fired = lines.filter((line) => line.event === "resume_fired");
+		assert.equal(timerSets.length, 2, JSON.stringify(lines));
+		assert.equal(timerSets[1].to?.account, "codex-a");
+		assert.ok(Date.parse(timerSets[1].resetsAt ?? "") >= restartedAt - 500 && Date.parse(timerSets[1].resetsAt ?? "") < Date.parse(resetB) - 60_000, JSON.stringify(timerSets[1]));
+		assert.equal(fired.length, 1, JSON.stringify(lines));
+		assert.equal(fired[0].to?.account, "codex-a");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane restarted after every account's mark was cleared elsewhere carries on at once on the first account", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": new Date(Date.now() + 60_000).toISOString(), "codex-b": new Date(Date.now() + 90_000).toISOString() },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [{ prompt: "say hello" }]);
+		assertReached(first, []);
+
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), {});
+
+		const restartedAt = Date.now();
+		const second = await runPiRpcIn(workspace, [{ waitForSettled: 1, timeoutMs: 25_000 }], { sessionFile: session });
+
+		assertReached(second, [["codex-a", "terra", "high"]]);
+
+		const request = second.requests[0];
+		assert.ok(request.arrivedAt !== undefined && request.arrivedAt >= restartedAt - 500, `the resume request did not reach the provider at once: ${JSON.stringify(request)}`);
+		assert.ok(readFileSync(session, "utf8").includes("Usage is back on codex-a; carrying on"), readFileSync(session, "utf8"));
+
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 2, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 1, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired")[0].to?.account, "codex-a");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("an error that is not a usage limit keeps pi's normal retry and marks no account", () => {
