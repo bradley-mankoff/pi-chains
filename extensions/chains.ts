@@ -50,10 +50,16 @@
  * request is sent while waiting. A run the person aborted with Escape sets no timer, and
  * anything the person types cancels a pending one: a typed message or shell command, a
  * model switch (the /model command and model cycling included, which pi shows this
- * extension as model_select, never as input) and a thinking-level change each clear it,
- * and at fire time the timer also reads the session's model and sends nothing when it is
- * no longer chain/<role>, so a command this extension cannot observe cannot leave an
- * unrequested turn on a model the person switched to. Sending from the timer's own callback,
+ * extension as model_select, never as input) and a thinking-level change each clear it.
+ * A turn that answers on the pane clears it too, at turn_end: a custom-message turn such
+ * as a Notice may start while the timer waits (after another pane cleared the marks, say)
+ * and answer, and then the pane is no longer stopped for usage, so no stale timer is left
+ * waiting to fire days later behind a weekly reset. And at fire time the timer sends
+ * nothing unless the session is still stopped for usage — its branch's last assistant
+ * message is still this role's used-up error, which also means its model is still
+ * chain/<role> — so a turn this extension cannot cancel for, or a command it cannot
+ * observe, cannot leave an unrequested resume turn behind it; the timer then ends quietly,
+ * with no resume_fired line. Sending from the timer's own callback,
  * outside any session handler, is the one place pi-chains calls pi.* after registration:
  * the session handlers only record the stop and arm the timer. The stop itself needs no
  * record of its own: it already is the branch's last assistant message, so when a session
@@ -1749,7 +1755,7 @@ const applyFiveHourReading = (
 /**
  * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
  * A successful answer on its own never touches a planned mark: those clear used-up marks
- * (clearAnsweringMark), and a login past its threshold answered successfully by definition.
+ * (onTurnEnd), and a login past its threshold answered successfully by definition.
  *
  * An OpenCode Go login — known by its models' base URL — starts a usage-service fetch beside
  * the answer and returns at once: pi awaits this handler before the answer streams, so awaiting
@@ -1845,15 +1851,26 @@ const onProviderResponse = (
 };
 
 /**
- * An assistant message that finished without an error proves its account has usage, so a mark on the
- * account that answered is out of date: it was the retry that just answered, and the mark goes. This runs
- * at the end of each message's turn, not when the session settles: a turn with a tool call sends its next
- * request to the same account once the tool has run, and that request must already see the account as having
- * usage. A message that failed or was aborted clears nothing. A planned mark is left alone: the
- * reading that wanted it marked may have arrived with this very answer, and only a later reading
+ * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
+ * account that answered goes. An assistant message that finished without an error proves its account has
+ * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
+ * the mark goes. This runs at the end of each message's turn, not when the session settles: a turn with a
+ * tool call sends its next request to the same account once the tool has run, and that request must already
+ * see the account as having usage. A message that failed or was aborted clears nothing, and neither ends a
+ * pending timed resume; a message that answered ends it, whatever model answered it. A planned mark is
+ * left alone: the reading that wanted it marked may have arrived with this very answer, and only a later reading
  * below the threshold or the reset time passing clears it.
  */
-const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHolders, resumes: ResumeState): void => {
+	const { message } = event;
+	const answered = message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+
+	// A turn that answered ends any pending timed resume, on whatever model it answered: the
+	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
+	// a timer waits, without ever passing an input handler that would have cancelled it, and
+	// leaving that timer would fire an unrequested resume turn at the reset time.
+	if (answered) {clearResumeTimerFor(resumes, ctx);}
+
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return;}
@@ -1862,9 +1879,7 @@ const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, holders:
 
 	if (!entries) {return;}
 
-	const { message } = event;
-
-	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {return;}
+	if (!answered) {return;}
 
 	const seat = seatRefOf(entries, message);
 
@@ -2193,6 +2208,34 @@ const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
 /** Whether an assistant error message is the route's used-up stop for this role: every entry used up, so the run ended there. */
 const isUsedUpStop = (errorMessage: string | undefined, role: string): boolean => errorMessage?.startsWith(`chain/${role} is used up`) ?? false;
 
+/**
+ * The role this session is stopped for usage on, when it is: its model is still that Chain
+ * role and its branch's last assistant message is the route's used-up error for the role.
+ * Anything answered after that error — a successful answer, an aborted one — means the
+ * session is not stopped for usage now, and the role it names is none.
+ */
+const usageStopRoleOf = (ctx: ExtensionContext, live: LiveChains): string | undefined => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain" || !live.holders[model.id]) {return undefined;}
+
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
+
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		// Only the branch's last assistant message can be the stop: anything answered after
+		// it — including an aborted answer — means the session is not stopped for usage now.
+		return entry.message.stopReason === "error" && isUsedUpStop(entry.message.errorMessage, model.id) ? model.id : undefined;
+	}
+
+	return undefined;
+};
+
 /** Clear one pane's pending resume timer, when it has one. */
 const clearResumeTimer = (timers: ResumeTimers, sessionKey: string): void => {
 	const pending = timers.get(sessionKey);
@@ -2214,14 +2257,17 @@ const clearResumeTimerFor = (resumes: ResumeState, ctx: ExtensionContext): void 
  * session_shutdown, so a print-mode run exits at once either way. A reset further out than
  * one timer accepts re-arms itself when the first firing finds the time has not come yet.
  * Firing while the session is not idle, or through a stale ctx, sends nothing: the session
- * is running or gone, and a run of its own that runs out again arms the next timer.
+ * is running or gone, and a run of its own that runs out again arms the next timer. Firing
+ * also sends nothing unless the session is still stopped for usage on this role: a turn
+ * that answered after the stop — a Notice turn, say — or a switch off this Chain means
+ * the resume would be work nobody asked for, so the timer ends quietly, no line written.
  */
-const armResumeTimer = (pi: ExtensionAPI, timers: ResumeTimers, sessionKey: string, resume: Omit<ResumeTimer, "timer">): void => {
+const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers, sessionKey: string, resume: Omit<ResumeTimer, "timer">): void => {
 	const fire = (): void => {
 		if (timers.get(sessionKey)?.resetsAt !== resume.resetsAt) {return;}
 
 		if (Date.now() < resume.resetsAt) {
-			armResumeTimer(pi, timers, sessionKey, resume);
+			armResumeTimer(pi, live, timers, sessionKey, resume);
 
 			return;
 		}
@@ -2238,19 +2284,19 @@ const armResumeTimer = (pi: ExtensionAPI, timers: ResumeTimers, sessionKey: stri
 
 		if (!idle) {return;}
 
-		// The person may have switched the session off this Chain by a command no handler
-		// here saw (a built-in or extension command emits no input): a resume turn on that
-		// model would be work nobody asked for, labelled for the Chain's account, so a
-		// session no longer on chain/<role> gets no turn and no resume_fired line.
-		let model: ExtensionContext["model"];
+		// Still stopped for usage on this role means the branch's last assistant message is
+		// still the used-up error and the model is still chain/<role>. Anything else — a
+		// turn that answered after the stop, a command no handler here saw switching the
+		// session off this Chain — gets no turn and no resume_fired line.
+		let stoppedRole: string | undefined;
 
 		try {
-			model = resume.ctx.model;
+			stoppedRole = usageStopRoleOf(resume.ctx, live);
 		} catch {
 			return;
 		}
 
-		if (!model || model.provider !== "chain" || model.id !== resume.role) {return;}
+		if (stoppedRole !== resume.role) {return;}
 
 		logRoutingEvent({ event: "resume_fired", role: resume.role, mode: resume.captured.mode, session: resume.captured.session, from: null, to: resume.seat, resetsAt: resume.resetsAt });
 
@@ -2315,30 +2361,8 @@ const scheduleResumeTimer = (
 	const captured = capturedOf(ctx);
 
 	clearResumeTimer(resumes.timers, sessionKey);
-	armResumeTimer(pi, resumes.timers, sessionKey, { role, account: earliest.account, resetsAt: earliest.resetsAt, seat: earliest.seat, ctx, captured });
+	armResumeTimer(pi, live, resumes.timers, sessionKey, { role, account: earliest.account, resetsAt: earliest.resetsAt, seat: earliest.seat, ctx, captured });
 	logRoutingEvent({ event: "resume_timer_set", role, ...captured, from: null, to: earliest.seat, resetsAt: earliest.resetsAt });
-};
-
-const usageStopRoleOf = (ctx: ExtensionContext, live: LiveChains): string | undefined => {
-	const model = ctx.model;
-
-	if (!model || model.provider !== "chain" || !live.holders[model.id]) {return undefined;}
-
-	const branch = branchOf(ctx);
-
-	if (!branch) {return undefined;}
-
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-
-		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
-
-		// Only the branch's last assistant message can be the stop: anything answered after
-		// it — including an aborted answer — means the session is not stopped for usage now.
-		return entry.message.stopReason === "error" && isUsedUpStop(entry.message.errorMessage, model.id) ? model.id : undefined;
-	}
-
-	return undefined;
 };
 
 /**
@@ -2617,7 +2641,7 @@ export default function chains(pi: ExtensionAPI): void {
 	for (const error of errors) {console.error(error);}
 
 	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
-	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, holders));
+	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
 	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves, resumes));

@@ -1633,6 +1633,43 @@ test("a resume try that runs out again sets a new timer, twenty minutes out when
 	}
 });
 
+test("a Notice turn that answers after a used-up stop leaves no stale resume timer to fire at the reset time", async () => {
+	const resetA = new Date(Date.now() + 6000).toISOString();
+	const resetB = new Date(Date.now() + 9000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": resetA, "codex-b": resetB },
+	});
+
+	try {
+		// The run stops with every entry used up, so a resume timer waits for codex-a's reset.
+		// Another pane then clears the marks, and a Notice — a custom message with triggerTurn,
+		// as the Factory sends one, not anything the person typed — starts a turn that answers.
+		// That answer means the pane is no longer stopped for usage, so when codex-a's reset time
+		// passes no resume turn follows: the Notice turn is the only request after the stop.
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello", after: () => writeAccounts(accountsPath(workspace), {}) },
+			{ prompt: "/notice" },
+			{ waitMs: 8000 },
+		], { notice: true });
+
+		assertReached(run, [["codex-a", "terra", "high"]]);
+
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 1, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("typing anything cancels a pending resume timer", async () => {
 	const resetA = new Date(Date.now() + 6000).toISOString();
 	const resetB = new Date(Date.now() + 9000).toISOString();
