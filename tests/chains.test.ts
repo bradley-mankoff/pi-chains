@@ -20,6 +20,7 @@ const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
+const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -288,6 +289,8 @@ type Options = {
 	recordStatus?: boolean;
 	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
 	tuiSettleMs?: number;
+	/** The "provider/model" the model-switch fixture's /pickmodel command picks by hand, as a person picking a model would. */
+	pickModel?: string;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -324,6 +327,8 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The model the /pickmodel command picks, when a test sets one. */
+	pickModel?: string;
 	/** The file the recording interface stub appends each published footer status to, when a test records them. */
 	statusLog?: string;
 	runs: number;
@@ -425,6 +430,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		payloadModel: options.payloadModel,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
+		pickModel: options.pickModel,
 	};
 
 	mkdirSync(agentDir, { recursive: true });
@@ -478,6 +484,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
+	}
+
+	if (workspace.pickModel) {
+		extensions.push("-e", modelSwitchExtension);
 	}
 
 	if (options.cachedCompaction) {
@@ -548,6 +558,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
+
+	if (workspace.pickModel !== undefined) {env.CHAINS_TEST_PICK_MODEL = workspace.pickModel;}
+	else {delete env.CHAINS_TEST_PICK_MODEL;}
 
 	if (workspace.statusLog !== undefined) {env.CHAINS_TEST_STATUS_LOG = workspace.statusLog;}
 	else {delete env.CHAINS_TEST_STATUS_LOG;}
@@ -4145,6 +4158,143 @@ test("one header reading both sets the footer status and writes the planned mark
 		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 95% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
 		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
 		assert.equal(run.plannedMarks["claude-bridge"].utilization, 95);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("switching to a hand-picked model changes the chains-usage text to its login at once, before any request", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		pickModel: "anthropic/opus",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked anthropic/opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.deepEqual(
+			statusRecordsOf(run, "chains-usage").map((record) => record.text),
+			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", "\u001b[90manthropic 5h usage unknown\u001b[0m"],
+		);
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane on a Chain role shows, before its first request, the login the next request will go to, skipping used-up and planned logins", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "claude-bridge": inAnHour() },
+		plannedAccounts: { "codex-a": { resetsAt: inAnHour(), utilization: 95 } },
+		recordStatus: true,
+		// Picking the Chain's own model by hand keeps the pane open on a notice the driver can wait
+		// for, without sending the request this test is about: the status under test is the one the
+		// pane published at session start, and this run sends no request at all.
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane on a seat-group entry shows, before its first request, the seat its turn names", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
+		// One session has already started on a seat, so the turn this pane would take names codex-b.
+		seatTurns: 1,
+		recordStatus: true,
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-b 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a request falls back to another seat, the chains-usage text names the login that answered", async () => {
+	const limit = limitFor("codex-a");
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		headers: { "codex-b/sol": codexWindow("primary", 42, 300, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[33mcodex-b 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a resumed pane climbs back to a higher entry, the chains-usage text names the login that answered", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		headers: { "codex-a/terra": codexWindow("primary", 42, 300, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const first = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		// The top entry has usage again, as when its used-up mark is removed between messages.
+		writeAccounts(accountsPath(workspace), {});
+		const priorRecords = statusRecordsOf(first, "chains-usage").length;
+		const second = await runPiTuiIn(workspace, ["--session", firstSessionFile(workspace), "--model", "chain/work"], "say again", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(second, [["codex-a", "terra", "high"]]);
+		assert.equal(statusRecordsOf(second, "chains-usage").slice(priorRecords)[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assert.equal(usageStatusOf(second), `\u001b[33mcodex-a 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("switching to a model pi-chains cannot map to a login clears the chains-usage text rather than showing a stale login", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		pickModel: "test/alpha",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked test/alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.deepEqual(
+			statusRecordsOf(run, "chains-usage").map((record) => record.text),
+			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", null],
+		);
+		assert.deepEqual(run.requests, []);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

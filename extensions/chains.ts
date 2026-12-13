@@ -110,19 +110,28 @@
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
  * exception is the footer status below, which says the login's usage is unknown.
  *
- * After each answer, the pane publishes one footer status under the key chains-usage: the
- * answering login's name, how much of its 5-hour window is spent in percent and when the
- * window resets ("claude-bridge 5h 42% · resets 19:30"), colored green, yellow, orange or red
- * by how full the window is, or "<login> 5h usage unknown" in gray when the login is known
- * but no reading for it is still ahead of its reset time. The planned move and the status read
- * the same per-login reading, recorded before either uses it, so they never disagree, and
- * publishing the status adds no provider request of its own: the numbers are the ones this
- * answer already carried (OpenCode Go's are the usage check this extension already makes).
- * When the reset time a status shows passes, the status turns to unknown until a new reading
- * arrives. Only a TUI session publishes — a session with no interface (print or RPC mode)
- * publishes nothing and is not failed by it — because chains draws no footer itself: pi shows
- * the status on its own third footer line, and a footer add-on can place the chains-usage key
- * wherever it likes.
+ * The pane publishes one footer status under the key chains-usage, describing whatever model
+ * the pane is using at that moment: the login's name, how much of its 5-hour window is spent
+ * in percent and when the window resets ("claude-bridge 5h 42% · resets 19:30"), colored
+ * green, yellow, orange or red by how full the window is, or "<login> 5h usage unknown" in
+ * gray when the login is known but no reading for it is still ahead of its reset time. The
+ * login follows the model in use: on a Chain role it is the login the latest routed request
+ * went to — a fallback's or a climb's answer included — and before the first request the
+ * login the Chain would send that request to, by the same choice the router makes for a new
+ * message from the person, skipping used-up and planned logins; it is set at session start
+ * and on a model switch, before any request goes out. For a model picked by hand the login
+ * is the model's provider, when pi-chains can map the model to a login: a Claude or Codex
+ * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
+ * reading covers it. A model pi-chains cannot map to a login, no model, and a Chain with no
+ * login that may take the next request clear the status rather than leave a stale login
+ * showing. The planned move and the status read the same per-login reading, recorded before
+ * either uses it, so they never disagree, and publishing the status adds no provider request
+ * of its own: the numbers are the ones an answer already carried (OpenCode Go's are the
+ * usage check this extension already makes). When the reset time a status shows passes, the
+ * status turns to unknown until a new reading arrives. Only a TUI session publishes — a
+ * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
+ * because chains draws no footer itself: pi shows the status on its own third footer line,
+ * and a footer add-on can place the chains-usage key wherever it likes.
  *
  * Beside it, the pane publishes a second footer status under the key chains-model: the whole
  * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role before
@@ -1240,10 +1249,14 @@ const fiveHourReadings = new Map<string, FiveHourReading>();
  * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
  * the captured ctx throws that stale-ctx error instead, which the publisher catches.
  */
-type UsageStatusPublisher = (text: string) => void;
+type UsageStatusPublisher = (text: string | undefined) => void;
 
-/** One session's footer status: the login its last answer came from, how to publish it, and the timer that turns a shown reset time to unknown when it passes. */
-type UsageStatus = { account: string; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
+/**
+ * One session's footer status: the login it currently describes (undefined when the model in
+ * use maps to no login, so publishing clears the status), how to publish it, and the timer
+ * that turns a shown reset time to unknown when it passes.
+ */
+type UsageStatus = { account: string | undefined; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
 
 /** Each session's footer status, by session id. */
 const usageStatuses = new Map<string, UsageStatus>();
@@ -1275,10 +1288,11 @@ const usageStatusText = (account: string, now: number): string => {
 };
 
 /**
- * Publish one session's footer status for the login its last answer came from, and re-arm the
- * timer that turns the text to unknown when the shown reset time passes. It never throws: a
- * publisher called through a stale ctx throws pi's stale-ctx error, and that becomes no
- * status, never a crashed answer or a crashed late reading.
+ * Publish one session's footer status for the login it currently describes, clearing the
+ * status when it describes none, and re-arm the timer that turns the text to unknown when
+ * the shown reset time passes. It never throws: a publisher called through a stale ctx
+ * throws pi's stale-ctx error, and that becomes no status, never a crashed answer or a
+ * crashed late reading.
  */
 const publishUsageStatus = (sessionKey: string): void => {
 	const status = usageStatuses.get(sessionKey);
@@ -1293,10 +1307,12 @@ const publishUsageStatus = (sessionKey: string): void => {
 	const now = Date.now();
 
 	try {
-		status.publisher(usageStatusText(status.account, now));
+		status.publisher(status.account === undefined ? undefined : usageStatusText(status.account, now));
 	} catch {
 		return;
 	}
+
+	if (status.account === undefined) {return;}
 
 	const reading = fiveHourReadings.get(status.account);
 
@@ -1312,7 +1328,7 @@ const publishUsageStatus = (sessionKey: string): void => {
 };
 
 /** Record which login a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
-const registerUsageStatusPublisher = (sessionKey: string, account: string, publisher: UsageStatusPublisher): void => {
+const registerUsageStatusPublisher = (sessionKey: string, account: string | undefined, publisher: UsageStatusPublisher): void => {
 	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
 };
 
@@ -1334,6 +1350,45 @@ const distinctSeats = (entries: Chain): number =>
 
 /** The seat a SeatRef names, in the words a routing line uses: its login and its model. */
 const routingSeatOf = (entries: Chain, at: SeatRef): RoutingSeat => ({ account: accountAt(entries, at), model: entries[at.entry].model });
+
+/**
+ * How to publish one session's usage status from a live ctx, captured while the ctx is live
+ * and publishing only in TUI mode: a session with no interface publishes no status, and a
+ * caller through a stale ctx sees publishUsageStatus swallow the stale-ctx error.
+ */
+const usageStatusPublisherOf = (ctx: ExtensionContext, captured: CapturedContext): UsageStatusPublisher => (text) => {
+	if (captured.mode !== "tui") {return;}
+
+	ctx.ui.setStatus(USAGE_STATUS_KEY, text);
+};
+
+/** Whether a seat is cooling after a failure with a non-usage error, until its cooldown ends. */
+const isCoolingSeat = (entries: Chain, at: SeatRef, now: number): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
+
+/** Whether a login is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
+const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
+	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
+
+/** One entry's seats in the order a session tries them from a starting seat: that seat first, then round the entry. */
+const seatsFrom = (entries: Chain, entry: number, from: number): Array<SeatRef> =>
+	entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
+
+/** The seat a session starts an entry on: its turn when the entry has several seats and a turn is known, else the first seat. */
+const startingSeatOf = (entries: Chain, entry: number, turn: number | undefined): number =>
+	entries[entry].seats.length === 1 || turn === undefined ? 0 : turn % entries[entry].seats.length;
+
+/**
+ * The first seat in one order that may take a request, in the router's tiers: a seat that may
+ * take it and is not cooling, then any seat that may take it, then a seat with usage that is
+ * not cooling, then any seat with usage. `mayTake` already excludes planned logins.
+ */
+const firstSeatInOrder = (
+	order: Array<SeatRef>,
+	mayTake: (at: SeatRef) => boolean,
+	hasUsage: (at: SeatRef) => boolean,
+	cooling: (at: SeatRef) => boolean,
+): SeatRef | undefined =>
+	order.find((at) => mayTake(at) && !cooling(at)) ?? order.find(mayTake) ?? order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
 
 /** The session a log line names, when the context names one. */
 const sessionIdOf = (ctx: ExtensionContext): string | null => {
@@ -1644,17 +1699,13 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			// mark on the same login takes precedence, so its retry probe is not held back by the
 			// planned one. When nothing else can take the request the planned login is used below,
 			// rather than failing. Staying inside a running turn is the one exception, below.
-			const plannedBlocked = (at: SeatRef): boolean => {
-				const account = accountAt(entries, at);
-
-				return isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
-			};
+			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, accountAt(entries, at), now);
 
 			/** Whether a seat may take this request without leaning on a planned mark. */
 			const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
 
 			// A seat that failed with a non-usage error is skipped until its cooldown ends, unless no other seat is left.
-			const cooling = (at: SeatRef): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
+			const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 			// The model that answered last, or the one a retry failed on. Staying on it keeps the
 			// prompt cache, and a retry on the session's first request keeps the seat it started on.
 			const last = (request.reason === "retry" ? request.failed?.model : undefined) ?? request.previous?.model;
@@ -1670,12 +1721,8 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 
 				turn ??= takeTurn(ctx.mode);
 
-				return turn % entries[entry].seats.length;
+				return startingSeatOf(entries, entry, turn);
 			};
-
-			// One entry's seats in the order a session tries them from a starting seat: that seat first, then round the entry.
-			const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
-				entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
 
 			// On any request but a pi retry, climb back to the highest entry above the one that
 			// answered last whose account may take the request: a message from the person, a
@@ -1705,7 +1752,7 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
 					if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
+					chosen = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
 				}
 
 				if (chosen !== undefined) {climbFrom = previous;}
@@ -1729,14 +1776,10 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 					const entry = (first + i) % entries.length;
 					const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
 
-					order.push(...seatsFrom(entry, from));
+					order.push(...seatsFrom(entries, entry, from));
 				}
 
-				chosen =
-					order.find((at) => mayTake(at) && !cooling(at)) ??
-					order.find(mayTake) ??
-					order.find((at) => hasUsage(at) && !cooling(at)) ??
-					order.find(hasUsage);
+				chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
 			}
 
 			if (chosen === undefined) {throw new Error(usedUpMessage(entries, marks));}
@@ -2034,11 +2077,7 @@ const onProviderResponse = (
 	// describes. The publisher is captured while the ctx is live and publishes only in TUI
 	// mode: a session with no interface (print or RPC) publishes no status, and an OpenCode Go
 	// reading applied after the handler returns publishes through the same captured publisher.
-	registerUsageStatusPublisher(sessionKey, routed.account, (text) => {
-		if (captured.mode !== "tui") {return;}
-
-		ctx.ui.setStatus(USAGE_STATUS_KEY, text);
-	});
+	registerUsageStatusPublisher(sessionKey, routed.account, usageStatusPublisherOf(ctx, captured));
 
 	// An OpenCode Go login is known by its models' base URL, and its reading comes only from its
 	// usage service on a successful answer, never from headers its models' APIs report.
@@ -2329,19 +2368,13 @@ const plannedDestination = (
 
 		if (!isAvailable(marks, account, now)) {return false;}
 
-		if (isPlanned(planned, account, now) && !isUsedUp(marks, account, now)) {return false;}
+		if (isPlannedBlocked(planned, marks, account, now)) {return false;}
 
-		return (failedUntil.get(seatKey(entries, at)) ?? 0) <= now;
+		return !isCoolingSeat(entries, at, now);
 	};
 
-	const startSeat = (entry: number): number =>
-		entries[entry].seats.length > 1 && turn !== undefined ? turn % entries[entry].seats.length : 0;
-
-	const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
-		entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
-
 	for (let entry = 0; entry < seat.entry; entry++) {
-		const climbed = seatsFrom(entry, startSeat(entry)).find(mayTake);
+		const climbed = seatsFrom(entries, entry, startingSeatOf(entries, entry, turn)).find(mayTake);
 
 		if (climbed !== undefined) {return climbed;}
 	}
@@ -2350,12 +2383,143 @@ const plannedDestination = (
 
 	for (let offset = 0; offset < entries.length; offset++) {
 		const entry = (seat.entry + offset) % entries.length;
-		const from = entry === seat.entry ? seat.seat + 1 : startSeat(entry);
+		const from = entry === seat.entry ? seat.seat + 1 : startingSeatOf(entries, entry, turn);
 
-		order.push(...seatsFrom(entry, from));
+		order.push(...seatsFrom(entries, entry, from));
 	}
 
 	return order.find(mayTake);
+};
+
+/**
+ * The login a hand-picked model runs on: its provider, when pi-chains can map the model to a
+ * login — a Claude or Codex API (the logins whose answers carry 5-hour readings), an OpenCode
+ * Go base URL (its logins are known by that URL, never by name), or Antigravity, whose usage
+ * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
+ * other model, so the status clears instead of naming a login pi-chains knows nothing about.
+ */
+const handPickedLoginOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
+	if (model.provider === "antigravity") {return model.provider;}
+
+	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API) {return model.provider;}
+
+	if ((model.baseUrl ?? "").startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
+
+	return undefined;
+};
+
+/**
+ * The seat turn the next session to reach a seat group would take, read from the shared file
+ * without taking it: the preview a fresh pane shows is the choice the router will make when
+ * the request goes out, and taking the turn early would spend it on a pane that may never
+ * send the request — the router still takes its own turn, and stores it on the branch, when
+ * it routes. A session that starts between this peek and that route takes the intervening
+ * turn instead, so the preview can name the other seat; the text corrects itself when the
+ * answer comes back from the login that actually answered.
+ */
+const peekSeatTurn = (mode: ExtensionMode | undefined): number => readTurn(readAccountsFile(mode).seatTurns) ?? 0;
+
+/**
+ * The login a Chain role's next request from the person would go to, by the same choice the
+ * router makes for such a request: climb to a higher entry that may take it, stay on the seat
+ * that answered last while its login may take it, then round the Chain in the router's order —
+ * a login with usage and no live planned mark first, then a planned login, then a used-up
+ * login that is due its retry, then any login with usage — skipping seats cooling after a
+ * failure while another may take the request. `previous` is the seat the branch's latest
+ * successful answer came from, when it is a seat of this Chain; `turn` is this session's
+ * stored seat turn, when it reached a seat group before. Undefined when no login may take
+ * the request, as when the router would throw its used-up error.
+ */
+const nextChainAccount = (
+	entries: Chain,
+	marks: Marks,
+	planned: PlannedMarks,
+	previous: SeatRef | undefined,
+	turn: number | undefined,
+	mode: ExtensionMode | undefined,
+): string | undefined => {
+	const now = Date.now();
+
+	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, accountAt(entries, at), now);
+
+	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, accountAt(entries, at), now);
+
+	const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
+
+	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
+
+	const resolvedTurn = turn ?? peekSeatTurn(mode);
+
+	const seatToStart = (entry: number): number => startingSeatOf(entries, entry, resolvedTurn);
+
+	if (previous) {
+		for (let entry = 0; entry < previous.entry; entry++) {
+			const climbed = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
+
+			if (climbed !== undefined) {return accountAt(entries, climbed);}
+		}
+
+		if (!cooling(previous) && mayTake(previous)) {return accountAt(entries, previous);}
+	}
+
+	const order: Array<SeatRef> = [];
+	const first = previous ? previous.entry : 0;
+
+	for (let i = 0; i < entries.length; i++) {
+		const entry = (first + i) % entries.length;
+		const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
+
+		order.push(...seatsFrom(entries, entry, from));
+	}
+
+	const chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
+
+	return chosen === undefined ? undefined : accountAt(entries, chosen);
+};
+
+/**
+ * Publish one session's chains-usage status for the model it is using now, at once and before
+ * any request: the hand-picked model's login, or for a Chain role the login its next request
+ * would go to (the seat its latest answer came from, climbed from as the router climbs).
+ * Clearing it when the model maps to no login. The publisher is captured from this live ctx
+ * and publishes only in TUI mode, so a reading applied later through the same publisher (an
+ * OpenCode Go fetch) still finds the session's current login. It never throws.
+ */
+const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, selectedModel?: ExtensionContext["model"]): void => {
+	let model = selectedModel;
+
+	if (model === undefined) {
+		try {
+			model = ctx.model;
+		} catch {
+			model = undefined;
+		}
+	}
+
+	const captured = capturedOf(ctx);
+	let account: string | undefined;
+
+	if (model?.provider === "chain") {
+		refreshChainsIfChanged(live, ctx, model.id);
+
+		const entries = live.holders[model.id]?.entries;
+
+		if (entries && entries.length > 0) {
+			const file = readAccountsFile(captured.mode);
+			const branch = branchOf(ctx);
+			const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
+			const previous = answered ? seatRefOf(entries, answered) : undefined;
+
+			account = nextChainAccount(entries, marksOf(file), plannedMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
+		}
+	} else if (model) {
+		account = handPickedLoginOf(model);
+	}
+
+	const sessionKey = captured.session ?? "";
+
+	registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, captured));
+	publishUsageStatus(sessionKey);
 };
 
 /** A planned move to leave a note for and log once, when the run the person's message starts begins. */
@@ -2761,8 +2925,11 @@ const onSessionStart = (
 	resumes: ResumeState,
 ): void => {
 	// The pane shows its model display from the start: the role alone before its first
-	// answer, or the latest answer's model and level on a resumed branch.
+	// answer, or the latest answer's model and level on a resumed branch. The usage text
+	// likewise describes the model in use from the start, before any request: a fresh
+	// Chain pane already names the login its first request will go to.
 	publishModelStatus(ctx);
+	publishCurrentUsageStatus(ctx, live);
 
 	const role = usageStopRoleOf(ctx, live);
 
@@ -2815,9 +2982,13 @@ const onModelSelect = (
 	event: ModelSelectEvent,
 	ctx: ExtensionContext,
 	resumes: ResumeState,
+	live: LiveChains,
 ): void => {
-	// The display follows the selection at once: a hand-picked model, or another role.
+	// The displays follow the selection at once: a hand-picked model, or another role.
+	// The usage text switches to the new model's login before any request goes out on
+	// it, and clears when the new model maps to no login.
 	publishModelStatus(ctx);
+	publishCurrentUsageStatus(ctx, live, event.model);
 
 	const sessionKey = sessionKeyOf(ctx);
 	const pending = resumes.timers.get(sessionKey);
@@ -3039,7 +3210,7 @@ export default function chains(pi: ExtensionAPI): void {
 	// The person typing a command pi never shows as input cancels a pending resume timer
 	// too: a model switch (above), a shell command typed with !, and a thinking-level
 	// change (the /think command, or cycling levels) all mean the pane is theirs again.
-	pi.on("model_select", (event, ctx) => onModelSelect(event, ctx, resumes));
+	pi.on("model_select", (event, ctx) => onModelSelect(event, ctx, resumes, live));
 	pi.on("user_bash", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
 	pi.on("thinking_level_select", (event, ctx) => {
 		clearResumeTimerFor(resumes, ctx);
