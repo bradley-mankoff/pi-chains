@@ -9,12 +9,20 @@
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
  *
- * A request goes to the first entry whose account has usage left. A new message from the person goes
- * back to the highest entry with usage, even when the session fell to a lower entry earlier: a cold
- * cache for one request costs less than running on the fallback model for the rest of a long session.
- * Any other request in the turn — a continuation after a tool result, a retry, or a direct request —
- * stays on the seat that answered last while its account has usage, so a session keeps its prompt cache
- * and never changes model mid-turn. An entry names one model on one account, "provider/model", or one
+ * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
+ * session goes back up to the highest entry above the seat that answered last that may take the
+ * request, even when it fell to a lower entry earlier: a message from the person, a continuation
+ * after a tool result, a turn a custom message started (as the Factory's Notices start a Manager's
+ * turns, with triggerTurn) and a direct request climb alike, so a pane driven by Notices climbs as
+ * well as one the person types into. A seat may take a person's message when its account has usage,
+ * when its used-up mark's reset time has passed, or when it is due its 15-minute retry probe; it may
+ * take any other request only when it has no used-up mark or its mark's reset time has passed, and
+ * it is neither blocked by a live planned mark nor cooling after a non-usage error, so a due probe
+ * alone does not draw a non-user climb — the probe still runs for requests that flow to it anyway,
+ * as a fresh or falling request does. The one exception is a pi retry of a request that just failed,
+ * which stays on the seat it failed on, so a transient error does not bounce between entries. The
+ * cost accepted is one cold-cache request per climb, which costs less than running on the fallback
+ * model for the rest of a long session. An entry names one model on one account, "provider/model", or one
  * model on a group of seats
  * (GLOSSARY.md, `Seat`), written with "seats": when a session's seat runs out it moves to
  * the same model on the next seat of the group, and only when every seat is used up does it
@@ -30,7 +38,44 @@
  * It then continues the session from agent_before_settle, so the next request goes to the next
  * seat or the next entry of the Chain; an expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
- * time.
+ * time. When a run ends that way — the route threw that used-up error and the turn then
+ * settled without the person aborting it — that error message stays on the session's branch
+ * as its last assistant message, and the extension starts one in-process timer, in that
+ * pane, for the earliest reset time among the
+ * Chain's accounts: the time the provider's message gave, or twenty minutes after the mark
+ * when it gave none. When the timer fires and the session is idle, the timer sends a custom
+ * message through pi.sendMessage with triggerTurn whose visible text is "Usage is back on
+ * <account>; carrying on", naming the account whose time came; that turn's request goes to
+ * that account by the climb, and if it runs out again the new mark sets the next timer. No
+ * request is sent while waiting. A run the person aborted with Escape sets no timer, and
+ * anything the person types cancels a pending one: a typed message or shell command, a
+ * model switch (the /model command and model cycling included, which pi shows this
+ * extension as model_select, never as input) and a thinking-level change each clear it.
+ * A turn that answers on the pane clears it too, at turn_end: a custom-message turn such
+ * as a Notice may start while the timer waits (after another pane cleared the marks, say)
+ * and answer, and then the pane is no longer stopped for usage, so no stale timer is left
+ * waiting to fire days later behind a weekly reset. And at fire time the timer sends
+ * nothing unless the session is still stopped for usage — its branch's last assistant
+ * message is still this role's used-up error, which also means its model is still
+ * chain/<role> — so a turn this extension cannot cancel for, or a command it cannot
+ * observe, cannot leave an unrequested resume turn behind it; the timer then ends quietly,
+ * with no resume_fired line. Sending from the timer's own callback,
+ * outside any session handler, is the one place pi-chains calls pi.* after registration:
+ * the session handlers only record the stop and arm the timer. The stop itself needs no
+ * record of its own: it already is the branch's last assistant message, so when a session
+ * starts again on that branch — a resumed session, or /reload, which the Factory's install
+ * step does to Manager panes — session_start reads that last message and, while the
+ * session's model is still chain/<role>, arms the timer again from the shared file's
+ * marks. On that re-arm, a Chain account with no mark counts as due now and wins over a
+ * marked account: at the stop every account carried a mark, so a missing one means
+ * another pane answered on that account and cleared it, and the resume fires at once
+ * naming that account instead of waiting for a later reset or never resuming at all.
+ * One narrow gap is accepted, and nothing is persisted for it: a stop the person aborted
+ * at the settle boundary, or cancelled by a shell command or a thinking-level change,
+ * still leaves the used-up error as the branch's last assistant message, so a later
+ * reload or resume on that branch re-arms the timer even though the person stopped or
+ * cancelled it. The timer is cleared on session_shutdown, so a print-mode run that
+ * stopped for usage still exits at once.
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
@@ -102,8 +147,9 @@
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
- * back on a new message from the person, a mark set, a mark cleared, a planned mark set, a planned
- * mark cleared, a planned move and a retry probe claimed.
+ * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
+ * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed, a
+ * resume timer set, a resume fired and a Chains file re-read that validated.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -118,11 +164,19 @@
  *
  * Every role's model is registered once, when pi loads this extension, and never from a
  * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). The session handlers read
- * the handler's ctx and the shared file only, and ask pi to compact through the ctx they were
- * handed, never through pi.*. So a Run's nodes share the Chains its
- * extension loaded, and a role added to the file is selectable from the next pi process,
- * which is the next Run.
+ * shares one loaded extension between its nodes (pi-agent/README.md). Registration stays
+ * once-only, but the entries behind a registered role live in a holder the router reads at
+ * each request: before routing, the extension checks the Chains file's modification time and
+ * size against its last read, and when either changed it reads and validates the file again
+ * and replaces each registered role's entries in its holder, so an edit (a reordered Chain, a
+ * changed model, thinking level or seat list) reaches every live pane at its next request,
+ * Run nodes included, with no /reload. A file that fails validation keeps the last good
+ * entries for every role and is reported once per change, as a malformed file is at load. A
+ * role the edit adds or removes cannot be registered or unregistered in a live session, so
+ * it is reported in one line naming /reload, and the removed role keeps its last good entries
+ * until then. The session handlers read the handler's ctx and the shared file only, and ask
+ * pi to compact through the ctx they were handed, never through pi.*; the timed resume
+ * above is sent by its timer callback, not by a handler.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -168,6 +222,8 @@ import type {
 	ExtensionMode,
 	InputEvent,
 	InputEventResult,
+	ModelSelectEvent,
+	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -210,8 +266,26 @@ type JsonObject = { [key: string]: JsonValue };
 /** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
 type SharedFile = JsonObject;
 
-/** One read of the Chains file: the Chains by role, each login's move threshold from "accounts", and the report for each malformed role or accounts entry. */
-type ChainsRead = { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds };
+/**
+ * One read of the Chains file: the Chains by role, each login's move threshold from "accounts",
+ * the report for each malformed role or accounts entry, and every role the file names, malformed
+ * ones included — or the problem that kept the whole file from being read as one JSON object.
+ */
+type ChainsRead =
+	| { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds; rolesInFile: Array<string> }
+	| { problem: string };
+
+/** The current entries of one registered role. The router reads through this holder at each request, so a re-read Chains file replaces the entries in place and every live pane sees them at its next request. */
+type ChainHolder = { entries: Chain };
+
+/** Every registered role's holder, keyed by role. Registration is once-only, so this set of roles never changes in a live session. */
+type ChainsHolders = Record<string, ChainHolder>;
+
+/** When the Chains file last changed, as its path, modification time and size name it. */
+type ChainsFileStamp = { path: string; mtimeMs: number; size: number };
+
+/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), and the stamp of the file as last read. */
+type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp };
 
 /** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
 type MoveThresholds = Record<string, number>;
@@ -237,7 +311,7 @@ type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, or a retry probe. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
@@ -247,7 +321,10 @@ type RoutingEventKind =
 	| "planned_mark_cleared"
 	| "planned_mark_set"
 	| "planned_move"
-	| "retry_probe";
+	| "retry_probe"
+	| "resume_fired"
+	| "resume_timer_set"
+	| "chains_reloaded";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
 type RoutingLine = {
@@ -257,6 +334,7 @@ type RoutingLine = {
 	role: string;
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
+	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
 };
@@ -274,6 +352,7 @@ type RoutingEventDetails = {
 	session: string | null;
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
+	reason?: string;
 	resetsAt?: number;
 	utilization?: number;
 };
@@ -305,6 +384,9 @@ const failedUntil = new Map<string, number>();
 
 /** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
 const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
+/** The longest delay one setTimeout accepts (about 24.8 days): a reset further out re-arms itself when this runs out. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** How long a writer waits to take the routing log's lock before appending without it, so its line is not lost. */
 const ROUTING_LOG_LOCK_WAIT_MS = 10_000;
@@ -545,7 +627,7 @@ const readJsonObject = (path: string): { file: JsonObject } | { problem: string 
 const readChains = (path: string): ChainsRead => {
 	const read = readJsonObject(path);
 
-	if ("problem" in read) {return { chains: {}, errors: [`chains: ${read.problem}`], moveThresholds: {} };}
+	if ("problem" in read) {return { problem: read.problem };}
 
 	const chains: Chains = {};
 	const moveThresholds: MoveThresholds = {};
@@ -584,7 +666,7 @@ const readChains = (path: string): ChainsRead => {
 		chains[key] = chain.entries;
 	}
 
-	return { chains, errors, moveThresholds };
+	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
 };
 
 // One report per process, so a broken file does not fill a Run's log on every request.
@@ -1170,11 +1252,105 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 		to: details.to,
 	};
 
+	if (details.reason !== undefined) {line.reason = details.reason;}
+
 	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
 
 	if (details.utilization !== undefined) {line.utilization = details.utilization;}
 
 	writeRoutingLog(line, now, details.mode);
+};
+
+/** The Chains file's stamp: its path, modification time and size, with -1 for the time and size when the file is not there. */
+const stampOfChainsFile = (path: string): ChainsFileStamp => {
+	try {
+		const stats = statSync(path);
+
+		return { path, mtimeMs: stats.mtimeMs, size: stats.size };
+	} catch {
+		return { path, mtimeMs: -1, size: -1 };
+	}
+};
+
+/**
+ * Re-read the Chains file when it changed since the last read, and replace each registered
+ * role's entries in its holder. Called at each route (and before a planned move is worked
+ * out, which runs just before the route it prepares for), never from a registration: roles
+ * are registered once at load, so a role the edit adds or removes is reported in one line
+ * naming /reload and is not registered or unregistered, and a removed role keeps its last
+ * good entries. A file that fails validation as a whole keeps the last good entries for
+ * every role; a role whose own entry is malformed likewise keeps its holder, while the
+ * file's valid roles still replace theirs. Each outcome is reported once per change, not
+ * once per request: the stamp is taken before the read, so later requests see no change
+ * until the file changes again. A validated re-read writes one chains_reloaded line. A
+ * failure to re-read at all never stops the request.
+ */
+const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: string): void => {
+	const captured = capturedOf(ctx);
+	const path = chainsPath();
+	const stamp = stampOfChainsFile(path);
+
+	if (stamp.path === live.stamp.path && stamp.mtimeMs === live.stamp.mtimeMs && stamp.size === live.stamp.size) {return;}
+
+	live.stamp = stamp;
+
+	// Once per change, the way a malformed file is reported at load: stderr in print, json and
+	// rpc sessions, a warning line in the pane in the TUI, where a mid-session stderr write
+	// would land over the input box.
+	const reportChange = (problem: string): void => {
+		if (captured.mode === "tui") {
+			try {
+				ctx.ui.notify(problem, "warning");
+			} catch {
+				// A report that cannot be shown never stops the request.
+			}
+
+			return;
+		}
+
+		console.error(problem);
+	};
+
+	try {
+		const read = readChains(path);
+
+		if ("problem" in read) {
+			reportChange(`chains: ${read.problem}`);
+
+			return;
+		}
+
+		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
+		// nothing else; removed comes from every role the file names, so a role still named there,
+		// malformed or not, keeps its last good entries and is not reported as removed.
+		const added = Object.keys(read.chains).filter((name) => !(name in live.holders));
+		const removed = Object.keys(live.holders).filter((name) => !read.rolesInFile.includes(name));
+
+		for (const [name, entries] of Object.entries(read.chains)) {
+			const holder = live.holders[name];
+
+			if (holder) {holder.entries = entries;}
+		}
+
+		for (const login of Object.keys(live.moveThresholds)) {delete live.moveThresholds[login];}
+
+		Object.assign(live.moveThresholds, read.moveThresholds);
+
+		for (const error of read.errors) {reportChange(error);}
+
+		if (added.length > 0 || removed.length > 0) {
+			const changes = [
+				...added.map((name) => `adds role "${name}"`),
+				...removed.map((name) => `removes role "${name}"`),
+			].join(" and ");
+
+			reportChange(`chains: ${path} ${changes}; run /reload to register the new role list`);
+		}
+
+		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
+	} catch (error) {
+		reportChange(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`);
+	}
 };
 
 /** The turn a session already took, when the state pi keeps on its branch holds one. */
@@ -1189,8 +1365,8 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, lastRouted: LastRoutedHolder): void => {
-	const usedUpMessage = (marks: Marks): string =>
+const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: ChainHolder, lastRouted: LastRoutedHolder): void => {
+	const usedUpMessage = (entries: Chain, marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
@@ -1204,6 +1380,9 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 		// ignores it and returns the Chain entry thinking for the physical request instead.
 		thinkingLevels: ["off"],
 		route(request, ctx) {
+			refreshChainsIfChanged(live, ctx, role);
+
+			const entries = holder.entries;
 			const now = Date.now();
 			const file = readAccountsFile(ctx.mode);
 			const marks = marksOf(file);
@@ -1286,21 +1465,35 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
 				entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
 
-			// On a new message from the person, climb back to the highest entry above the one that
-			// answered last whose account may take the request. A cold cache for that one request costs
-			// less than running on the fallback for the rest of a long session. The climb only ever
-			// moves to a lower entry index, so moving between seats of the same entry never counts as
-			// climbing, and a session already on the highest entry with usage stays where it is. Within
-			// the entry climbed to, the seat is the session's turn, as for a fresh entry.
+			// On any request but a pi retry, climb back to the highest entry above the one that
+			// answered last whose account may take the request: a message from the person, a
+			// continuation partway through a long turn, a turn a custom message started and a direct
+			// request alike, so a pane driven by Notices climbs as well as one the person types into.
+			// A cold cache for that one request costs less than running on the fallback for the rest
+			// of a long session. A pi retry of a request that just failed is the one exception: it
+			// stays on the seat it failed on, so a transient error does not bounce between entries.
+			// A person's message may climb onto a due retry probe, as today; any other request climbs
+			// only to a seat with no used-up mark or whose mark's reset time has passed, so a
+			// continuation partway through a turn does not jump to a still-marked account just to probe
+			// it and bounce back if the probe fails. The probe still runs for requests that flow to
+			// that account anyway, in the fresh and falling order below. Planned-blocked, cooling
+			// seats never draw a climb, for any reason.
+			// The climb only ever moves to a lower entry index, so moving between seats of the same
+			// entry never counts as climbing, and a session already on the highest entry with usage
+			// stays where it is. Within the entry climbed to, the seat is the session's turn, as for
+			// a fresh entry.
+			const mayClimb = (at: SeatRef): boolean =>
+				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, accountAt(entries, at), now) && !plannedBlocked(at);
+
 			let chosen: SeatRef | undefined;
 			let climbFrom: SeatRef | undefined;
 
-			if (request.reason === "user" && previous) {
+			if (request.reason !== "retry" && previous) {
 				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
 					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
-					if (!entries[entry].seats.some((_, seat) => mayTake({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+					if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
+					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
 				}
 
 				if (chosen !== undefined) {climbFrom = previous;}
@@ -1334,7 +1527,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 					order.find(hasUsage);
 			}
 
-			if (chosen === undefined) {throw new Error(usedUpMessage(marks));}
+			if (chosen === undefined) {throw new Error(usedUpMessage(entries, marks));}
 
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
@@ -1342,7 +1535,7 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 
 			if (!model) {
 				throw new Error(
-					`chains: ${path} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
+					`chains: ${chainsPath()} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
 
@@ -1350,15 +1543,16 @@ const register = (pi: ExtensionAPI, path: string, role: string, entries: Chain, 
 			// and its models' base URL, which is how an OpenCode Go login is known.
 			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "" };
 
-			// A climb back to a higher entry on a new message from the person, where this route chose to go.
+			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
-				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen) });
+				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason });
 			}
 
 			// A continuation whose last assistant message failed is the request a fall moved to this seat:
 			// agent_before_settle continued the session here, and this route chose where it went. A pi
-			// retry is not a fall, and a climb on a new message from the person is logged as a climb.
-			if (request.reason === "continuation") {
+			// retry is not a fall, and a climb on any non-retry request is logged only as a climb, not
+			// also as a fall naming the higher entry it climbed to.
+			if (request.reason === "continuation" && !climbFrom) {
 				const failed = [...request.messages].reverse().find((message) => message.role === "assistant");
 
 				if (failed && failed.role === "assistant" && failed.stopReason === "error" && failed.errorMessage) {
@@ -1561,7 +1755,7 @@ const applyFiveHourReading = (
 /**
  * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
  * A successful answer on its own never touches a planned mark: those clear used-up marks
- * (clearAnsweringMark), and a login past its threshold answered successfully by definition.
+ * (onTurnEnd), and a login past its threshold answered successfully by definition.
  *
  * An OpenCode Go login — known by its models' base URL — starts a usage-service fetch beside
  * the answer and returns at once: pi awaits this handler before the answer streams, so awaiting
@@ -1657,26 +1851,35 @@ const onProviderResponse = (
 };
 
 /**
- * An assistant message that finished without an error proves its account has usage, so a mark on the
- * account that answered is out of date: it was the retry that just answered, and the mark goes. This runs
- * at the end of each message's turn, not when the session settles: a turn with a tool call sends its next
- * request to the same account once the tool has run, and that request must already see the account as having
- * usage. A message that failed or was aborted clears nothing. A planned mark is left alone: the
- * reading that wanted it marked may have arrived with this very answer, and only a later reading
+ * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
+ * account that answered goes. An assistant message that finished without an error proves its account has
+ * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
+ * the mark goes. This runs at the end of each message's turn, not when the session settles: a turn with a
+ * tool call sends its next request to the same account once the tool has run, and that request must already
+ * see the account as having usage. A message that failed or was aborted clears nothing, and neither ends a
+ * pending timed resume; a message that answered ends it, whatever model answered it. A planned mark is
+ * left alone: the reading that wanted it marked may have arrived with this very answer, and only a later reading
  * below the threshold or the reset time passing clears it.
  */
-const clearAnsweringMark = (event: TurnEndEvent, ctx: ExtensionContext, registered: Chains): void => {
+const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHolders, resumes: ResumeState): void => {
+	const { message } = event;
+	const answered = message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+
+	// A turn that answered ends any pending timed resume, on whatever model it answered: the
+	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
+	// a timer waits, without ever passing an input handler that would have cancelled it, and
+	// leaving that timer would fire an unrequested resume turn at the reset time.
+	if (answered) {clearResumeTimerFor(resumes, ctx);}
+
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return;}
 
-	const entries = registered[model.id];
+	const entries = holders[model.id]?.entries;
 
 	if (!entries) {return;}
 
-	const { message } = event;
-
-	if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {return;}
+	if (!answered) {return;}
 
 	const seat = seatRefOf(entries, message);
 
@@ -1793,12 +1996,14 @@ type PendingPlannedMoves = Map<string, PlannedMove>;
  * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
  * else to go.
  */
-const plannedMoveFor = (ctx: ExtensionContext, registered: Chains): Omit<PlannedMove, "compacted"> | undefined => {
+const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMove, "compacted"> | undefined => {
 	const model = ctx.model;
 
 	if (!model || model.provider !== "chain") {return undefined;}
 
-	const entries = registered[model.id];
+	refreshChainsIfChanged(live, ctx, model.id);
+
+	const entries = live.holders[model.id]?.entries;
 
 	if (!entries) {return undefined;}
 
@@ -1942,7 +2147,7 @@ const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> 
  */
 const preparePlannedMove = async (
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): Promise<PlannedMove | undefined> => {
 	if (!ctx.isIdle() || ctx.hasPendingMessages()) {return undefined;}
@@ -1951,7 +2156,7 @@ const preparePlannedMove = async (
 
 	if (pending.has(key)) {return undefined;}
 
-	const move = plannedMoveFor(ctx, registered);
+	const move = plannedMoveFor(ctx, live);
 
 	if (!move) {return undefined;}
 
@@ -1963,6 +2168,225 @@ const preparePlannedMove = async (
 	return prepared;
 };
 
+/** A run that ended because the route threw the used-up error for every entry, recorded at agent_before_settle until its agent_settled arms the resume timer. */
+type PendingUsageStop = { role: string };
+
+/** Usage stops waiting for their settle, by session id, so two sessions never share one. */
+type PendingUsageStops = Map<string, PendingUsageStop>;
+
+/**
+ * One pane's pending timed resume: its timer, the role and account whose reset time it waits
+ * for, that time, the account's seat for the routing lines, and what the fire needs from the
+ * settling session — its ctx, to ask whether it is idle when the timer fires, and the mode
+ * and session id read while that ctx was live, for the routing line. The ctx is held only
+ * until the timer fires or session shutdown clears it, and a use that finds it stale (the
+ * session was replaced) drops the resume instead of throwing.
+ */
+type ResumeTimer = {
+	timer: ReturnType<typeof setTimeout>;
+	role: string;
+	account: string;
+	resetsAt: number;
+	seat: RoutingSeat;
+	ctx: ExtensionContext;
+	captured: CapturedContext;
+};
+
+/** Pending resume timers, one per pane, by session id. */
+type ResumeTimers = Map<string, ResumeTimer>;
+
+/**
+ * One extension's timed-resume state for every pane: the timers waiting to fire and the usage
+ * stops waiting for their settle. The two travel together through the handlers that record a
+ * stop, arm its timer and cancel it, so they are held as one value rather than passed as two.
+ */
+type ResumeState = { timers: ResumeTimers; stops: PendingUsageStops };
+
+/** The key a pane's per-session state is filed under: its session id, or none. */
+const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
+
+/** Whether an assistant error message is the route's used-up stop for this role: every entry used up, so the run ended there. */
+const isUsedUpStop = (errorMessage: string | undefined, role: string): boolean => errorMessage?.startsWith(`chain/${role} is used up`) ?? false;
+
+/**
+ * The role this session is stopped for usage on, when it is: its model is still that Chain
+ * role and its branch's last assistant message is the route's used-up error for the role.
+ * Anything answered after that error — a successful answer, an aborted one — means the
+ * session is not stopped for usage now, and the role it names is none.
+ */
+const usageStopRoleOf = (ctx: ExtensionContext, live: LiveChains): string | undefined => {
+	const model = ctx.model;
+
+	if (!model || model.provider !== "chain" || !live.holders[model.id]) {return undefined;}
+
+	const branch = branchOf(ctx);
+
+	if (!branch) {return undefined;}
+
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		// Only the branch's last assistant message can be the stop: anything answered after
+		// it — including an aborted answer — means the session is not stopped for usage now.
+		return entry.message.stopReason === "error" && isUsedUpStop(entry.message.errorMessage, model.id) ? model.id : undefined;
+	}
+
+	return undefined;
+};
+
+/** Clear one pane's pending resume timer, when it has one. */
+const clearResumeTimer = (timers: ResumeTimers, sessionKey: string): void => {
+	const pending = timers.get(sessionKey);
+
+	if (pending === undefined) {return;}
+
+	clearTimeout(pending.timer);
+	timers.delete(sessionKey);
+};
+
+/** Clear the pending resume timer of the session this context belongs to, when it has one. */
+const clearResumeTimerFor = (resumes: ResumeState, ctx: ExtensionContext): void => {
+	clearResumeTimer(resumes.timers, sessionKeyOf(ctx));
+};
+
+/**
+ * Arm one pane's resume timer to fire at its reset time, replacing any timer it already had.
+ * The timer alone does not hold the process open: a session that ends clears it on
+ * session_shutdown, so a print-mode run exits at once either way. A reset further out than
+ * one timer accepts re-arms itself when the first firing finds the time has not come yet.
+ * Firing while the session is not idle, or through a stale ctx, sends nothing: the session
+ * is running or gone, and a run of its own that runs out again arms the next timer. Firing
+ * also sends nothing unless the session is still stopped for usage on this role: a turn
+ * that answered after the stop — a Notice turn, say — or a switch off this Chain means
+ * the resume would be work nobody asked for, so the timer ends quietly, no line written.
+ */
+const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers, sessionKey: string, resume: Omit<ResumeTimer, "timer">): void => {
+	const fire = (): void => {
+		if (timers.get(sessionKey)?.resetsAt !== resume.resetsAt) {return;}
+
+		if (Date.now() < resume.resetsAt) {
+			armResumeTimer(pi, live, timers, sessionKey, resume);
+
+			return;
+		}
+
+		timers.delete(sessionKey);
+
+		let idle: boolean;
+
+		try {
+			idle = resume.ctx.isIdle();
+		} catch {
+			return;
+		}
+
+		if (!idle) {return;}
+
+		// Still stopped for usage on this role means the branch's last assistant message is
+		// still the used-up error and the model is still chain/<role>. Anything else — a
+		// turn that answered after the stop, a command no handler here saw switching the
+		// session off this Chain — gets no turn and no resume_fired line.
+		let stoppedRole: string | undefined;
+
+		try {
+			stoppedRole = usageStopRoleOf(resume.ctx, live);
+		} catch {
+			return;
+		}
+
+		if (stoppedRole !== resume.role) {return;}
+
+		logRoutingEvent({ event: "resume_fired", role: resume.role, mode: resume.captured.mode, session: resume.captured.session, from: null, to: resume.seat, resetsAt: resume.resetsAt });
+
+		try {
+			pi.sendMessage(
+				{ customType: "chains", content: `Usage is back on ${resume.account}; carrying on`, display: true },
+				{ triggerTurn: true },
+			);
+		} catch (error) {
+			reportOnce(`chains: cannot send the timed resume for ${resume.account}: ${errorMessage(error)}`, resume.captured.mode);
+		}
+	};
+
+	const timer = setTimeout(fire, Math.min(Math.max(resume.resetsAt - Date.now(), 0), MAX_TIMER_MS));
+
+	timer.unref();
+	timers.set(sessionKey, { ...resume, timer });
+};
+
+/**
+ * Start the one resume timer for a session that stopped with every entry used up, for the
+ * earliest reset time among its Chain's accounts, and write its resume_timer_set line. The
+ * earliest account is the one the resume message names when the timer fires. At the settle
+ * that follows the stop, no timer starts when no account of the Chain carries a mark:
+ * nothing is known to come back. On the session_start re-derive instead, a Chain account
+ * with no mark counts as due now and wins over a marked account's later reset time: at the
+ * stop every account carried a mark, so a missing one means another pane answered on that
+ * account and cleared it, and waiting for the remaining marks — or, when every mark was
+ * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ */
+const scheduleResumeTimer = (
+	pi: ExtensionAPI,
+	resumes: ResumeState,
+	live: LiveChains,
+	ctx: ExtensionContext,
+	role: string,
+	missingMark: "due now" | "when marked",
+): void => {
+	refreshChainsIfChanged(live, ctx, role);
+
+	const entries = live.holders[role]?.entries;
+
+	if (!entries) {return;}
+
+	const marks = marksOf(readAccountsFile(ctx.mode));
+	const now = Date.now();
+	let earliest: { account: string; resetsAt: number; seat: RoutingSeat } | undefined;
+
+	for (const [entry, item] of entries.entries()) {
+		for (const [seat, account] of item.seats.entries()) {
+			const resetsAt = marks[account]?.resetsAt ?? (missingMark === "due now" ? now : undefined);
+
+			if (resetsAt !== undefined && (earliest === undefined || resetsAt < earliest.resetsAt)) {
+				earliest = { account, resetsAt, seat: routingSeatOf(entries, { entry, seat }) };
+			}
+		}
+	}
+
+	if (earliest === undefined) {return;}
+
+	const sessionKey = sessionKeyOf(ctx);
+	const captured = capturedOf(ctx);
+
+	clearResumeTimer(resumes.timers, sessionKey);
+	armResumeTimer(pi, live, resumes.timers, sessionKey, { role, account: earliest.account, resetsAt: earliest.resetsAt, seat: earliest.seat, ctx, captured });
+	logRoutingEvent({ event: "resume_timer_set", role, ...captured, from: null, to: earliest.seat, resetsAt: earliest.resetsAt });
+};
+
+/**
+ * At session start, arm the timed resume again when this session stopped for usage in an
+ * earlier life: its branch's last assistant message is the route's used-up error and its
+ * model is still that Chain role. The timer comes from the shared file's marks, as at the
+ * stop — except that a Chain account whose mark another pane has since cleared counts as
+ * due now, so the resume fires at once on that account rather than waiting for a mark
+ * that is still out or never firing when none remain — and writing its resume_timer_set
+ * line is the only trace; nothing is sent until it fires. A fresh session has no such
+ * message, so it arms nothing.
+ */
+const onSessionStart = (
+	_event: SessionStartEvent,
+	ctx: ExtensionContext,
+	pi: ExtensionAPI,
+	live: LiveChains,
+	resumes: ResumeState,
+): void => {
+	const role = usageStopRoleOf(ctx, live);
+
+	if (role) {scheduleResumeTimer(pi, resumes, live, ctx, role, "due now");}
+};
+
 /**
  * When a turn ends and the session has settled idle, compact for a planned move while the answering
  * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
@@ -1972,12 +2396,24 @@ const preparePlannedMove = async (
  * is asked only once per move.
  */
 const onAgentSettled = async (
-	_event: AgentSettledEvent,
+	event: AgentSettledEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
+	pi: ExtensionAPI,
+	resumes: ResumeState,
 ): Promise<void> => {
-	const prepared = await preparePlannedMove(ctx, registered, pending);
+	const sessionKey = sessionKeyOf(ctx);
+	const pendingStop = resumes.stops.get(sessionKey);
+
+	resumes.stops.delete(sessionKey);
+
+	// A run that ended because every entry was used up arms its one resume timer here, at the
+	// settle, unless the person aborted it: an aborted settle, or one no used-up stop preceded,
+	// sets no timer.
+	if (pendingStop && !event.aborted) {scheduleResumeTimer(pi, resumes, live, ctx, pendingStop.role, "when marked");}
+
+	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	if (prepared?.compacted) {
 		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
@@ -1988,6 +2424,30 @@ const onAgentSettled = async (
 };
 
 /**
+ * When pi selects a new model — the /model command, model cycling, or a restore — cancel
+ * this session's pending resume timer unless the model selected is still the Chain role
+ * the timer waits for. pi shows these commands as model_select, never as input, so input
+ * alone cannot cancel for them.
+ */
+const onModelSelect = (
+	event: ModelSelectEvent,
+	ctx: ExtensionContext,
+	resumes: ResumeState,
+): void => {
+	const sessionKey = sessionKeyOf(ctx);
+	const pending = resumes.timers.get(sessionKey);
+
+	if (!pending) {return;}
+
+	// Re-selecting this same Chain role keeps its timer; any other model — a direct model
+	// picked with /model, a cycled-to model, another role — means the person has taken the
+	// pane elsewhere, so the pending resume is cancelled, as a typed message cancels it.
+	if (event.model.provider === "chain" && event.model.id === pending.role) {return;}
+
+	clearResumeTimer(resumes.timers, sessionKey);
+};
+
+/**
  * At a new message from the person, when the session was idle on a login past its threshold — the
  * mark set by another session's reading, so no settled moment of this session's followed it —
  * compact through pi first and wait for it, so the add-on's warm-cache compaction on the login that
@@ -1995,15 +2455,21 @@ const onAgentSettled = async (
  * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
  * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
  * is streaming is left alone: compacting then would abort the running turn, and the request routes
- * past the planned login by the router's own rules.
+ * past the planned login by the router's own rules. Anything the person types also cancels
+ * a pending resume timer, in onInput below, before any planned move is prepared.
  */
 const onInput = async (
-	_event: InputEvent,
+	event: InputEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
+	resumes: ResumeState,
 ): Promise<InputEventResult | undefined> => {
-	const prepared = await preparePlannedMove(ctx, registered, pending);
+	// Anything the person types — in the TUI, or as an RPC prompt — cancels a pending resume
+	// timer: the person has taken the pane back, and their message starts its own run.
+	if (event.source === "interactive" || event.source === "rpc") {clearResumeTimerFor(resumes, ctx);}
+
+	const prepared = await preparePlannedMove(ctx, live, pending);
 
 	return prepared ? { action: "continue" } : undefined;
 };
@@ -2026,7 +2492,7 @@ const onInput = async (
 const onBeforeAgentStart = (
 	event: BeforeAgentStartEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	live: LiveChains,
 	pending: PendingPlannedMoves,
 ): BeforeAgentStartEventResult | undefined => {
 	if (event.messageType !== "user") {return undefined;}
@@ -2038,7 +2504,7 @@ const onBeforeAgentStart = (
 
 	pending.delete(key);
 
-	const fresh = plannedMoveFor(ctx, registered);
+	const fresh = plannedMoveFor(ctx, live);
 
 	if (!fresh) {return undefined;}
 
@@ -2074,7 +2540,9 @@ const onBeforeAgentStart = (
 
 /**
  * Mark an account whose final error says it ran out, then ask pi for one more request so
- * the next seat or the next entry answers. The models are already registered; this handler
+ * the next seat or the next entry answers. When the final error is the route's own used-up
+ * error, every entry was used up, so the handler only records the stop for the timed resume
+ * its settle arms. The models are already registered; this handler
  * only reads ctx and files, never pi.*. Its notice reaches a TUI session as the
  * display:true chat message below, so it stays off stderr there: in the alternate
  * screen a mid-session stderr write lands where the cursor is, over the input box,
@@ -2085,7 +2553,8 @@ const onBeforeAgentStart = (
 const onBeforeSettle = (
 	event: AgentBeforeSettleEvent,
 	ctx: ExtensionContext,
-	registered: Chains,
+	holders: ChainsHolders,
+	resumes: ResumeState,
 ): AgentBeforeSettleEventResult | undefined => {
 	if (event.outcome !== "error") {return undefined;}
 
@@ -2093,13 +2562,22 @@ const onBeforeSettle = (
 
 	if (!model || model.provider !== "chain") {return undefined;}
 
-	const entries = registered[model.id];
+	const entries = holders[model.id]?.entries;
 
 	if (!entries) {return undefined;}
 
 	const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
 
 	if (!last || last.role !== "assistant" || last.stopReason !== "error" || !last.errorMessage) {return undefined;}
+
+	// The route threw its used-up error because every entry was used up: no seat answered this
+	// message, so there is no seat to mark or fall from. Record the stop for the settle, which
+	// arms the resume timer unless the person aborted the run, and let the turn end here.
+	if (isUsedUpStop(last.errorMessage, model.id)) {
+		resumes.stops.set(sessionKeyOf(ctx), { role: model.id });
+
+		return undefined;
+	}
 
 	const seat = seatRefOf(entries, last);
 
@@ -2144,24 +2622,43 @@ const onBeforeSettle = (
 
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
-	const { chains, errors, moveThresholds } = readChains(path);
+	const read = readChains(path);
+	const chains: Chains = "problem" in read ? {} : read.chains;
+	const errors: Array<string> = "problem" in read ? [`chains: ${read.problem}`] : read.errors;
+	const moveThresholds: MoveThresholds = "problem" in read ? {} : read.moveThresholds;
+
+	const holders: ChainsHolders = Object.fromEntries(
+		Object.entries(chains).map(([role, entries]): [string, ChainHolder] => [role, { entries }]),
+	);
+
+	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path) };
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
+	const resumes: ResumeState = { timers: new Map(), stops: new Map() };
 
-	for (const [role, entries] of Object.entries(chains)) {register(pi, path, role, entries, lastRouted);}
+	for (const [role, holder] of Object.entries(holders)) {register(pi, live, role, holder, lastRouted);}
 
 	for (const error of errors) {console.error(error);}
 
-	pi.on("turn_end", (event, ctx) => clearAnsweringMark(event, ctx, chains));
-	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, chains));
-	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, moveThresholds));
-	pi.on("input", (event, ctx) => onInput(event, ctx, chains, pendingMoves));
-	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, chains, pendingMoves));
-	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, chains, pendingMoves));
+	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
+	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
+	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
+	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves, resumes));
+	// The person typing a command pi never shows as input cancels a pending resume timer
+	// too: a model switch (above), a shell command typed with !, and a thinking-level
+	// change (the /think command, or cycling levels) all mean the pane is theirs again.
+	pi.on("model_select", (event, ctx) => onModelSelect(event, ctx, resumes));
+	pi.on("user_bash", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
+	pi.on("thinking_level_select", (_event, ctx) => clearResumeTimerFor(resumes, ctx));
+	pi.on("agent_settled", (event, ctx) => onAgentSettled(event, ctx, live, pendingMoves, pi, resumes));
+	pi.on("before_agent_start", (event, ctx) => onBeforeAgentStart(event, ctx, live, pendingMoves));
 	pi.on("session_shutdown", (_event, ctx) => {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+		resumes.stops.delete(sessionKey);
+		clearResumeTimer(resumes.timers, sessionKey);
 		// Abort this session's usage fetches still in flight: a print-mode run ends here, and a fetch that
 		// outlived its session would hold the process open until its timeout (and then apply its
 		// reading through a stale ctx). Aborted, its reading is dropped and the run exits at once.

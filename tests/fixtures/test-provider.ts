@@ -31,6 +31,13 @@
  * CHAINS_TEST_PROBE_CLEARS_ACCOUNT names an account whose mark the probe tool removes when it runs, so a
  * test can see an account gain usage again while a turn is running its tool.
  *
+ * CHAINS_TEST_PROBE_AGES_ACCOUNT names an account whose mark the probe tool leaves in place but makes
+ * due its retry probe (triedAt 20 minutes ago), as though 15 minutes passed while a turn ran its tool.
+ *
+ * CHAINS_TEST_FAILURE_CLEARS_ACCOUNT names an account whose mark a failing request removes before it
+ * answers with its error, as another session's clearing would while the request was in flight, so a
+ * test can see a higher entry gain usage between a request and pi's retry of it.
+ *
  * CHAINS_TEST_INPUT_CLEARS_PLANNED names a login whose planned mark the provider removes from the shared
  * file at each new message, so a test can see the mark cleared (by another session's reading, or by the
  * reset passing) between one turn settling and the person's next message arriving.
@@ -41,6 +48,11 @@
  * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
  * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
  * the session is still active, which print mode would otherwise exit past.
+ *
+ * CHAINS_TEST_BEFORE_SETTLE_DELAY_MS is how long this provider's agent_before_settle handler waits
+ * when the turn's last assistant message is the Chains route's used-up error: a test can send an
+ * abort during that wait, while the run is at its settle boundary with every entry marked used up,
+ * as a person pressing Escape at that moment would.
  *
  * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
  * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
@@ -111,21 +123,42 @@ const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Recor
 /** The marks in the Mac's shared accounts file as this request finds them. */
 const sharedAccounts = (): Record<string, unknown> => readSharedFile().accounts ?? {};
 
-/** Remove one login's mark from one section of the shared file, keeping everything else. */
-const removeSharedMark = (section: "accounts" | "planned", account: string): void => {
+/** Change the shared file through one read, letting the change say whether anything changed to write back. A file that cannot be changed is left as it was, and the test fails on what the requests reached. */
+const updateSharedFile = (change: (file: ReturnType<typeof readSharedFile>) => boolean): void => {
 	if (!accountsFile) return;
 	try {
 		const file = readSharedFile();
-		const marks = file[section];
 
-		if (marks && marks[account] !== undefined) {
-			delete marks[account];
-			writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);
-		}
+		if (change(file)) {writeFileSync(accountsFile, `${JSON.stringify(file, null, 2)}\n`);}
 	} catch {
-		// A file that cannot be cleared leaves the mark, and the test fails on what the requests reached.
+		// A file that cannot be changed leaves every mark as it was, and the test fails on what the requests reached.
 	}
 };
+
+/** Remove one login's mark from one section of the shared file, keeping everything else. */
+const removeSharedMark = (section: "accounts" | "planned", account: string): void =>
+	updateSharedFile((file) => {
+		const marks = file[section];
+
+		if (!marks || marks[account] === undefined) {return false;}
+
+		delete marks[account];
+
+		return true;
+	});
+
+/** Age one login's used-up mark so its retry probe is due, keeping its reset time, as 20 minutes passing would. */
+const ageSharedMark = (account: string): void =>
+	updateSharedFile((file) => {
+		const accounts = file.accounts;
+		const mark = accounts?.[account] as { resetsAt?: unknown } | undefined;
+
+		if (!accounts || !mark || typeof mark.resetsAt !== "string") {return false;}
+
+		accounts[account] = { resetsAt: mark.resetsAt, triedAt: new Date(Date.now() - 20 * 60_000).toISOString() };
+
+		return true;
+	});
 
 /** A test setting read as a number of tokens or milliseconds, or 0 when it names none that parses. */
 const testSettingNumber = (name: string): number => Number(process.env[name] ?? 0) || 0;
@@ -259,6 +292,18 @@ const headersFor = (requested: Model<Api>, attempt: number): Record<string, stri
 };
 
 export default function testProvider(pi: ExtensionAPI): void {
+	// Wait at the settle boundary while a turn ends on the Chains route's used-up error, when a
+	// test names the wait, so the test can abort the run during that wait, as a person pressing
+	// Escape at that moment would.
+	pi.on("agent_before_settle", async (event) => {
+		const delayMs = testSettingNumber("CHAINS_TEST_BEFORE_SETTLE_DELAY_MS");
+		const last = [...event.context.contextMessages].reverse().find((message) => message.role === "assistant");
+
+		if (delayMs > 0 && last?.role === "assistant" && last.errorMessage?.includes("is used up")) {
+			await new Promise((resolve) => setTimeout(resolve, delayMs));
+		}
+	});
+
 	// At each new message, remove the named login's planned mark from the shared file, as another
 	// session's lower reading or the passing of the reset would while this session sits idle. The
 	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
@@ -276,6 +321,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 				model: requested.id,
 				reasoning: options?.reasoning ?? null,
 				accounts: sharedAccounts(),
+				arrivedAt: Date.now(),
 			})}\n`,
 		);
 		const key = `${requested.provider}/${requested.id}`;
@@ -290,6 +336,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// no header reading.
 			await options?.onResponse?.({ status: 200, headers }, requested);
 			if (errorMessage !== undefined) {
+				const accountToClear = process.env.CHAINS_TEST_FAILURE_CLEARS_ACCOUNT;
+
+				if (accountToClear) {removeSharedMark("accounts", accountToClear);}
+
 				stream.push({ type: "error", reason: "error", error: message(requested, { stopReason: "error", errorMessage }) });
 				return;
 			}
@@ -326,6 +376,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 			const accountToClear = process.env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;
 
 			if (accountToClear) {removeSharedMark("accounts", accountToClear);}
+
+			const accountToAge = process.env.CHAINS_TEST_PROBE_AGES_ACCOUNT;
+
+			if (accountToAge) {ageSharedMark(accountToAge);}
 
 			return { content: [{ type: "text", text: "probed" }], details: {} };
 		},
