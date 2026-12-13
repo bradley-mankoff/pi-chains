@@ -30,6 +30,8 @@ if pid == 0:
 
 output = b""
 sent = False
+settle_deadline = None
+settle_seconds = float(os.environ.get("CHAINS_TEST_TUI_SETTLE_MS", "0") or 0) / 1000
 deadline = time.time() + 30
 
 while time.time() < deadline:
@@ -50,7 +52,12 @@ while time.time() < deadline:
         sent = True
 
     if sent and answered_by.encode() in output:
-        break
+        # A test may keep pi running a little past the answer, so a status it publishes
+        # when a shown reset time passes still lands before pi stops.
+        if settle_deadline is None:
+            settle_deadline = time.time() + settle_seconds
+        if time.time() >= settle_deadline:
+            break
 
 try:
     os.kill(pid, signal.SIGKILL)
