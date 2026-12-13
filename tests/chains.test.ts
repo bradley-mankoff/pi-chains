@@ -3282,7 +3282,9 @@ test("when its turn ends and the session settles, a session past its threshold c
 	try {
 		// The first turn makes two requests (a probe call and its continuation), so the add-on's
 		// captured request names the physical model it answered on, as a later request in a turn
-		// leaves it in a live pane.
+		// leaves it in a live pane. The one-request form of this test cannot be restored yet:
+		// after a one-request first turn the compaction goes out at the routed thinking level
+		// instead of none (pi-chains-okq.7).
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
 		// The third request is the add-on's compaction summary, sent to the login that answered
 		// last, before the person's next message goes to the next entry.

@@ -209,8 +209,7 @@
  * true on an entry whose API has no tier, warns once per read of the Chains file, naming
  * the Chains file, the role and the entry's model and saying to remove fast from that
  * entry; neither unregisters a role and both run at the normal tier. A routed request
- * sent at the priority tier names
- * "serviceTier": "priority" on its routing line.
+ * sent at the priority tier names "serviceTier": "priority" on its routing line.
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
  * slashes; an entry with "seats" names the model alone, because every seat serves it. The
@@ -314,8 +313,11 @@ type Claim = { account: string; triedAt: number };
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
 
-/** The request the router last sent: its role, login, model, the API and base URL its models use, and whether it goes out at the priority tier. */
-type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string; fast: boolean };
+/** The service tier Codex fast mode sends a request at: the only tier pi-chains ever sets. */
+type ServiceTier = "priority";
+
+/** The request the router last sent: its role, login, model, the API and base URL its models use, and the tier it goes out at, if any. */
+type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string; serviceTier: ServiceTier | undefined };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
@@ -352,7 +354,7 @@ type RoutingLine = {
 	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
-	serviceTier?: string;
+	serviceTier?: ServiceTier;
 };
 
 /**
@@ -371,7 +373,7 @@ type RoutingEventDetails = {
 	reason?: string;
 	resetsAt?: number;
 	utilization?: number;
-	serviceTier?: string;
+	serviceTier?: ServiceTier;
 };
 
 /**
@@ -438,11 +440,11 @@ const CODEX_MOVE_THRESHOLD = 90;
 const OPENAI_RESPONSES_API = "openai-responses";
 const TIER_APIS: ReadonlySet<string> = new Set([CODEX_API, OPENAI_RESPONSES_API]);
 
-/** The service tier Codex fast mode sends a request at. */
-const PRIORITY_TIER = "priority";
+/** The service tier Codex fast mode sends a request at, on either API that takes one. */
+const PRIORITY_TIER: ServiceTier = "priority";
 
 /** The tier an entry goes out at: the priority tier when it asks for fast mode on an API that takes one, and no tier otherwise. */
-const serviceTierOf = (entry: Entry, api: string | undefined): string | undefined =>
+const serviceTierOf = (entry: Entry, api: string | undefined): ServiceTier | undefined =>
 	entry.fast === true && api !== undefined && TIER_APIS.has(api) ? PRIORITY_TIER : undefined;
 
 /**
@@ -1605,7 +1607,6 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			// after that read, and runs at the normal tier, so a setting that cannot work never
 			// passes silently and no role is lost.
 			const serviceTier = serviceTierOf(entry, model.api);
-			const fast = serviceTier !== undefined;
 
 			if (entry.fast === true && serviceTier === undefined) {
 				const key = `${role}\u0000${chosen.entry}\u0000${entry.model}`;
@@ -1621,15 +1622,11 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 
 			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
 			// and its models' base URL, which is how an OpenCode Go login is known.
-			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", fast };
+			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
 			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
-				const details: RoutingEventDetails = { event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason };
-
-				if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
-
-				logRoutingEvent(details);
+				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason, serviceTier });
 			}
 
 			// A continuation whose last assistant message failed is the request a fall moved to this seat:
@@ -1651,13 +1648,12 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 							...capturedOf(ctx),
 							from: routingSeatOf(entries, left),
 							to: routingSeatOf(entries, chosen),
+							serviceTier,
 						};
 
 						const leftAccount = accountAt(entries, left);
 
 						if (usageLimit && marks[leftAccount]) {details.resetsAt = marks[leftAccount].resetsAt;}
-
-						if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
 
 						logRoutingEvent(details);
 					}
@@ -1669,17 +1665,14 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			const claimed = isDue(marks, account, now) ? claimRetry(account, now, ctx.mode) : undefined;
 
 			if (claimed !== undefined) {
-				const details: RoutingEventDetails = {
+				logRoutingEvent({
 					event: "retry_probe",
 					role,
 					...capturedOf(ctx),
 					from: previous ? routingSeatOf(entries, previous) : null,
 					to: routingSeatOf(entries, chosen),
-				};
-
-				if (serviceTier !== undefined) {details.serviceTier = serviceTier;}
-
-				logRoutingEvent(details);
+					serviceTier,
+				});
 			}
 
 			// Store the turn and the claim only when this request takes them: every later request of the session
@@ -1968,7 +1961,7 @@ const onBeforeProviderRequest = (
 
 	const payload = { ...event.payload };
 
-	if (routed.fast) {payload.service_tier = PRIORITY_TIER;}
+	if (routed.serviceTier !== undefined) {payload.service_tier = routed.serviceTier;}
 	else {delete payload.service_tier;}
 
 	return payload;
@@ -2106,7 +2099,7 @@ type PlannedMove = {
 	to: RoutingSeat;
 	resetsAt: number;
 	utilization?: number;
-	serviceTier?: string;
+	serviceTier?: ServiceTier;
 	compacted: boolean;
 };
 
@@ -2172,21 +2165,18 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 
 	if (!destination) {return undefined;}
 
+	const destinationEntry = entries[destination.entry];
+	const destinationModel = ctx.modelRegistry.find(accountAt(entries, destination), destinationEntry.model);
+
 	const move: Omit<PlannedMove, "compacted"> = {
 		role: model.id,
 		from: routingSeatOf(entries, seat),
 		to: routingSeatOf(entries, destination),
 		resetsAt: mark.resetsAt,
+		serviceTier: serviceTierOf(destinationEntry, destinationModel?.api),
 	};
 
 	if (mark.utilization !== undefined) {move.utilization = mark.utilization;}
-
-	const destinationEntry = entries[destination.entry];
-	const destinationModel = ctx.modelRegistry.find(accountAt(entries, destination), destinationEntry.model);
-
-	const destinationTier = serviceTierOf(destinationEntry, destinationModel?.api);
-
-	if (destinationTier !== undefined) {move.serviceTier = destinationTier;}
 
 	return move;
 };
@@ -2655,11 +2645,10 @@ const onBeforeAgentStart = (
 		from: move.from,
 		to: move.to,
 		resetsAt: move.resetsAt,
+		serviceTier: move.serviceTier,
 	};
 
 	if (move.utilization !== undefined) {details.utilization = move.utilization;}
-
-	if (move.serviceTier !== undefined) {details.serviceTier = move.serviceTier;}
 
 	logRoutingEvent(details);
 
