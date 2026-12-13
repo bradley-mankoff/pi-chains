@@ -53,15 +53,25 @@
  *
  * What this Mac can run comes from the pi folders given (--agent-dir,
  * repeatable; default pi's agent folder, PI_CODING_AGENT_DIR when set and
- * ~/.pi/agent otherwise): model choices are only the models every given folder
- * knows, from its models.json custom providers and its models-store.json
- * catalogues, each named "provider/model", plus every model the Chains file
- * itself already names, since a provider an extension registers (as
- * claude-bridge does) appears in neither file yet is a model this Mac runs;
- * seat choices and move-at fields are the logins signed in across those
+ * ~/.pi/agent otherwise). A session started in a pi folder writes that
+ * folder's registered-model list to registered-models.json there — every model
+ * pi registers in the folder, by provider, model id and API, no credential in
+ * it — so a model an extension registers at run time (as claude-bridge does:
+ * its claude models appear in neither models.json nor models-store.json) is
+ * named there, and stays named after the last role naming it moves off it.
+ * When every given folder has such a list, model choices are only the models
+ * every folder's list names, each named "provider/model" as the Chains file
+ * names it, and a model the Chains file names that no list holds (a hand-typed
+ * typo included) is no longer a choice, though get still shows the stored
+ * value. A folder with no list yet — no session has started there since the
+ * extension began writing lists — falls back to what this program read
+ * before: its models.json custom providers and models-store.json catalogues,
+ * and every model the Chains file itself already names counts as a choice.
+ * Seat choices and move-at fields are the logins signed in across those
  * folders, read from auth.json by provider name only. A credential is never
  * copied into a field, printed or written: auth.json values and any apiKey in
- * models.json are ignored outright.
+ * models.json are ignored outright, and the registered-model list carries
+ * none to ignore.
  *
  * A seat group (seats naming more than one login) is stored as the bare model
  * with its seats, and the extension rejects a seat group whose bare model
@@ -143,10 +153,12 @@ const readJsonObject = (path) => {
 
 /**
  * One pi folder's part of what this Mac can run: its models by "provider/model"
- * with the API each speaks, its providers' APIs and base URLs (for move-at
- * defaults), and its signed-in logins by name only. The values inside
- * auth.json and any apiKey inside models.json are credentials; this reads the
- * names and model rows and never copies a credential anywhere.
+ * with the API each speaks — its registered-model list where one stands, else
+ * the models its models files name — and whether a readable list stands there;
+ * its providers' APIs and base URLs (for move-at defaults),
+ * and its signed-in logins by name only. The values inside auth.json and any
+ * apiKey inside models.json are credentials; this reads the names and model
+ * rows and never copies a credential anywhere.
  */
 const folderKnowledge = (dir) => {
 	const models = new Map();
@@ -223,10 +235,43 @@ const folderKnowledge = (dir) => {
 		}
 	}
 
+	// The folder's registered-model list: the models pi registered in the folder
+	// when a session last started there (or its chain models were registered
+	// again), by provider, model id and API. Where a readable list stands it is
+	// what this folder knows — a provider an extension registers appears in
+	// neither models file yet is listed here — and where none stands yet (no
+	// list, an unreadable one, or one holding no models array) the folder falls
+	// back to the models its files name, returned as no list at all. The chain
+	// roles are pi-chains' own virtual models and never a choice, listed or not.
+	let registeredModels;
+	const registeredList = readJsonObject(join(dir, "registered-models.json"));
+
+	if (!("problem" in registeredList) && Array.isArray(registeredList.file.models)) {
+		registeredModels = new Map();
+
+		for (const entry of registeredList.file.models) {
+			if (!isObject(entry)) {
+				continue;
+			}
+
+			const provider = asString(entry.provider);
+			const id = asString(entry.id);
+
+			if (provider === undefined || provider.length === 0 || provider === "chain" || id === undefined || id.length === 0) {
+				continue;
+			}
+
+			const api = asString(entry.api);
+
+			noteProvider(provider, api, undefined);
+			registeredModels.set(`${provider}/${id}`, api);
+		}
+	}
+
 	const auth = readJsonObject(join(dir, "auth.json"));
 	const logins = "problem" in auth ? [] : Object.keys(auth.file);
 
-	return { models, providerApis, providerBaseUrls, logins };
+	return { models: registeredModels ?? models, hasRegisteredModelList: registeredModels !== undefined, providerApis, providerBaseUrls, logins };
 };
 
 /**
@@ -280,12 +325,17 @@ const chainsModels = (file) => {
 
 /**
  * What every given pi folder offers together: the models every folder knows
- * (with an API), plus every model the Chains file names, the logins signed in
- * across the folders, and each login's default move-at percent from what its
- * providers' models speak.
+ * (with an API), the logins signed in across the folders, and each login's
+ * default move-at percent from what its providers' models speak. A folder
+ * knows its registered-model list where one stands, and its models files
+ * where none stands yet, so the intersection runs over whichever each folder
+ * has. Every model the Chains file names is a choice beside those — unless
+ * every given folder has a list, in which case a chains-only model is no
+ * longer a choice and only the intersection stands.
  */
 const discover = (agentDirs, file) => {
 	const folders = agentDirs.map(folderKnowledge);
+	const everyFolderHasList = folders.length > 0 && folders.every((folder) => folder.hasRegisteredModelList);
 	const modelApis = new Map();
 
 	for (const qualified of folders[0]?.models.keys() ?? []) {
@@ -298,9 +348,11 @@ const discover = (agentDirs, file) => {
 		modelApis.set(qualified, api);
 	}
 
-	for (const qualified of chainsModels(file)) {
-		if (!modelApis.has(qualified)) {
-			modelApis.set(qualified, undefined);
+	if (!everyFolderHasList) {
+		for (const qualified of chainsModels(file)) {
+			if (!modelApis.has(qualified)) {
+				modelApis.set(qualified, undefined);
+			}
 		}
 	}
 

@@ -21,6 +21,18 @@
  * Move-at percents stay Mac-only: a project's "accounts" key, if it has one, is ignored. Edits
  * to the project file are re-read at the session's next request, as edits to the Mac's file are.
  *
+ * When a session starts in a pi folder, and again when a re-read of the Chains files registers
+ * or unregisters a chain role, pi-chains writes that folder's registered-model list to
+ * registered-models.json in the folder (pi's agent folder, as above): every model pi has
+ * registered there, by provider, model id and the API it speaks, the chain roles themselves
+ * excluded, and no credential in it — a model object can carry provider headers, so only those
+ * three fields are ever written. pi-chains-config offers the models every given folder's list
+ * names, which is how a model an extension registers at run time (such as pi-claude-bridge's)
+ * becomes a choice there even though no models file names it, and stays one after the last role
+ * naming it moves off it. A folder with no list yet — no session has started there since this
+ * writing began — is read by pi-chains-config from its models files instead. A failed write is
+ * reported once and never stops the session.
+ *
  * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
  * session goes back up to the highest entry above the seat that answered last that may take the
  * request, even when it fell to a lower entry earlier: a message from the person, a continuation
@@ -1101,13 +1113,18 @@ const isDue = (marks: Marks, account: string, now: number): boolean => {
 const isAvailable = (marks: Marks, account: string, now: number): boolean =>
 	!isUsedUp(marks, account, now) || isDue(marks, account, now);
 
-/** Replace the shared file in one move, so another agent never reads half of it. */
-const writeSharedFile = (file: SharedFile): void => {
-	const path = accountsPath();
+/** Write text to a file in one move: a temporary file beside it, renamed over it, so no reader sees half of it. */
+const writeFileInOneMove = (path: string, text: string): void => {
 	mkdirSync(dirname(path), { recursive: true });
 	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, `${JSON.stringify(file, null, 2)}\n`);
+
+	writeFileSync(temp, text);
 	renameSync(temp, path);
+};
+
+/** Replace the shared file in one move, so another agent never reads half of it. */
+const writeSharedFile = (file: SharedFile): void => {
+	writeFileInOneMove(accountsPath(), `${JSON.stringify(file, null, 2)}\n`);
 };
 
 /**
@@ -1720,6 +1737,10 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 		if (changes.length > 0) {reloadDetails.reason = changes;}
 
 		logRoutingEvent(reloadDetails);
+
+		// The chain models were registered or unregistered again, so the folder's
+		// registered-model list is written afresh, as at session start.
+		if (changes.length > 0) {writeRegisteredModels(ctx);}
 	} catch (error) {
 		reportWarning(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`, ctx);
 	}
@@ -2808,6 +2829,47 @@ const scheduleResumeTimer = (
 };
 
 /**
+ * Write this pi folder's registered-model list, registered-models.json in pi's agent folder:
+ * every model pi has registered there by provider, model id and API, deduplicated and sorted,
+ * the chain roles excluded because they are pi-chains' own virtual models, never a physical
+ * model a Chain entry can name. Only those three fields leave the registry: a model object
+ * can carry provider headers, and a credential is never written. The list is written to a
+ * temporary file beside it and renamed over it in one move, so no reader sees half of it. A failure
+ * to read the registry or write the file is reported once and never stops the session: the
+ * settings program falls back to the folder's models files while no list stands there.
+ */
+const writeRegisteredModels = (ctx: ExtensionContext): void => {
+	const path = join(getAgentDir(), "registered-models.json");
+
+	try {
+		const listed = new Map<string, { provider: string; id: string; api?: string }>();
+
+		for (const model of ctx.modelRegistry.getAll()) {
+			if (typeof model.provider !== "string" || model.provider.length === 0 || model.provider === "chain") {continue;}
+
+			if (typeof model.id !== "string" || model.id.length === 0) {continue;}
+
+			const qualified = `${model.provider}/${model.id}`;
+
+			if (!listed.has(qualified)) {
+				listed.set(
+					qualified,
+					typeof model.api === "string" && model.api.length > 0
+						? { provider: model.provider, id: model.id, api: model.api }
+						: { provider: model.provider, id: model.id },
+				);
+			}
+		}
+
+		const models = [...listed.values()].sort((left, right) => `${left.provider}/${left.id}`.localeCompare(`${right.provider}/${right.id}`));
+
+		writeFileInOneMove(path, `${JSON.stringify({ models }, null, 2)}\n`);
+	} catch (error) {
+		reportOnce(`chains: cannot write the registered-model list ${path}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * At session start, arm the timed resume again when this session stopped for usage in an
  * earlier life: its branch's last assistant message is the route's used-up error and its
  * model is still that Chain role. The timer comes from the shared file's marks, as at the
@@ -2824,6 +2886,10 @@ const onSessionStart = (
 	live: LiveChains,
 	resumes: ResumeState,
 ): void => {
+	// Every extension has registered its models by session start, so this folder's
+	// registered-model list is complete now, extension models included.
+	writeRegisteredModels(ctx);
+
 	const role = usageStopRoleOf(ctx, live);
 
 	if (role) {scheduleResumeTimer(pi, resumes, live, ctx, role, "due now");}

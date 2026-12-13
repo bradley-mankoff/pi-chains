@@ -338,6 +338,29 @@ const assertNoSecret = (text: string): void => {
 	}
 };
 
+/** Write one pi folder's registered-model list, as a pi session started in that folder writes it. */
+const writeRegisteredList = (agentDir: string, models: Array<{ provider: string; id: string; api: string }>): void => {
+	writeFileSync(join(agentDir, "registered-models.json"), `${JSON.stringify({ models }, null, 2)}\n`);
+};
+
+/** Every given folder's registered-model list, holding the models both folders' files name plus one only an extension registers. */
+const writeRegisteredListsForEveryFolder = (workspace: Workspace): void => {
+	const models = [
+		{ provider: "claude-bridge", id: "claude-sonnet-5-5", api: "claude-bridge" },
+		{ provider: "codex-a", id: "sol", api: "openai-codex-responses" },
+		{ provider: "codex-a", id: "terra", api: "openai-codex-responses" },
+		{ provider: "codex-b", id: "sol", api: "openai-codex-responses" },
+	];
+
+	for (const agentDir of workspace.agentDirs) {
+		writeRegisteredList(agentDir, models);
+	}
+};
+
+/** The model choices a get document offers for one role. */
+const modelChoicesOf = (document: GetDocument, role: string): Array<string> =>
+	(fieldOf(document, `chain.${role}`).entryFields?.find((entryField) => entryField.id === "model")?.choices ?? []).map((choice) => choice.id);
+
 test("get prints a bar-config/1 document with the roles field, one entries field per role and one move-at field per signed-in login", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);
@@ -1309,6 +1332,72 @@ test("get --project drops a role with a malformed entry in its project chain, as
 	const document = getProjectDocument(workspace, "example/app");
 
 	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "work" }]);
+});
+
+test("get offers a model that appears only in every folder's registered-model list", () => {
+	const workspace = makeWorkspace();
+
+	writeRegisteredListsForEveryFolder(workspace);
+
+	const document = getDocument(workspace);
+
+	assert.ok(modelChoicesOf(document, "pm").includes("claude-bridge/claude-sonnet-5-5"), "claude-bridge/claude-sonnet-5-5 is not offered");
+});
+
+test("get does not offer a model the Chains file names that no registered-model list holds, once every folder has a list, though it still shows the stored value", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ghost-provider/typo-model", thinking: "high" }] }, null, 2)}\n`,
+	);
+	writeRegisteredListsForEveryFolder(workspace);
+
+	const document = getDocument(workspace);
+
+	assert.ok(!modelChoicesOf(document, "pm").includes("ghost-provider/typo-model"), "ghost-provider/typo-model is offered");
+	assert.deepEqual(fieldOf(document, "chain.pm").value, [
+		{ model: "ghost-provider/typo-model", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("set accepts a model that appears only in every folder's registered-model list", () => {
+	const workspace = makeWorkspace();
+
+	writeRegisteredListsForEveryFolder(workspace);
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.pm": [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.pm, [{ model: "claude-bridge/claude-sonnet-5-5", thinking: "low" }]);
+});
+
+test("get falls back to the folder files and the Chains file's own models when a folder has no registered-model list yet", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({ accounts: {}, pm: [{ model: "ext-bridge/opus-1", thinking: "high" }] }, null, 2)}\n`,
+	);
+	writeRegisteredList(workspace.agentDirs[0], [
+		{ provider: "claude-bridge", id: "claude-sonnet-5-5", api: "claude-bridge" },
+		{ provider: "codex-a", id: "sol", api: "openai-codex-responses" },
+	]);
+
+	const document = getDocument(workspace);
+
+	const choices = modelChoicesOf(document, "pm");
+
+	assert.ok(choices.includes("ext-bridge/opus-1"), "ext-bridge/opus-1 is not offered though one folder has no list");
+	assert.ok(choices.includes("codex-a/sol"), "codex-a/sol is not offered");
 });
 
 test("sending a get --project document straight back as set --project leaves the project file's roles as they were", () => {

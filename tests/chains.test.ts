@@ -395,6 +395,15 @@ const readJsonLines = <T>(path: string): Array<T> =>
 				})
 		: [];
 
+/** The models in one registered-model list's text, each as it was written; undefined when the text holds no such list. */
+const registeredModelsOf = (text: string): Array<{ provider: string; id: string; api: string }> | undefined => {
+	const parsed: unknown = JSON.parse(text);
+
+	if (!isJsonObject(parsed) || !("models" in parsed) || !Array.isArray(parsed.models)) {return undefined;}
+
+	return parsed.models.filter(isRecordObject<{ provider: string; id: string; api: string }>);
+};
+
 const makeWorkspace = (options: Options = {}): Workspace => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-chains-"));
 	const home = join(dir, "home");
@@ -4411,6 +4420,66 @@ test("fast: true on an entry of another API warns again after the Chains file is
 			["claude-bridge", "opus", "high"],
 		]);
 		assert.equal(run.stderr.split("remove fast from this entry").length - 1, 2, run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("starting a session writes the pi folder's registered-model list, including a model only an extension registers and no credential", () => {
+	const workspace = makeWorkspace();
+
+	try {
+		runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		const listPath = join(workspace.agentDir, "registered-models.json");
+		const text = readFileSync(listPath, "utf8");
+		const models = registeredModelsOf(text);
+
+		assert.ok(models, `registered-model list is not a models list: ${text}`);
+
+		assert.ok(
+			models.some((model) => model.provider === "test" && model.id === "alpha" && model.api === "chains-test"),
+			"the list has no test/alpha, the model only the test provider extension registered",
+		);
+		assert.ok(
+			models.some((model) => model.provider === "claude-bridge" && model.id === "claude-opus-5-5" && model.api === "claude-bridge"),
+			"the list has no claude-bridge/claude-opus-5-5",
+		);
+		assert.ok(!models.some((model) => model.provider === "chain"), "the list offers a chain role as a physical model");
+		assert.ok(!text.includes("test-key"), "the list carries a credential");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a re-read registers a chain role again, the folder's registered-model list is written again", async () => {
+	const workspace = makeWorkspace();
+	const listPath = join(workspace.agentDir, "registered-models.json");
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => {
+					rmSync(listPath, { force: true });
+					rewriteChainsFile(workspace, JSON.stringify({ ...chains, extra: [{ model: "test/beta", thinking: "low" }] }));
+				},
+			},
+			{ prompt: "say hello again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+
+		const models = registeredModelsOf(readFileSync(listPath, "utf8"));
+
+		assert.ok(models, "no registered-model list was rewritten");
+		assert.ok(
+			models.some((model) => model.provider === "test" && model.id === "beta" && model.api === "chains-test"),
+			"the rewritten list has no test/beta",
+		);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
