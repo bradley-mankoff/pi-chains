@@ -113,7 +113,7 @@
  * The pane publishes one footer status under the key chains-usage, describing whatever model
  * the pane is using at that moment: the login's name, how much of its 5-hour window is spent
  * in percent and when the window resets ("claude-bridge 5h 42% · resets 19:30"), colored
- * green, yellow, orange or red by how full the window is, or "<login> 5h usage unknown" in
+ * green, orange or red by how full the window is, or "<login> 5h usage unknown" in
  * gray when the login is known but no reading for it is still ahead of its reset time. The
  * login follows the model in use: on a Chain role it is the login the latest routed request
  * went to — a fallback's or a climb's answer included — and before the first request the
@@ -122,7 +122,10 @@
  * and on a model switch, before any request goes out. For a model picked by hand the login
  * is the model's provider, when pi-chains can map the model to a login: a Claude or Codex
  * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
- * reading covers it. A model pi-chains cannot map to a login, no model, and a Chain with no
+ * reading covers it; an answer on such a hand-picked model records its reading exactly as a
+ * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
+ * same per-login reading, so it shows its percent after it answers and feeds the planned
+ * marks below. A model pi-chains cannot map to a login, no model, and a Chain with no
  * login that may take the next request clear the status rather than leave a stale login
  * showing. The planned move and the status read the same per-login reading, recorded before
  * either uses it, so they never disagree, and publishing the status adds no provider request
@@ -379,7 +382,6 @@ const MODEL_STATUS_KEY = "chains-model";
 /** ANSI escapes for the status text: a fg color by band, gray for unknown, and the reset that ends either. Orange has no standard ANSI code, so it takes the 256-color palette's. */
 const ANSI_RESET = "\u001b[0m";
 const ANSI_GREEN = "\u001b[32m";
-const ANSI_YELLOW = "\u001b[33m";
 const ANSI_ORANGE = "\u001b[38;5;208m";
 const ANSI_RED = "\u001b[31m";
 const ANSI_GRAY = "\u001b[90m";
@@ -1262,12 +1264,12 @@ type UsageStatus = { account: string | undefined; publisher: UsageStatusPublishe
 const usageStatuses = new Map<string, UsageStatus>();
 
 /**
- * The ANSI color of a percent spent, by the bands usage-bar colors its windows with (its
- * `severity` in ContentView.swift: orange from 60 percent, red from 85), with yellow from
- * 40 percent below orange: green below 40, yellow 40 to 59, orange 60 to 84, red from 85.
+ * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
+ * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
+ * 229-233), the canonical source, is green below 60 percent, orange from 60, red from 85,
+ * and gray for unknown (handled where a reading is missing, not here).
  */
-const usageColorOf = (percent: number): string =>
-	percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : percent >= 40 ? ANSI_YELLOW : ANSI_GREEN;
+const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
 
 /**
  * The footer status text for one login: "<login> 5h <percent>% · resets <HH:MM>" in the band's
@@ -2036,7 +2038,11 @@ const applyFiveHourReading = (
 };
 
 /**
- * One provider answer's 5-hour reading, attributed to the login the router sent that request to.
+ * One provider answer's 5-hour reading, attributed to the login the router sent that request to,
+ * or, for a model picked by hand, to the login that model maps to (handPickedLoginOf): a
+ * hand-picked model's answer records its reading exactly as a routed answer does, into the same
+ * per-login reading, so it feeds both the footer status and the planned marks. A hand-picked
+ * model that maps to no login records nothing, as its status shows nothing.
  * A successful answer on its own never touches a planned mark: those clear used-up marks
  * (onTurnEnd), and a login past its threshold answered successfully by definition.
  *
@@ -2060,17 +2066,30 @@ const onProviderResponse = (
 ): void => {
 	const model = ctx.model;
 
-	if (!model || model.provider !== "chain") {return;}
+	if (!model) {return;}
 
-	const routedRequest = lastRouted.current;
+	let routed: RoutedRequest;
 
-	if (!routedRequest || routedRequest.role !== model.id) {return;}
+	if (model.provider === "chain") {
+		const routedRequest = lastRouted.current;
+
+		if (!routedRequest || routedRequest.role !== model.id) {return;}
+
+		routed = { ...routedRequest };
+	} else {
+		const account = handPickedLoginOf(model);
+
+		if (account === undefined) {return;}
+
+		// No router sent this request, so there is no role and no tier: the routing lines a
+		// reading writes name the hand-picked model by its login and model, as its seat does.
+		routed = { role: "hand-picked", account, model: model.id, api: typeof model.api === "string" ? model.api : "", provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier: undefined };
+	}
 
 	const now = Date.now();
 	// Captured while this ctx is live, for the reading this answer starts: an OpenCode Go
 	// reading is applied whenever its fetch arrives, when this ctx may be stale.
 	const captured: CapturedContext = capturedOf(ctx);
-	const routed = { ...routedRequest };
 	const sessionKey = captured.session ?? "";
 
 	// This answer came from this login, so it is the login the session's footer status now

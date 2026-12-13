@@ -1,12 +1,20 @@
 /**
- * A person picking a model by hand, as a test stands in for it: a `/pickmodel`
- * command that sets the session's model to the one CHAINS_TEST_PICK_MODEL names
- * ("provider/model"), as the /model command and model cycling do, and then says
- * so in a notice the TUI driver can wait for. pi shows the switch this
- * extension makes as model_select, exactly as it shows a person's own switch,
- * without the test driving pi's model selector by keystrokes.
+ * A person picking a model or a thinking level by hand, as a test stands in for it: a
+ * `/pickmodel` command that sets the session's model to the one CHAINS_TEST_PICK_MODEL names
+ * ("provider/model"), as the /model command and model cycling do, and a `/pickthinking`
+ * command that sets the session's thinking level to the one CHAINS_TEST_PICK_THINKING names,
+ * as the /think command and level cycling do; each then says so in a notice the TUI driver
+ * can wait for. pi shows the switch this extension makes as model_select, and the level
+ * change as thinking_level_select, exactly as it shows a person's own, without the test
+ * driving pi's selectors by keystrokes.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+const isThinkingLevel = (value: string): value is ThinkingLevel => THINKING_LEVELS.some((level) => level === value);
 
 export default function modelSwitch(pi: ExtensionAPI): void {
 	pi.registerCommand("pickmodel", {
@@ -24,6 +32,22 @@ export default function modelSwitch(pi: ExtensionAPI): void {
 
 			await pi.setModel(model);
 			ctx.ui.notify(`picked ${spec}`, "info");
+		},
+	});
+
+	pi.registerCommand("pickthinking", {
+		description: "Set the session's thinking level to CHAINS_TEST_PICK_THINKING, as picking a thinking level by hand does",
+		handler: async (_args, ctx) => {
+			const level = process.env.CHAINS_TEST_PICK_THINKING ?? "";
+
+			if (!isThinkingLevel(level)) {
+				ctx.ui.notify(`no such thinking level ${level}`, "error");
+
+				return;
+			}
+
+			pi.setThinkingLevel(level);
+			ctx.ui.notify(`picked thinking ${level}`, "info");
 		},
 	});
 }
