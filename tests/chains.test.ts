@@ -19,6 +19,8 @@ const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
+const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
+const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -202,6 +204,9 @@ const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
 
+/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. */
+type StatusRecord = { key: string; text: string | null };
+
 /** What one pi process printed, asked its provider, and wrote to its session and the Mac's marks. */
 type PiOutput = {
 	status: number | null;
@@ -215,6 +220,8 @@ type PiOutput = {
 	marks: SharedMarks;
 	/** The Mac's planned marks, from the shared file, by login to reset time and reading. */
 	plannedMarks: Record<string, PlannedMark>;
+	/** Every footer status the recording interface stub saw, in the order pi received them. */
+	statuses: Array<StatusRecord>;
 };
 
 type Options = {
@@ -280,6 +287,14 @@ type Options = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
 	openCodeGoUsageDelayMs?: number;
+	/** Record every footer status the session publishes, through the recording interface stub. */
+	recordStatus?: boolean;
+	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
+	tuiSettleMs?: number;
+	/** The "provider/model" the model-switch fixture's /pickmodel command picks by hand, as a person picking a model would. */
+	pickModel?: string;
+	/** The thinking level the model-switch fixture's /pickthinking command picks by hand, as a person picking a thinking level would. */
+	pickThinking?: string;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -316,6 +331,12 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The model the /pickmodel command picks, when a test sets one. */
+	pickModel?: string;
+	/** The thinking level the /pickthinking command picks, when a test sets one. */
+	pickThinking?: string;
+	/** The file the recording interface stub appends each published footer status to, when a test records them. */
+	statusLog?: string;
 	runs: number;
 };
 
@@ -424,6 +445,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		payloadModel: options.payloadModel,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
+		pickModel: options.pickModel,
+		pickThinking: options.pickThinking,
 	};
 
 	mkdirSync(agentDir, { recursive: true });
@@ -447,6 +470,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 
 	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
 
+	if (options.recordStatus) {workspace.statusLog = join(dir, "statuses.jsonl");}
+
 	if (options.openCodeGoUsage !== undefined) {
 		workspace.openCodeGoUsage = join(dir, "opencode-go-usage.json");
 		writeFileSync(workspace.openCodeGoUsage, JSON.stringify(options.openCodeGoUsage));
@@ -466,11 +491,19 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	const agentDir = options.agentDir ?? workspace.agentDir;
 	const sessionsBefore = new Set(sessionFiles(join(agentDir, "sessions")));
 	// An AI node of a Run does not pass -e: it loads the extension from its agent
-	// folder's extensions/, the way pi discovers an installed extension.
-	const extensions = options.fromPiFolder ? ["-e", testProvider] : ["-ne", "-e", testProvider, "-e", chainsExtension];
+	// folder's extensions/, the way pi discovers an installed extension. The status
+	// recorder loads first when a test records statuses: it wraps setStatus at session
+	// start, so a status the Chains extension publishes at its own session start is
+	// recorded too, not only the ones published after an answer.
+	const recorderFirst = options.recordStatus ? ["-e", statusRecorderExtension] : [];
+	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, "-e", chainsExtension];
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
+	}
+
+	if (workspace.pickModel || workspace.pickThinking) {
+		extensions.push("-e", modelSwitchExtension);
 	}
 
 	if (options.cachedCompaction) {
@@ -542,6 +575,15 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
+	if (workspace.pickModel !== undefined) {env.CHAINS_TEST_PICK_MODEL = workspace.pickModel;}
+	else {delete env.CHAINS_TEST_PICK_MODEL;}
+
+	if (workspace.pickThinking !== undefined) {env.CHAINS_TEST_PICK_THINKING = workspace.pickThinking;}
+	else {delete env.CHAINS_TEST_PICK_THINKING;}
+
+	if (workspace.statusLog !== undefined) {env.CHAINS_TEST_STATUS_LOG = workspace.statusLog;}
+	else {delete env.CHAINS_TEST_STATUS_LOG;}
+
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: options.cwd ?? workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
 
@@ -560,6 +602,7 @@ const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number |
 		accounts: readAccounts(accountsPath(workspace)),
 		marks: readMarks(accountsPath(workspace)),
 		plannedMarks: readPlannedMarks(accountsPath(workspace)),
+		statuses: workspace.statusLog !== undefined ? readJsonLines<StatusRecord>(workspace.statusLog) : [],
 	};
 };
 
@@ -825,6 +868,9 @@ const runPiTuiIn = async (
 ): Promise<PiOutput> => {
 	const launch = launchPiIn(workspace, args, options);
 	const env = { ...launch.env, TERM: launch.env.TERM || "xterm-256color" };
+
+	if (options.tuiSettleMs !== undefined) {env.CHAINS_TEST_TUI_SETTLE_MS = String(options.tuiSettleMs);}
+
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
 
 	const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
@@ -909,6 +955,21 @@ const runPi = (args: Array<string>, options: Options = {}): PiOutput => {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 };
+
+/** Every footer status published under one key, in the order pi received them. */
+const statusRecordsOf = (run: PiOutput, key: string): Array<StatusRecord> => run.statuses.filter((record) => record.key === key);
+
+/** The last footer status published under one key, as the person would see it, or undefined when none was published or it was cleared. */
+const lastStatusOf = (run: PiOutput, key: string): string | undefined => statusRecordsOf(run, key).at(-1)?.text ?? undefined;
+
+/** The last footer status published under the chains-usage key, as the person would see it, or undefined when none was published or it was cleared. */
+const usageStatusOf = (run: PiOutput): string | undefined => lastStatusOf(run, "chains-usage");
+
+/** Every footer status published under the chains-model key, in the order pi received them. */
+const modelStatusRecordsOf = (run: PiOutput): Array<StatusRecord> => statusRecordsOf(run, "chains-model");
+
+/** The last footer status published under the chains-model key, as the person would see it, or undefined when none was published or it was cleared. */
+const modelStatusOf = (run: PiOutput): string | undefined => lastStatusOf(run, "chains-model");
 
 /** The roles `pi --list-models chain` offers, read from its table of models. */
 const listedRoles = (stdout: string): Array<string> =>
@@ -4511,6 +4572,600 @@ test("a routed request sent at the priority tier adds \"serviceTier\": \"priorit
 		const falls = readRoutingLog(workspace).filter((line) => line.event === "fall_after_usage_limit");
 		assert.equal(falls.length, 1, JSON.stringify(readRoutingLog(workspace)));
 		assert.equal(falls[0].serviceTier, "priority");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** The reset time a status shows, as hours and minutes in local time, for a reset time in epoch milliseconds. */
+const resetsHHMM = (resetMs: number): string => {
+	const at = new Date(resetMs);
+
+	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+};
+
+test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after an anthropic answer carrying 5-hour headers, the footer status names the anthropic login", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "anthropic/opus", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "anthropic/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32manthropic 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked claude-bridge answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/opus"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked anthropic answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "anthropic/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "anthropic/opus"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32manthropic 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked Codex answer whose 300-minute window carries the reading, the footer status shows its percent in green at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const headers = {
+		headers: {
+			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("secondary", 42, 300, resetSeconds).headers,
+		},
+	};
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "codex-a/terra": headers },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "codex-a/terra"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked OpenCode Go answer, its own usage check runs and the footer status shows its rolling percent in green at 42 percent", async () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "opencode-go/flash"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 500 });
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked Claude answer at 95 percent writes a planned mark for its login, the same way a routed reading does", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, resetSeconds) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "claude-bridge/opus", "say hello"]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+		assert.equal(run.plannedMarks["claude-bridge"].utilization, 95);
+		assert.ok(Math.abs(Date.parse(run.plannedMarks["claude-bridge"].resetsAt) - resetSeconds * 1000) < 1000);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Codex answer whose 300-minute window carries the reading, the footer status shows it in green at 42 percent", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const headers = {
+		headers: {
+			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("secondary", 42, 300, resetSeconds).headers,
+		},
+	};
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": headers },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after OpenCode Go's usage check answers, the footer status shows its rolling percent and reset time", async () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 500 });
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 10 percent shows the footer status in green", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.1, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 10% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 70 percent shows the footer status in orange", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.7, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 70% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 59 percent shows the footer status in green", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.59, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 59% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 60 percent shows the footer status in orange", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.6, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 60% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 85 percent shows the footer status in red", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.85, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 85% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex answer with no usage headers shows the login's usage as unknown in gray", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the shown reset time passes, the footer status turns to unknown until a new reading arrives", async () => {
+	const resetSeconds = Math.floor((Date.now() + 2000) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 4000 });
+		assert.equal(usageStatusOf(run), "\u001b[90mclaude-bridge 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with no interface publishes no footer status in print mode and does not fail", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const printed = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	assert.equal(usageStatusOf(printed), undefined);
+	assert.equal(printed.status, 0);
+});
+
+test("a session with no interface publishes no footer status in RPC mode and does not fail", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const rpc = await runPiRpcIn(workspace, [{ prompt: "say hello" }], { recordStatus: true });
+		assert.equal(usageStatusOf(rpc), undefined);
+		assert.equal(rpc.status, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after an answer on chain/pm, the chains-model status reads as pi's footer does for the model that answered", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/pm"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) pm → claude-opus-5-5 • high\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("before the first answer on a Chain role, the chains-model status reads the role alone", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/pm"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusRecordsOf(run)[0]?.text, "\u001b[90m(chain) pm\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a fallback, the chains-model status names the model and thinking level that answered", async () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work → sol • max\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a hand-picked model, the chains-model status reads its provider, model and thinking level", async () => {
+	const workspace = makeWorkspace({
+		settings: { defaultThinkingLevel: "high" },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/claude-opus-5-5"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(claude-bridge) claude-opus-5-5 • high\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a hand-picked reasoning model at thinking off, the chains-model status reads thinking off", async () => {
+	const workspace = makeWorkspace({
+		settings: { defaultThinkingLevel: "off" },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/claude-opus-5-5"], "say hello", "answered by claude-opus-5-5", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(modelStatusOf(run), "\u001b[90m(claude-bridge) claude-opus-5-5 • thinking off\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the thinking level changes, the chains-model status changes to the new level", async () => {
+	const workspace = makeWorkspace({
+		settings: { defaultThinkingLevel: "high" },
+		recordStatus: true,
+		pickThinking: "low",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "claude-bridge/claude-opus-5-5"], "/pickthinking", "picked thinking low", { recordStatus: true, tuiSettleMs: 300 });
+		assert.deepEqual(
+			modelStatusRecordsOf(run).map((record) => record.text),
+			["\u001b[90m(claude-bridge) claude-opus-5-5 \u2022 high\u001b[0m", "\u001b[90m(claude-bridge) claude-opus-5-5 \u2022 low\u001b[0m"],
+		);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session with no interface publishes no chains-model status in print mode and does not fail", () => {
+	const run = runPi(["-p", "--model", "chain/pm", "say hello"], {
+		chainsFile: JSON.stringify({ pm: [{ model: "claude-bridge/claude-opus-5-5", thinking: "high" }] }),
+		recordStatus: true,
+	});
+
+	assert.deepEqual(modelStatusRecordsOf(run), []);
+	assert.equal(run.status, 0);
+});
+
+test("one header reading both sets the footer status and writes the planned mark that moves the next message", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 95% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+		assert.equal(run.plannedMarks["claude-bridge"].utilization, 95);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("switching to a hand-picked model changes the chains-usage text to its login at once, before any request", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		pickModel: "anthropic/opus",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked anthropic/opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.deepEqual(
+			statusRecordsOf(run, "chains-usage").map((record) => record.text),
+			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", "\u001b[90manthropic 5h usage unknown\u001b[0m"],
+		);
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane on a Chain role shows, before its first request, the login the next request will go to, skipping used-up and planned logins", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "claude-bridge": inAnHour() },
+		plannedAccounts: { "codex-a": { resetsAt: inAnHour(), utilization: 95 } },
+		recordStatus: true,
+		// Picking the Chain's own model by hand keeps the pane open on a notice the driver can wait
+		// for, without sending the request this test is about: the status under test is the one the
+		// pane published at session start, and this run sends no request at all.
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane on a seat-group entry shows, before its first request, the seat its turn names", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
+		// One session has already started on a seat, so the turn this pane would take names codex-b.
+		seatTurns: 1,
+		recordStatus: true,
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-b 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a request falls back to another seat, the chains-usage text names the login that answered", async () => {
+	const limit = limitFor("codex-a");
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		headers: { "codex-b/sol": codexWindow("primary", 42, 300, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-b 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a resumed pane climbs back to a higher entry, the chains-usage text names the login that answered", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		headers: { "codex-a/terra": codexWindow("primary", 42, 300, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const first = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(first, [["opencode-go", "flash", "max"]]);
+		// The top entry has usage again, as when its used-up mark is removed between messages.
+		writeAccounts(accountsPath(workspace), {});
+		const priorRecords = statusRecordsOf(first, "chains-usage").length;
+		const second = await runPiTuiIn(workspace, ["--session", firstSessionFile(workspace), "--model", "chain/work"], "say again", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(second, [["codex-a", "terra", "high"]]);
+		assert.equal(statusRecordsOf(second, "chains-usage").slice(priorRecords)[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assert.equal(usageStatusOf(second), `\u001b[32mcodex-a 5h 42% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("switching to a model pi-chains cannot map to a login clears the chains-usage text rather than showing a stale login", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		pickModel: "test/alpha",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked test/alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.deepEqual(
+			statusRecordsOf(run, "chains-usage").map((record) => record.text),
+			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", null],
+		);
+		assert.deepEqual(run.requests, []);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
