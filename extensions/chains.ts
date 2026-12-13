@@ -9,12 +9,20 @@
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
  *
- * A request goes to the first entry whose account has usage left. A new message from the person goes
- * back to the highest entry with usage, even when the session fell to a lower entry earlier: a cold
- * cache for one request costs less than running on the fallback model for the rest of a long session.
- * Any other request in the turn — a continuation after a tool result, a retry, or a direct request —
- * stays on the seat that answered last while its account has usage, so a session keeps its prompt cache
- * and never changes model mid-turn. An entry names one model on one account, "provider/model", or one
+ * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
+ * session goes back up to the highest entry above the seat that answered last that may take the
+ * request, even when it fell to a lower entry earlier: a message from the person, a continuation
+ * after a tool result, a turn a custom message started (as the Factory's Notices start a Manager's
+ * turns, with triggerTurn) and a direct request climb alike, so a pane driven by Notices climbs as
+ * well as one the person types into. A seat may take a person's message when its account has usage,
+ * when its used-up mark's reset time has passed, or when it is due its 15-minute retry probe; it may
+ * take any other request only when it has no used-up mark or its mark's reset time has passed, and
+ * it is neither blocked by a live planned mark nor cooling after a non-usage error, so a due probe
+ * alone does not draw a non-user climb — the probe still runs for requests that flow to it anyway,
+ * as a fresh or falling request does. The one exception is a pi retry of a request that just failed,
+ * which stays on the seat it failed on, so a transient error does not bounce between entries. The
+ * cost accepted is one cold-cache request per climb, which costs less than running on the fallback
+ * model for the rest of a long session. An entry names one model on one account, "provider/model", or one
  * model on a group of seats
  * (GLOSSARY.md, `Seat`), written with "seats": when a session's seat runs out it moves to
  * the same model on the next seat of the group, and only when every seat is used up does it
@@ -102,8 +110,8 @@
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
  * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
- * back on a new message from the person, a mark set, a mark cleared, a planned mark set, a planned
- * mark cleared, a planned move, a retry probe claimed and a Chains file re-read that validated.
+ * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
+ * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed and a Chains file re-read that validated.
  * Each line names the time, the event, the session, the role, the login and model the session
  * left and the login and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
@@ -283,6 +291,7 @@ type RoutingLine = {
 	role: string;
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
+	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
 };
@@ -300,6 +309,7 @@ type RoutingEventDetails = {
 	session: string | null;
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
+	reason?: string;
 	resetsAt?: number;
 	utilization?: number;
 };
@@ -1196,6 +1206,8 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 		to: details.to,
 	};
 
+	if (details.reason !== undefined) {line.reason = details.reason;}
+
 	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
 
 	if (details.utilization !== undefined) {line.utilization = details.utilization;}
@@ -1407,21 +1419,35 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			const seatsFrom = (entry: number, from: number): Array<SeatRef> =>
 				entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
 
-			// On a new message from the person, climb back to the highest entry above the one that
-			// answered last whose account may take the request. A cold cache for that one request costs
-			// less than running on the fallback for the rest of a long session. The climb only ever
-			// moves to a lower entry index, so moving between seats of the same entry never counts as
-			// climbing, and a session already on the highest entry with usage stays where it is. Within
-			// the entry climbed to, the seat is the session's turn, as for a fresh entry.
+			// On any request but a pi retry, climb back to the highest entry above the one that
+			// answered last whose account may take the request: a message from the person, a
+			// continuation partway through a long turn, a turn a custom message started and a direct
+			// request alike, so a pane driven by Notices climbs as well as one the person types into.
+			// A cold cache for that one request costs less than running on the fallback for the rest
+			// of a long session. A pi retry of a request that just failed is the one exception: it
+			// stays on the seat it failed on, so a transient error does not bounce between entries.
+			// A person's message may climb onto a due retry probe, as today; any other request climbs
+			// only to a seat with no used-up mark or whose mark's reset time has passed, so a
+			// continuation partway through a turn does not jump to a still-marked account just to probe
+			// it and bounce back if the probe fails. The probe still runs for requests that flow to
+			// that account anyway, in the fresh and falling order below. Planned-blocked, cooling
+			// seats never draw a climb, for any reason.
+			// The climb only ever moves to a lower entry index, so moving between seats of the same
+			// entry never counts as climbing, and a session already on the highest entry with usage
+			// stays where it is. Within the entry climbed to, the seat is the session's turn, as for
+			// a fresh entry.
+			const mayClimb = (at: SeatRef): boolean =>
+				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, accountAt(entries, at), now) && !plannedBlocked(at);
+
 			let chosen: SeatRef | undefined;
 			let climbFrom: SeatRef | undefined;
 
-			if (request.reason === "user" && previous) {
+			if (request.reason !== "retry" && previous) {
 				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
 					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
-					if (!entries[entry].seats.some((_, seat) => mayTake({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+					if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
+					chosen = seatsFrom(entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
 				}
 
 				if (chosen !== undefined) {climbFrom = previous;}
@@ -1471,15 +1497,16 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			// and its models' base URL, which is how an OpenCode Go login is known.
 			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "" };
 
-			// A climb back to a higher entry on a new message from the person, where this route chose to go.
+			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
-				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen) });
+				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason });
 			}
 
 			// A continuation whose last assistant message failed is the request a fall moved to this seat:
 			// agent_before_settle continued the session here, and this route chose where it went. A pi
-			// retry is not a fall, and a climb on a new message from the person is logged as a climb.
-			if (request.reason === "continuation") {
+			// retry is not a fall, and a climb on any non-retry request is logged only as a climb, not
+			// also as a fall naming the higher entry it climbed to.
+			if (request.reason === "continuation" && !climbFrom) {
 				const failed = [...request.messages].reverse().find((message) => message.role === "assistant");
 
 				if (failed && failed.role === "assistant" && failed.stopReason === "error" && failed.errorMessage) {

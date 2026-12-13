@@ -18,6 +18,7 @@ import { test } from "node:test";
 const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
+const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -72,6 +73,7 @@ type RoutingLine = {
 	role: string;
 	from: RoutingSeat | null;
 	to: RoutingSeat | null;
+	reason?: string;
 	resetsAt?: string;
 	utilization?: number;
 };
@@ -234,6 +236,10 @@ type Options = {
 	piChainsFile?: string;
 	/** The account whose mark the test provider's probe tool removes when it runs, as though its usage came back mid-turn. */
 	probeClearsAccount?: string;
+	/** The account whose mark the test provider's probe tool makes due its retry probe when it runs, as though 15 minutes passed mid-turn. */
+	probeAgesAccount?: string;
+	/** The account whose mark a request the test provider fails removes before answering, as though another session cleared it while the request was in flight. */
+	failureClearsAccount?: string;
 	/** The login whose planned mark the test provider removes from the shared file at each new message, as though another session's reading or the reset itself cleared it while this session sat idle. */
 	inputClearsPlannedAccount?: string;
 	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
@@ -244,6 +250,8 @@ type Options = {
 	plannedAccounts?: Record<string, PlannedMark>;
 	/** Load the cached-compaction add-on beside the Chains extension, as every pi folder on this Mac has it. */
 	cachedCompaction?: boolean;
+	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
+	notice?: boolean;
 	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
 	cacheRead?: number;
 	/** How long, in milliseconds, the probe tool waits when it runs. */
@@ -268,6 +276,10 @@ type Workspace = {
 	paneChainsFile?: string;
 	/** The account the probe tool clears when it runs, when a test sets one. */
 	probeClearsAccount?: string;
+	/** The account the probe tool makes due its retry probe when it runs, when a test sets one. */
+	probeAgesAccount?: string;
+	/** The account a failing request clears before answering, when a test sets one. */
+	failureClearsAccount?: string;
 	/** The login whose planned mark the test provider clears at each new message, when a test sets one. */
 	inputClearsPlannedAccount?: string;
 	/** The prompt-cache read the test provider reports, when a test sets one. */
@@ -369,6 +381,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const workspace: Workspace = {
 		dir, home, agentDir, chainsFile, stateHome, runs: 0,
 		probeClearsAccount: options.probeClearsAccount,
+		probeAgesAccount: options.probeAgesAccount,
+		failureClearsAccount: options.failureClearsAccount,
 		inputClearsPlannedAccount: options.inputClearsPlannedAccount,
 		cacheRead: options.cacheRead,
 		probeDelayMs: options.probeDelayMs,
@@ -419,6 +433,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// folder's extensions/, the way pi discovers an installed extension.
 	const extensions = options.fromPiFolder ? ["-e", testProvider] : ["-ne", "-e", testProvider, "-e", chainsExtension];
 
+	if (options.notice) {
+		extensions.push("-e", noticeExtension);
+	}
+
 	if (options.cachedCompaction) {
 		assert.ok(cachedCompactionExtension, "the cached-compaction add-on is not installed where this Mac keeps it; set PI_CACHED_COMPACTION_EXTENSION to its index.ts");
 		extensions.push("-e", cachedCompactionExtension);
@@ -454,11 +472,15 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
 	else {delete env.XDG_STATE_HOME;}
 
-	if (workspace.probeClearsAccount) {env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT = workspace.probeClearsAccount;}
-	else {delete env.CHAINS_TEST_PROBE_CLEARS_ACCOUNT;}
+	const setAccountEnv = (name: string, account: string | undefined): void => {
+		if (account) {env[name] = account;}
+		else {delete env[name];}
+	};
 
-	if (workspace.inputClearsPlannedAccount) {env.CHAINS_TEST_INPUT_CLEARS_PLANNED = workspace.inputClearsPlannedAccount;}
-	else {delete env.CHAINS_TEST_INPUT_CLEARS_PLANNED;}
+	setAccountEnv("CHAINS_TEST_PROBE_CLEARS_ACCOUNT", workspace.probeClearsAccount);
+	setAccountEnv("CHAINS_TEST_PROBE_AGES_ACCOUNT", workspace.probeAgesAccount);
+	setAccountEnv("CHAINS_TEST_FAILURE_CLEARS_ACCOUNT", workspace.failureClearsAccount);
+	setAccountEnv("CHAINS_TEST_INPUT_CLEARS_PLANNED", workspace.inputClearsPlannedAccount);
 
 	if (workspace.cacheRead !== undefined) {env.CHAINS_TEST_CACHE_READ = String(workspace.cacheRead);}
 	else {delete env.CHAINS_TEST_CACHE_READ;}
@@ -573,7 +595,7 @@ const runPiTogetherIn = (
  */
 const runPiRpcIn = async (
 	workspace: Workspace,
-	steps: Array<{ prompt: string; after?: () => void }>,
+	steps: Array<{ prompt: string; after?: () => void } | { compact: true; after?: () => void }>,
 	options: Options = {},
 ): Promise<PiOutput> => {
 	const launch = launchPiIn(workspace, ["--mode", "rpc", "--model", "chain/work"], options);
@@ -615,13 +637,13 @@ const runPiRpcIn = async (
 		child.on("close", (status) => resolve(status));
 	});
 
-	const waitForSettled = async (expected: number): Promise<void> => {
+	const waitFor = async (description: string, reached: () => boolean): Promise<void> => {
 		const deadline = Date.now() + 60_000;
 
-		while (settled < expected) {
+		while (!reached()) {
 			if (Date.now() > deadline) {
 				child.kill("SIGKILL");
-				throw new Error(`the RPC session never settled after prompt ${expected}; stderr ended: ${stderr.slice(-500)}`);
+				throw new Error(`the RPC session never ${description}; stderr ended: ${stderr.slice(-500)}`);
 			}
 
 			await new Promise((resolve) => {
@@ -630,9 +652,18 @@ const runPiRpcIn = async (
 		}
 	};
 
+	let prompts = 0;
+
 	for (const [index, step] of steps.entries()) {
-		child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
-		await waitForSettled(index + 1);
+		if ("compact" in step) {
+			child.stdin.write(`${JSON.stringify({ id: `compact-${index}`, type: "compact" })}\n`);
+			await waitFor(`answered compact-${index}`, () => records.some((record) => record.id === `compact-${index}`));
+		} else {
+			child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
+			prompts++;
+			await waitFor(`settled after prompt ${prompts}`, () => settled >= prompts);
+		}
+
 		step.after?.();
 	}
 
@@ -1936,7 +1967,7 @@ test("in a seat group, a user message never moves the session to the group's oth
 	}
 });
 
-test("a continuation request after a tool result stays on the seat that answered last even when a higher entry has usage again", () => {
+test("a continuation request after a tool result climbs back to the top entry when the top entry has usage again", () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [
@@ -1960,10 +1991,210 @@ test("a continuation request after a tool result stays on the seat that answered
 		assertReached(run, [
 			["opencode-go", "flash", "max"],
 			["opencode-go", "flash", "max"],
-			["opencode-go", "flash", "max"],
+			["codex-a", "terra", "high"],
 		]);
 		assert.ok(run.requests[1].accounts["codex-a"], "the top entry was still used up when the probe turn began");
 		assert.equal(run.requests[2].accounts["codex-a"], undefined, "the top entry had usage again by the continuation");
+		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
+		assert.equal(climbs.length, 1);
+		assert.equal(climbs[0].reason, "continuation");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a turn started by a custom message with triggerTurn climbs back to the top entry when the top entry has usage again", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), {}),
+			},
+			{ prompt: "/notice" },
+		], { notice: true });
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const notices = run.session.filter((entry) => entry.type === "custom_message");
+		assert.equal(notices.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
+		assert.equal(climbs.length, 1);
+		assert.equal(climbs[0].reason, "continuation");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a direct request climbs back to the top entry when the top entry has usage again", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		// A compaction pi can prepare from this short session: it keeps almost nothing verbatim.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), {}),
+			},
+			{ compact: true },
+		]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
+		assert.equal(climbs.length, 1);
+		assert.equal(climbs[0].reason, "direct");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pi retry of a request that failed on a lower entry stays on the seat it failed on even when a higher entry has usage again", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		failures: { "opencode-go/flash": { message: "provider overloaded: the server is busy", times: 1 } },
+		failureClearsAccount: "codex-a",
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.ok(run.requests[0].accounts["codex-a"], "the top entry was still used up when the failed request began");
+		assert.equal(run.requests[1].accounts["codex-a"], undefined, "the top entry had usage again by the retry");
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "climb_back").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a continuation does not climb back onto a higher entry whose login carries a live planned mark", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		plannedAccounts: { "codex-a": { resetsAt: inAnHour(), utilization: 99 } },
+		probeClearsAccount: "codex-a",
+	});
+
+	try {
+		const run = runPiIn(workspace, [
+			"-p",
+			"--model",
+			"chain/work",
+			"say hello",
+			"call the probe tool, then say hello",
+		]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(run.requests[2].accounts["codex-a"], undefined, "the top entry's used-up mark was gone by the continuation");
+		assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "climb_back").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a continuation does not climb back onto a higher entry that is still marked used up but due its retry probe", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		probeAgesAccount: "codex-a",
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		const byContinuation = run.requests[1].accounts["codex-a"];
+		assert.ok(byContinuation, "the top entry was still marked used up when the continuation began");
+		assert.ok(Date.parse(byContinuation.triedAt) <= Date.now() - 15 * 60_000, "the top entry was due its retry probe by the continuation");
+		assert.ok(run.accounts["codex-a"], "the top entry's used-up mark was left in place, not claimed or cleared");
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "climb_back").length, 0);
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "retry_probe").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a continuation that climbs back after a non-usage failure on the lower entry writes only the climb_back line, not also a fall_after_error", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": inAnHour() },
+		failures: { "opencode-go/flash": { message: "fetch failed: socket reset", after: 1, times: 1 } },
+		failureClearsAccount: "codex-a",
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["codex-a"], undefined, "the top entry had usage again by the continuation");
+		const lines = readRoutingLog(workspace);
+		const climbs = lines.filter((line) => line.event === "climb_back");
+		assert.equal(climbs.length, 1, JSON.stringify(lines));
+		assert.equal(climbs[0].reason, "continuation");
+		assert.deepEqual(climbs[0].from, { account: "opencode-go", model: "flash" });
+		assert.deepEqual(climbs[0].to, { account: "codex-a", model: "terra" });
+		assert.equal(lines.filter((line) => line.event === "fall_after_error").length, 0, JSON.stringify(lines));
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -2047,6 +2278,7 @@ test("a session that climbs back to a higher entry on a new message from the per
 		assert.deepEqual(climbs[0].from, { account: "opencode-go", model: "flash" });
 		assert.deepEqual(climbs[0].to, { account: "codex-a", model: "terra" });
 		assert.equal(climbs[0].role, "work");
+		assert.equal(climbs[0].reason, "user");
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
