@@ -644,6 +644,7 @@ const runPiRpcIn = async (
 		| { waitForSettled: number; timeoutMs?: number; after?: () => void | Promise<void> }
 		| { waitMs: number; after?: () => void | Promise<void> }
 		| { setModel: { provider: string; modelId: string }; after?: () => void | Promise<void> }
+		| { availableModels: true; after?: () => void | Promise<void> }
 	>,
 	options: Options = {},
 ): Promise<PiOutput> => {
@@ -705,6 +706,9 @@ const runPiRpcIn = async (
 		for (const [index, step] of steps.entries()) {
 			if ("waitMs" in step) {
 				await sleep(step.waitMs);
+			} else if ("availableModels" in step) {
+				child.stdin.write(`${JSON.stringify({ id: `models-${index}`, type: "get_available_models" })}\n`);
+				await waitFor(`answered models-${index}`, () => records.some((record) => record.id === `models-${index}`));
 			} else if ("setModel" in step) {
 				child.stdin.write(`${JSON.stringify({ id: `set-model-${index}`, type: "set_model", provider: step.setModel.provider, modelId: step.setModel.modelId })}\n`);
 				await waitFor(`answered set-model-${index}`, () => records.some((record) => record.id === `set-model-${index}`));
@@ -1216,6 +1220,51 @@ test("an edit to the project file reaches the next request of a running session 
 		);
 
 		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "alpha", "low"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role added to the project file while a session runs becomes a usable model in that session without a reload", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const projectFile = writeProjectChainsFile(
+			workspace.agentDir,
+			"example/app.json",
+			JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+		);
+
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+
+		const run = await runPiRpcIn(
+			workspace,
+			[
+				{
+					prompt: "say hello",
+					after: () =>
+						rewriteProjectChainsFile(
+							projectFile,
+							JSON.stringify({
+								work: [{ model: "test/beta", thinking: "max" }],
+								extra: [{ model: "test/alpha", thinking: "low" }],
+							}),
+						),
+				},
+				{ prompt: "say again" },
+				{ setModel: { provider: "chain", modelId: "extra" } },
+				{ prompt: "say once more" },
+			],
+			{ cwd: repo },
+		);
+
+		assertReached(run, [
+			["test", "beta", "max"],
 			["test", "beta", "max"],
 			["test", "alpha", "low"],
 		]);
@@ -2499,7 +2548,7 @@ test("a malformed Chains file edit keeps the last good entries and is reported o
 	}
 });
 
-test("a role added to and a role removed from the Chains file shows one line naming /reload and registers nothing", async () => {
+test("a role added to the Chains file while a session runs becomes a usable model in that session without a reload", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [{ model: "test/alpha", thinking: "high" }],
@@ -2516,22 +2565,256 @@ test("a role added to and a role removed from the Chains file shows one line nam
 						workspace,
 						JSON.stringify({
 							work: [{ model: "test/alpha", thinking: "high" }],
-							extra: [{ model: "test/beta", thinking: "max" }],
+							scout: [{ model: "test/beta", thinking: "max" }],
+							extra: [{ model: "test/beta", thinking: "medium" }],
 						}),
 					),
 			},
 			{ prompt: "say goodbye" },
+			{ setModel: { provider: "chain", modelId: "extra" } },
 			{ prompt: "say again" },
 		]);
 
 		assertReached(run, [
 			["test", "alpha", "high"],
 			["test", "alpha", "high"],
+			["test", "beta", "medium"],
+		]);
+		assert.ok(!run.stderr.includes("extra"), run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** The error message of the one request in a run that failed, as the session recorded it. */
+const failedRequestMessageOf = (run: PiOutput): string => {
+	const failed = run.session.filter((entry) => entry.message?.stopReason === "error");
+
+	assert.equal(failed.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+
+	return failed[0].message?.errorMessage ?? "";
+};
+
+/** One model in a get_available_models response, as the test reads its provider and id. */
+type AvailableModel = { provider?: unknown; id?: unknown };
+
+/** A get_available_models RPC response, as the test reads it back. */
+type AvailableModelsRecord = { command?: string; success?: unknown; data?: { models?: Array<AvailableModel> } };
+
+/** The chain role ids one RPC session's model list offered, from its get_available_models response. */
+const chainRoleIdsIn = (stdout: string): Array<string> => {
+	const records = stdout.split("\n").filter(Boolean).flatMap((line): Array<AvailableModelsRecord> => {
+		try {
+			const parsed: unknown = JSON.parse(line);
+
+			return isRecordObject<AvailableModelsRecord>(parsed) ? [parsed] : [];
+		} catch {
+			return [];
+		}
+	});
+
+	const record = records.find((candidate) => candidate.command === "get_available_models");
+
+	assert.ok(record, "the session never answered get_available_models");
+	assert.equal(record.success, true, JSON.stringify(record));
+	assert.ok(record.data !== undefined, JSON.stringify(record));
+	assert.ok(Array.isArray(record.data.models), JSON.stringify(record));
+
+	return record.data.models.flatMap((model): Array<string> =>
+		model.provider === "chain" && typeof model.id === "string" ? [model.id] : [],
+	);
+};
+
+test("a role removed from the Chains file disappears from the running session's model list while kept roles keep working", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ availableModels: true },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
 			["test", "alpha", "high"],
 		]);
-		assert.equal(run.stderr.split("run /reload").length - 1, 1, run.stderr);
-		assert.match(run.stderr, /adds role "extra"/);
-		assert.match(run.stderr, /removes role "scout"/);
+		assert.deepEqual(chainRoleIdsIn(run.stdout), ["work"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session already on a removed role fails its next request with a message naming the removed role", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [["test", "beta", "max"]]);
+
+		assert.match(failedRequestMessageOf(run), /scout/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("the routing log records the re-registration when a role is added and a role is removed from the Chains file", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+							extra: [{ model: "test/beta", thinking: "medium" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+
+		const reloads = readRoutingLog(workspace).filter((line) => line.event === "chains_reloaded");
+
+		assert.equal(reloads.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.match(reloads[0].reason ?? "", /adds role "extra"/);
+		assert.match(reloads[0].reason ?? "", /removes role "scout"/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role with an empty list in the Mac's Chains file registers no model and warns about nothing", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			extra: [],
+		}),
+	});
+
+	try {
+		const listed = runPiIn(workspace, ["--list-models", "chain"]);
+
+		assert.deepEqual(listedRoles(listed.stdout), ["work"]);
+		assert.ok(!listed.stderr.includes("extra"), listed.stderr);
+		assert.ok(!listed.stderr.includes("not a non-empty list"), listed.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role empty in the Mac's Chains file becomes usable when entries are added while a session runs", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			extra: [],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+							extra: [{ model: "test/beta", thinking: "medium" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ setModel: { provider: "chain", modelId: "extra" } },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "beta", "medium"],
+		]);
+		assert.ok(!run.stderr.includes("extra"), run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role emptied in the Mac's Chains file while a session runs on it fails its next request naming the role", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			extra: [{ model: "test/beta", thinking: "medium" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "extra" } },
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+							extra: [],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [["test", "beta", "medium"]]);
+
+		assert.match(failedRequestMessageOf(run), /extra/);
+		assert.ok(!run.stderr.includes("not a non-empty list"), run.stderr);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

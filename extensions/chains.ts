@@ -174,21 +174,23 @@
  * seat or entry. A turn stops once every distinct seat of the Chain has failed in it, so a Chain
  * that fails everywhere ends with the last error instead of looping.
  *
- * Every role's model is registered once, when pi loads this extension, and never from a
- * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). Registration stays
- * once-only, but the entries behind a registered role live in a holder the router reads at
- * each request: before routing, the extension checks the Chains file's modification time and
- * size against its last read, and when either changed it reads and validates the file again
- * and replaces each registered role's entries in its holder, so an edit (a reordered Chain, a
- * changed model, thinking level or seat list) reaches every live pane at its next request,
- * Run nodes included, with no /reload. A file that fails validation keeps the last good
- * entries for every role and is reported once per change, as a malformed file is at load. A
- * role the edit adds or removes cannot be registered or unregistered in a live session, so
- * it is reported in one line naming /reload, and the removed role keeps its last good entries
- * until then. The session handlers read the handler's ctx and the shared file only, and ask
- * pi to compact through the ctx they were handed, never through pi.*; the timed resume
- * above is sent by its timer callback, not by a handler.
+ * Every role's model is registered when pi loads this extension, and the entries behind a
+ * registered role live in a holder the router reads at each request: before routing, the
+ * extension checks the Chains files' modification times and sizes against their last reads,
+ * and when either changed it reads and validates the files again and replaces each registered
+ * role's entries in its holder, so an edit (a reordered Chain, a changed model, thinking level
+ * or seat list) reaches every live pane at its next request, Run nodes included, with no
+ * /reload. When a re-read changes the set of roles — from either file — it registers each added
+ * role's model and unregisters each removed role's through pi's virtual-model registration,
+ * which pi applies at once after start-up: a new role is usable within seconds, a removed role
+ * leaves the model list, and a session already on a removed role fails its next request with a
+ * message naming the role. A role named with an empty list in the Mac's file registers no model
+ * until entries appear, and a role the edit empties leaves the same way as a removed one. A file
+ * that fails validation keeps the last good entries for every role and is reported once per
+ * change, as a malformed file is at load, and a validated re-read that changed the role list
+ * records that in its chains_reloaded routing line. The session handlers ask pi to compact
+ * through the ctx they were handed; the one pi.* call a re-read makes is the (un)registration
+ * above, and the timed resume is sent by its timer callback, not by a handler.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -295,17 +297,19 @@ type SharedFile = JsonObject;
 
 /**
  * One read of the Chains file: the Chains by role, each login's move threshold from "accounts",
- * the report for each malformed role or accounts entry, and every role the file names, malformed
- * ones included — or the problem that kept the whole file from being read as one JSON object.
+ * the report for each malformed role or accounts entry, every role the file names, malformed
+ * ones included, and the roles it names with an empty list — a role with no entries yet, which
+ * registers no model and reports nothing — or the problem that kept the whole file from being
+ * read as one JSON object.
  */
 type ChainsRead =
-	| { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds; rolesInFile: Array<string> }
+	| { chains: Chains; emptyRoles: Array<string>; errors: Array<string>; moveThresholds: MoveThresholds; rolesInFile: Array<string> }
 	| { problem: string };
 
 /** The current entries of one registered role. The router reads through this holder at each request, so a re-read Chains file replaces the entries in place and every live pane sees them at its next request. */
 type ChainHolder = { entries: Chain };
 
-/** Every registered role's holder, keyed by role. Registration is once-only, so this set of roles never changes in a live session. */
+/** Every registered role's holder, keyed by role. A re-read adds a holder for a role the edit added and drops one for a role it removed, registering and unregistering that role's model to match. */
 type ChainsHolders = Record<string, ChainHolder>;
 
 /** When the Chains file last changed, as its path, modification time and size name it. */
@@ -328,9 +332,13 @@ type ProjectChainsRead =
  * the project file as last read, the working folder and project file the stamps belong to, and the
  * misplaced-"fast" warnings already shown for the files as last read, which a re-read clears,
  * and the file each role's current entries came from (the Mac's or its project's), so a warning
- * about an entry names the file holding that entry.
+ * about an entry names the file holding that entry. It also holds the extension API and the last
+ * routed request a re-read needs to register a role the edit added, because registration after
+ * start-up is applied by pi at once.
  */
 type LiveChains = {
+	pi: ExtensionAPI;
+	lastRouted: LastRoutedHolder;
 	holders: ChainsHolders;
 	sources: Record<string, string>;
 	moveThresholds: MoveThresholds;
@@ -368,7 +376,7 @@ type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
 /** One seat a routing line names: the login a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated — its reason naming any roles the re-read added or removed when it re-registered them. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
@@ -826,6 +834,7 @@ const readChains = (path: string): ChainsRead => {
 	if ("problem" in read) {return { problem: read.problem };}
 
 	const chains: Chains = {};
+	const emptyRoles: Array<string> = [];
 	const moveThresholds: MoveThresholds = {};
 	const errors: Array<string> = [];
 
@@ -851,6 +860,14 @@ const readChains = (path: string): ChainsRead => {
 			continue;
 		}
 
+		// An empty list is a role with no entries yet — the settings program adds a new role
+		// that way — so it registers no model and reports nothing, where a malformed role in
+		// the Mac's file is reported. Entries added later register it live, as any added role.
+		if (Array.isArray(value) && value.length === 0) {
+			emptyRoles.push(key);
+			continue;
+		}
+
 		// One bad role does not take the other Chains with it.
 		const chain = readChain(key, value);
 
@@ -864,14 +881,14 @@ const readChains = (path: string): ChainsRead => {
 		for (const warning of chain.warnings) {errors.push(`chains: ${path} ${warning}`);}
 	}
 
-	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
+	return { chains, emptyRoles, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
 };
 
 /**
  * Read a project's Chains file: the Chains file's shape, holding only the roles it overrides. A
  * role with a non-empty list replaces the Mac's role of the same name whole; an empty list removes
- * that role for the project, and is a removal here rather than the malformed role the Mac's file
- * reports it as. Move-at percents stay Mac-only, so a project's reserved "accounts" key is ignored
+ * that role for the project, and is a removal here where the Mac's file reads an empty list as a
+ * role with no entries yet. Move-at percents stay Mac-only, so a project's reserved "accounts" key is ignored
  * whole. One bad role is reported beside the others, which stand.
  */
 const readProjectChains = (path: string): ProjectChainsRead => {
@@ -908,8 +925,8 @@ const readProjectChains = (path: string): ProjectChainsRead => {
 	return { chains, errors, removals, invalid, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
 };
 
-/** The effective Chains and every role the files behind them name: what a session runs on, and what a re-read compares against the registered roles. */
-type EffectiveChains = { chains: Chains; rolesInFile: Array<string> };
+/** The effective Chains, every role the files behind them name, and the roles among them with no entries: what a session runs on, and what a re-read compares against the registered roles. */
+type EffectiveChains = { chains: Chains; emptyRoles: Array<string>; rolesInFile: Array<string> };
 
 /**
  * The effective Chains for one project: the Mac's Chains with the project's overrides in their
@@ -919,13 +936,15 @@ type EffectiveChains = { chains: Chains; rolesInFile: Array<string> };
  * a re-read then leaves its holder untouched and keeps the project's last good entries, exactly
  * as a malformed Mac role keeps its holder, instead of quietly falling back to the Mac's.
  * Every role the effective files name rides beside them, so a re-read can tell a role removed
- * from the effective set from one still named there.
+ * from the effective set from one still named there. A Mac role with an empty list stays empty
+ * unless the project names that role: the project's entries, removal or malformed entry for it
+ * supersede the Mac's empty list whole, as they supersede the Mac's entries.
  */
 const effectiveChains = (
-	mac: { chains: Chains; rolesInFile: Array<string> },
+	mac: { chains: Chains; emptyRoles: Array<string>; rolesInFile: Array<string> },
 	project: ProjectChainsRead | undefined,
 ): EffectiveChains => {
-	if (project === undefined || "problem" in project) {return { chains: { ...mac.chains }, rolesInFile: mac.rolesInFile };}
+	if (project === undefined || "problem" in project) {return { chains: { ...mac.chains }, emptyRoles: mac.emptyRoles, rolesInFile: mac.rolesInFile };}
 
 	const chains = { ...mac.chains };
 
@@ -942,7 +961,9 @@ const effectiveChains = (
 
 	for (const role of removals) {roles.delete(role);}
 
-	return { chains, rolesInFile: [...roles] };
+	const emptyRoles = mac.emptyRoles.filter((role) => !project.rolesInFile.includes(role));
+
+	return { chains, emptyRoles, rolesInFile: [...roles] };
 };
 
 /** The file a role's effective entries came from: its project's file when the project overrides that role with a valid Chain, else the Mac's. */
@@ -1586,15 +1607,17 @@ const stampOfChainsFile = (path: string): ChainsFileStamp => {
  * Re-read the Chains files when either changed since the last read, and replace each registered
  * role's entries in its holder with the effective entries: the Mac's Chains with the project's
  * overrides in their place. Called at each route (and before a planned move is worked out, which
- * runs just before the route it prepares for), never from a registration: roles are registered
- * once at load, so a role the edit adds or removes — from either file — is reported in one line
- * naming /reload and is not registered or unregistered, and a removed role keeps its last good
- * entries. A file that fails validation as a whole keeps the last good entries for every role; a
- * role whose own entry is malformed likewise keeps its holder, while the valid roles still replace
- * theirs. Each outcome is reported once per change, not once per request: the stamps are taken
- * before the read, so later requests see no change until a file changes again. A validated
- * re-read writes one chains_reloaded line. A failure to re-read at all never stops the request.
- * The project is found from the session's working folder, recomputed only when that folder changes.
+ * runs just before the route it prepares for). When the re-read changes the set of roles — a role
+ * added, removed, or emptied in the Mac's file, from either file — each added role is registered
+ * and each removed role unregistered through pi's virtual-model registration, which pi applies
+ * at once after start-up, so the change reaches running sessions with no /reload; the
+ * chains_reloaded line records it in its reason. A file that fails validation as a whole keeps
+ * the last good entries for every role; a role whose own entry is malformed likewise keeps its
+ * holder, while the valid roles still replace theirs. Each outcome is reported once per change,
+ * not once per request: the stamps are taken before the read, so later requests see no change
+ * until a file changes again. A validated re-read writes one chains_reloaded line. A failure to
+ * re-read at all never stops the request. The project is found from the session's working
+ * folder, recomputed only when that folder changes.
  */
 const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: string): void => {
 	const captured = capturedOf(ctx);
@@ -1611,7 +1634,6 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 
 	if (stampsEqual(stamp, live.stamp) && stampsEqual(projectStamp, live.projectStamp)) {return;}
 
-	const projectChanged = !stampsEqual(projectStamp, live.projectStamp);
 	live.stamp = stamp;
 	live.projectStamp = projectStamp;
 
@@ -1645,16 +1667,26 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 
 		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
 		// nothing else; removed comes from every role the effective files name, so a role still
-		// named there, malformed or not, keeps its last good entries and is not reported as removed.
+		// named there, malformed or not, keeps its last good entries — except a role the files
+		// now name with an empty list, which has no entries any more and leaves like a removed one.
 		const added = Object.keys(effective.chains).filter((name) => !(name in live.holders));
-		const removed = Object.keys(live.holders).filter((name) => !effective.rolesInFile.includes(name));
+		const removed = Object.keys(live.holders).filter((name) => !effective.rolesInFile.includes(name) || effective.emptyRoles.includes(name));
 
 		for (const [name, entries] of Object.entries(effective.chains)) {
 			const holder = live.holders[name];
 
+			live.sources[name] = sourceOfRole(name, projectRead, projectPath, path);
+
 			if (holder) {
 				holder.entries = entries;
-				live.sources[name] = sourceOfRole(name, projectRead, projectPath, path);
+			} else {
+				// A role the edit added is registered now, through pi's provider registration, which
+				// pi applies at once after start-up: the model appears in this session's list and
+				// routes through the holder created here, with no /reload.
+				const created: ChainHolder = { entries };
+
+				live.holders[name] = created;
+				register(live, name, created);
 			}
 		}
 
@@ -1668,18 +1700,26 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 			for (const error of projectRead.errors) {reportWarning(error, ctx);}
 		}
 
-		if (added.length > 0 || removed.length > 0) {
-			const changes = [
-				...added.map((name) => `adds role "${name}"`),
-				...removed.map((name) => `removes role "${name}"`),
-			].join(" and ");
-
-			const changedPath = projectChanged && projectPath !== undefined ? projectPath : path;
-
-			reportWarning(`chains: ${changedPath} ${changes}; run /reload to register the new role list`, ctx);
+		// A role the edit removed leaves the model list at once: its holder goes, so no route
+		// reads its last good entries again, and its model is unregistered. A session already
+		// on it fails its next request naming the role (the router throws when its own role
+		// was removed in this re-read; pi's dispatch names the unregistered model after it).
+		for (const name of removed) {
+			delete live.holders[name];
+			delete live.sources[name];
+			live.pi.unregisterVirtualModel("chain", name);
 		}
 
-		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
+		const changes = [
+			...added.map((name) => `adds role "${name}"`),
+			...removed.map((name) => `removes role "${name}"`),
+		].join(" and ");
+
+		const reloadDetails: RoutingEventDetails = { event: "chains_reloaded", role, ...captured, from: null, to: null };
+
+		if (changes.length > 0) {reloadDetails.reason = changes;}
+
+		logRoutingEvent(reloadDetails);
 	} catch (error) {
 		reportWarning(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`, ctx);
 	}
@@ -1697,13 +1737,13 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: ChainHolder, lastRouted: LastRoutedHolder): void => {
+const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
 	const usedUpMessage = (entries: Chain, marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
 
-	pi.registerVirtualModel<RouterState>({
+	live.pi.registerVirtualModel<RouterState>({
 		provider: "chain",
 		id: role,
 		// The role names the model, so the Chains file stays the one place the roles are listed.
@@ -1713,6 +1753,14 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 		thinkingLevels: ["off"],
 		route(request, ctx) {
 			refreshChainsIfChanged(live, ctx, role);
+
+			// This re-read may have removed this very role and unregistered it: the request
+			// fails naming the role instead of running on the holder's last good entries.
+			if (live.holders[role] !== holder) {
+				throw new Error(
+					`chain/${role} was removed from the Chains file: role "${role}" is gone, so this request cannot run on it; choose another model`,
+				);
+			}
 
 			const entries = holder.entries;
 			const now = Date.now();
@@ -1894,7 +1942,7 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 
 			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
 			// and its models' base URL, which is how an OpenCode Go login is known.
-			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
+			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
 			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
@@ -3044,7 +3092,11 @@ export default function chains(pi: ExtensionAPI): void {
 		Object.keys(chains).map((role): [string, string] => [role, sourceOfRole(role, projectRead, projectPath, path)]),
 	);
 
+	const lastRouted: LastRoutedHolder = { current: undefined };
+
 	const live: LiveChains = {
+		pi,
+		lastRouted,
 		holders,
 		sources,
 		moveThresholds,
@@ -3055,11 +3107,10 @@ export default function chains(pi: ExtensionAPI): void {
 		fastWarnings: new Set<string>(),
 	};
 
-	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
 	const resumes: ResumeState = { timers: new Map(), stops: new Map() };
 
-	for (const [role, holder] of Object.entries(holders)) {register(pi, live, role, holder, lastRouted);}
+	for (const [role, holder] of Object.entries(holders)) {register(live, role, holder);}
 
 	for (const error of errors) {console.error(error);}
 
