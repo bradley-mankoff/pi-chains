@@ -9,6 +9,18 @@
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
  *
+ * A project can override some of the Mac's roles without touching the Mac's Chains file. Beside
+ * that file — after resolving links, so every pi folder linked to one Mac file shares the same
+ * project files — a project's file at chains-projects/<owner>/<repo>.json (for a git origin that
+ * names owner/repo) or chains-projects/<folder>.json (named by the main checkout's folder, when
+ * the origin names no owner/repo) holds only the roles it overrides, in the Chains file's shape: such a
+ * role replaces the Mac's role of the same name whole, an empty list removes the role for the
+ * project, and a role only the project names is added for it. A session finds its project from
+ * its working folder's git origin, so a project's Manager, its Epic Managers' worktrees and its
+ * Runs' clones all use the same file; a session outside any git repo uses the Mac's Chains alone.
+ * Move-at percents stay Mac-only: a project's "accounts" key, if it has one, is ignored. Edits
+ * to the project file are re-read at the session's next request, as edits to the Mac's file are.
+ *
  * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
  * session goes back up to the highest entry above the seat that answered last that may take the
  * request, even when it fell to a lower entry earlier: a message from the person, a continuation
@@ -220,9 +232,10 @@
  * whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
  * was written before triedAt existed, and counts as tried long ago.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
 	AgentBeforeSettleEvent,
@@ -298,8 +311,35 @@ type ChainsHolders = Record<string, ChainHolder>;
 /** When the Chains file last changed, as its path, modification time and size name it. */
 type ChainsFileStamp = { path: string; mtimeMs: number; size: number };
 
-/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), the stamp of the file as last read, and the misplaced-"fast" warnings already shown for the file as last read, which a re-read clears. */
-type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp; fastWarnings: Set<string> };
+/**
+ * One read of a project's Chains file: the roles it overrides beside the Mac's, the roles it
+ * removes with an empty list, the roles whose own entry is malformed (so a re-read keeps their
+ * holders instead of falling back to the Mac's entries), the report for each malformed role, and
+ * every role the file names, removed ones included — or the problem that kept the whole file
+ * from being read as one JSON object.
+ */
+type ProjectChainsRead =
+	| { chains: Chains; errors: Array<string>; removals: Array<string>; invalid: Array<string>; rolesInFile: Array<string> }
+	| { problem: string };
+
+/**
+ * The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in
+ * place, so the response handler holds the same object), the stamps of the Mac's Chains file and of
+ * the project file as last read, the working folder and project file the stamps belong to, and the
+ * misplaced-"fast" warnings already shown for the files as last read, which a re-read clears,
+ * and the file each role's current entries came from (the Mac's or its project's), so a warning
+ * about an entry names the file holding that entry.
+ */
+type LiveChains = {
+	holders: ChainsHolders;
+	sources: Record<string, string>;
+	moveThresholds: MoveThresholds;
+	stamp: ChainsFileStamp;
+	projectStamp: ChainsFileStamp | undefined;
+	projectCwd: string;
+	projectPath: string | undefined;
+	fastWarnings: Set<string>;
+};
 
 /** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
 type MoveThresholds = Record<string, number>;
@@ -504,6 +544,9 @@ const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
  */
 const DEFAULT_MIN_CONTEXT_TOKENS = 140_000;
 
+/** How long one git command that finds a session's project may run before its answer is dropped and the Mac's Chains stand alone: a slow git never delays a session. */
+const GIT_COMMAND_TIMEOUT_MS = 5000;
+
 /**
  * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
  * PI_CODING_AGENT_DIR when set and ~/.pi/agent otherwise. A PI_CHAINS_FILE that names no
@@ -525,6 +568,111 @@ const accountsPath = (): string =>
 
 /** The Mac's routing log: one file beside the accounts file, shared by every pi session. */
 const routingLogPath = (): string => join(dirname(accountsPath()), "routing.jsonl");
+
+/**
+ * The folder the Mac's Chains file lives in, after resolving links: every pi folder linked to one
+ * Mac file shares the project files beside it. A file not there yet resolves through its folder's
+ * link, and a folder not there either stays as named.
+ */
+const chainsFileDir = (path: string): string => {
+	try {
+		return dirname(realpathSync(path));
+	} catch {
+		try {
+			return dirname(realpathSync(dirname(path)));
+		} catch {
+			return dirname(path);
+		}
+	}
+};
+
+/** What one git command in a working folder printed, trimmed, or undefined when git is unavailable, the folder is in no repo, or the command failed. */
+const gitText = (cwd: string, args: Array<string>): string | undefined => {
+	try {
+		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: GIT_COMMAND_TIMEOUT_MS });
+
+		if (result.status !== 0) {return undefined;}
+
+		const text = result.stdout.trim();
+
+		return text.length > 0 ? text : undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+/** Whether a string can name one folder or file beside others: non-empty, and neither a dot segment nor a separator. */
+const isPathSegment = (value: string): boolean =>
+	value.length > 0 && value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\");
+
+/**
+ * The owner and repo a git origin names, when it names them as owner/repo: an https, ssh or
+ * scp-style remote of exactly that shape — two path segments, with any ".git" suffix off the
+ * repo. A local path, three or more segments, or any other shape names no owner/repo, and the
+ * caller falls back to the checkout folder's name, so a nested group's first two segments can
+ * never collide with a real owner/repo project's file.
+ */
+const ownerRepoOfOrigin = (origin: string): { owner: string; repo: string } | undefined => {
+	let pathPart: string | undefined;
+
+	if (origin.includes("://")) {
+		try {
+			const url = new URL(origin);
+
+			if (url.protocol === "file:") {return undefined;}
+
+			pathPart = url.pathname;
+		} catch {
+			return undefined;
+		}
+	} else if (/^[^/@:\s]+@[^/:\s]+:/.test(origin)) {
+		pathPart = origin.slice(origin.indexOf(":") + 1);
+	} else if (origin.startsWith("/") || origin.startsWith(".") || origin.startsWith("~") || origin.includes("\\")) {
+		return undefined;
+	} else if (origin.includes(":")) {
+		pathPart = origin.slice(origin.indexOf(":") + 1);
+	} else {
+		pathPart = origin;
+	}
+
+	const segments = pathPart.split("/").filter((segment) => segment.length > 0);
+
+	if (segments.length !== 2) {return undefined;}
+
+	const owner = segments[0];
+	const repoSegment = segments[1];
+	const repo = repoSegment.endsWith(".git") && repoSegment.length > 4 ? repoSegment.slice(0, -4) : repoSegment;
+
+	if (!isPathSegment(owner) || !isPathSegment(repo)) {return undefined;}
+
+	return { owner, repo };
+};
+
+/**
+ * The project file for the project a working folder belongs to, beside the Mac's Chains file:
+ * chains-projects/<owner>/<repo>.json when the repo's git origin names owner/repo, else
+ * chains-projects/<folder>.json named by the main checkout's folder — a linked worktree's common
+ * folder, never the worktree's own — so a project's Manager, its Epic Managers' worktrees and its
+ * Runs' clones all find the same file. Undefined outside any git repo, where the Mac's Chains stand alone.
+ */
+const projectChainsPath = (cwd: string): string | undefined => {
+	const top = gitText(cwd, ["rev-parse", "--show-toplevel"]);
+
+	if (top === undefined) {return undefined;}
+
+	const projectsDir = join(chainsFileDir(chainsPath()), "chains-projects");
+	const origin = gitText(cwd, ["remote", "get-url", "origin"]);
+	const ownerRepo = origin !== undefined ? ownerRepoOfOrigin(origin) : undefined;
+
+	if (ownerRepo !== undefined) {return join(projectsDir, ownerRepo.owner, `${ownerRepo.repo}.json`);}
+
+	const common = gitText(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+	const folder = common !== undefined && basename(common) === ".git" ? basename(dirname(common)) : basename(top);
+
+	if (!isPathSegment(folder)) {return undefined;}
+
+	return join(projectsDir, `${folder}.json`);
+};
 
 /**
  * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has
@@ -718,6 +866,93 @@ const readChains = (path: string): ChainsRead => {
 
 	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
 };
+
+/**
+ * Read a project's Chains file: the Chains file's shape, holding only the roles it overrides. A
+ * role with a non-empty list replaces the Mac's role of the same name whole; an empty list removes
+ * that role for the project, and is a removal here rather than the malformed role the Mac's file
+ * reports it as. Move-at percents stay Mac-only, so a project's reserved "accounts" key is ignored
+ * whole. One bad role is reported beside the others, which stand.
+ */
+const readProjectChains = (path: string): ProjectChainsRead => {
+	const read = readJsonObject(path);
+
+	if ("problem" in read) {return { problem: read.problem };}
+
+	const chains: Chains = {};
+	const removals: Array<string> = [];
+	const invalid: Array<string> = [];
+	const errors: Array<string> = [];
+
+	for (const [key, value] of Object.entries(read.file)) {
+		if (key === "accounts") {continue;}
+
+		if (Array.isArray(value) && value.length === 0) {
+			removals.push(key);
+			continue;
+		}
+
+		const chain = readChain(key, value);
+
+		if ("problem" in chain) {
+			errors.push(`chains: ${path} ${chain.problem}`);
+			invalid.push(key);
+			continue;
+		}
+
+		chains[key] = chain.entries;
+
+		for (const warning of chain.warnings) {errors.push(`chains: ${path} ${warning}`);}
+	}
+
+	return { chains, errors, removals, invalid, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
+};
+
+/** The effective Chains and every role the files behind them name: what a session runs on, and what a re-read compares against the registered roles. */
+type EffectiveChains = { chains: Chains; rolesInFile: Array<string> };
+
+/**
+ * The effective Chains for one project: the Mac's Chains with the project's overrides in their
+ * place — a project role replacing the Mac's whole, an empty project list removing the role, and
+ * a role only the project names added. A project role whose own entry is malformed contributes
+ * no entries and takes the Mac's entries away with it, so the role is absent from the result:
+ * a re-read then leaves its holder untouched and keeps the project's last good entries, exactly
+ * as a malformed Mac role keeps its holder, instead of quietly falling back to the Mac's.
+ * Every role the effective files name rides beside them, so a re-read can tell a role removed
+ * from the effective set from one still named there.
+ */
+const effectiveChains = (
+	mac: { chains: Chains; rolesInFile: Array<string> },
+	project: ProjectChainsRead | undefined,
+): EffectiveChains => {
+	if (project === undefined || "problem" in project) {return { chains: { ...mac.chains }, rolesInFile: mac.rolesInFile };}
+
+	const chains = { ...mac.chains };
+
+	for (const role of [...project.removals, ...project.invalid]) {delete chains[role];}
+
+	Object.assign(chains, project.chains);
+
+	const removals = new Set(project.removals);
+	const roles = new Set(mac.rolesInFile);
+
+	for (const role of project.rolesInFile) {
+		if (!removals.has(role)) {roles.add(role);}
+	}
+
+	for (const role of removals) {roles.delete(role);}
+
+	return { chains, rolesInFile: [...roles] };
+};
+
+/** The file a role's effective entries came from: its project's file when the project overrides that role with a valid Chain, else the Mac's. */
+const sourceOfRole = (
+	role: string,
+	project: ProjectChainsRead | undefined,
+	projectPath: string | undefined,
+	macPath: string,
+): string =>
+	project !== undefined && !("problem" in project) && projectPath !== undefined && role in project.chains ? projectPath : macPath;
 
 // One report per process, so a broken file does not fill a Run's log on every request.
 const reported = new Set<string>();
@@ -1332,6 +1567,10 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 	writeRoutingLog(line, now, details.mode);
 };
 
+/** Whether two file stamps name the same unchanged file, a missing project file counting as no stamp. */
+const stampsEqual = (a: ChainsFileStamp | undefined, b: ChainsFileStamp | undefined): boolean =>
+	a?.path === b?.path && a?.mtimeMs === b?.mtimeMs && a?.size === b?.size;
+
 /** The Chains file's stamp: its path, modification time and size, with -1 for the time and size when the file is not there. */
 const stampOfChainsFile = (path: string): ChainsFileStamp => {
 	try {
@@ -1344,26 +1583,37 @@ const stampOfChainsFile = (path: string): ChainsFileStamp => {
 };
 
 /**
- * Re-read the Chains file when it changed since the last read, and replace each registered
- * role's entries in its holder. Called at each route (and before a planned move is worked
- * out, which runs just before the route it prepares for), never from a registration: roles
- * are registered once at load, so a role the edit adds or removes is reported in one line
- * naming /reload and is not registered or unregistered, and a removed role keeps its last
- * good entries. A file that fails validation as a whole keeps the last good entries for
- * every role; a role whose own entry is malformed likewise keeps its holder, while the
- * file's valid roles still replace theirs. Each outcome is reported once per change, not
- * once per request: the stamp is taken before the read, so later requests see no change
- * until the file changes again. A validated re-read writes one chains_reloaded line. A
- * failure to re-read at all never stops the request.
+ * Re-read the Chains files when either changed since the last read, and replace each registered
+ * role's entries in its holder with the effective entries: the Mac's Chains with the project's
+ * overrides in their place. Called at each route (and before a planned move is worked out, which
+ * runs just before the route it prepares for), never from a registration: roles are registered
+ * once at load, so a role the edit adds or removes — from either file — is reported in one line
+ * naming /reload and is not registered or unregistered, and a removed role keeps its last good
+ * entries. A file that fails validation as a whole keeps the last good entries for every role; a
+ * role whose own entry is malformed likewise keeps its holder, while the valid roles still replace
+ * theirs. Each outcome is reported once per change, not once per request: the stamps are taken
+ * before the read, so later requests see no change until a file changes again. A validated
+ * re-read writes one chains_reloaded line. A failure to re-read at all never stops the request.
+ * The project is found from the session's working folder, recomputed only when that folder changes.
  */
 const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: string): void => {
 	const captured = capturedOf(ctx);
 	const path = chainsPath();
+
+	if (ctx.cwd !== live.projectCwd) {
+		live.projectCwd = ctx.cwd;
+		live.projectPath = projectChainsPath(ctx.cwd);
+	}
+
+	const projectPath = live.projectPath;
 	const stamp = stampOfChainsFile(path);
+	const projectStamp = projectPath === undefined ? undefined : stampOfChainsFile(projectPath);
 
-	if (stamp.path === live.stamp.path && stamp.mtimeMs === live.stamp.mtimeMs && stamp.size === live.stamp.size) {return;}
+	if (stampsEqual(stamp, live.stamp) && stampsEqual(projectStamp, live.projectStamp)) {return;}
 
+	const projectChanged = !stampsEqual(projectStamp, live.projectStamp);
 	live.stamp = stamp;
+	live.projectStamp = projectStamp;
 
 	// Once per change, the way a malformed file is reported at load.
 
@@ -1376,6 +1626,16 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 			return;
 		}
 
+		const projectRead = projectPath === undefined ? undefined : readProjectChains(projectPath);
+
+		if (projectRead !== undefined && "problem" in projectRead) {
+			reportWarning(`chains: ${projectRead.problem}`, ctx);
+
+			return;
+		}
+
+		const effective = effectiveChains(read, projectRead);
+
 		// A misplaced "fast" on an API with no tier warns once per read, at the entry's first
 		// route after the read, so a re-read clears the warnings already shown: a mistake still
 		// in the file warns again on the next route, and one the edit removed stays silent. A
@@ -1384,15 +1644,18 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 		live.fastWarnings.clear();
 
 		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
-		// nothing else; removed comes from every role the file names, so a role still named there,
-		// malformed or not, keeps its last good entries and is not reported as removed.
-		const added = Object.keys(read.chains).filter((name) => !(name in live.holders));
-		const removed = Object.keys(live.holders).filter((name) => !read.rolesInFile.includes(name));
+		// nothing else; removed comes from every role the effective files name, so a role still
+		// named there, malformed or not, keeps its last good entries and is not reported as removed.
+		const added = Object.keys(effective.chains).filter((name) => !(name in live.holders));
+		const removed = Object.keys(live.holders).filter((name) => !effective.rolesInFile.includes(name));
 
-		for (const [name, entries] of Object.entries(read.chains)) {
+		for (const [name, entries] of Object.entries(effective.chains)) {
 			const holder = live.holders[name];
 
-			if (holder) {holder.entries = entries;}
+			if (holder) {
+				holder.entries = entries;
+				live.sources[name] = sourceOfRole(name, projectRead, projectPath, path);
+			}
 		}
 
 		for (const login of Object.keys(live.moveThresholds)) {delete live.moveThresholds[login];}
@@ -1401,13 +1664,19 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 
 		for (const error of read.errors) {reportWarning(error, ctx);}
 
+		if (projectRead !== undefined && !("problem" in projectRead)) {
+			for (const error of projectRead.errors) {reportWarning(error, ctx);}
+		}
+
 		if (added.length > 0 || removed.length > 0) {
 			const changes = [
 				...added.map((name) => `adds role "${name}"`),
 				...removed.map((name) => `removes role "${name}"`),
 			].join(" and ");
 
-			reportWarning(`chains: ${path} ${changes}; run /reload to register the new role list`, ctx);
+			const changedPath = projectChanged && projectPath !== undefined ? projectPath : path;
+
+			reportWarning(`chains: ${changedPath} ${changes}; run /reload to register the new role list`, ctx);
 		}
 
 		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
@@ -1595,10 +1864,13 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
 			const model = ctx.modelRegistry.find(account, entry.model);
+			// The file this role's entries came from, so a warning about an entry names the file
+			// holding it — the project's file for a role it overrides, the Mac's otherwise.
+			const sourcePath = live.sources[role] ?? chainsPath();
 
 			if (!model) {
 				throw new Error(
-					`chains: ${chainsPath()} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
+					`chains: ${sourcePath} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
 
@@ -1614,7 +1886,7 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 				if (!live.fastWarnings.has(key)) {
 					live.fastWarnings.add(key);
 
-					const problem = `chains: ${chainsPath()} gives "${role}" fast: true on ${account}/${entry.model}, whose API ${model.api} has no service tier; remove fast from this entry`;
+					const problem = `chains: ${sourcePath} gives "${role}" fast: true on ${account}/${entry.model}, whose API ${model.api} has no service tier; remove fast from this entry`;
 
 					reportWarning(problem, ctx);
 				}
@@ -2746,15 +3018,43 @@ const onBeforeSettle = (
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const read = readChains(path);
-	const chains: Chains = "problem" in read ? {} : read.chains;
-	const errors: Array<string> = "problem" in read ? [`chains: ${read.problem}`] : read.errors;
+	// The session's project comes from its working folder at load, where no handler's ctx is at
+	// hand yet; a re-read recomputes it from the handler's ctx if that folder ever differs.
+	const projectPath = projectChainsPath(process.cwd());
+	const projectRead = projectPath === undefined ? undefined : readProjectChains(projectPath);
+
+	const chains: Chains =
+		"problem" in read ? {} : effectiveChains(read, projectRead).chains;
+
+	const errors: Array<string> =
+		"problem" in read
+			? [`chains: ${read.problem}`]
+			: [
+					...read.errors,
+					...(projectRead === undefined ? [] : "problem" in projectRead ? [`chains: ${projectRead.problem}`] : projectRead.errors),
+				];
+
 	const moveThresholds: MoveThresholds = "problem" in read ? {} : read.moveThresholds;
 
 	const holders: ChainsHolders = Object.fromEntries(
 		Object.entries(chains).map(([role, entries]): [string, ChainHolder] => [role, { entries }]),
 	);
 
-	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path), fastWarnings: new Set<string>() };
+	const sources: Record<string, string> = Object.fromEntries(
+		Object.keys(chains).map((role): [string, string] => [role, sourceOfRole(role, projectRead, projectPath, path)]),
+	);
+
+	const live: LiveChains = {
+		holders,
+		sources,
+		moveThresholds,
+		stamp: stampOfChainsFile(path),
+		projectStamp: projectPath === undefined ? undefined : stampOfChainsFile(projectPath),
+		projectCwd: process.cwd(),
+		projectPath,
+		fastWarnings: new Set<string>(),
+	};
+
 	const lastRouted: LastRoutedHolder = { current: undefined };
 	const pendingMoves: PendingPlannedMoves = new Map();
 	const resumes: ResumeState = { timers: new Map(), stops: new Map() };

@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -272,6 +272,8 @@ type Options = {
 	payloadModel?: string;
 	/** Resume this session file instead of starting a new session, as pi --session does. */
 	sessionFile?: string;
+	/** The folder the pi process starts in, when a test starts it inside a project repo in the workspace. */
+	cwd?: string;
 	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
 	openCodeGoUsage?: JsonValue;
 	/** Stand in for an OpenCode Go usage service that never answers, for a test that a session never waits on it. */
@@ -531,7 +533,7 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
-	return { commandArgs: ["-ns", ...extensions, ...args], cwd: workspace.dir, env, requestLog, agentDir, sessionsBefore };
+	return { commandArgs: ["-ns", ...extensions, ...args], cwd: options.cwd ?? workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
 
 /** What one finished pi process printed, asked its provider, and left in its session and the Mac's marks. */
@@ -756,6 +758,42 @@ const rewriteChainsFile = (workspace: Workspace, contents: string): void => {
 
 	const later = new Date(Date.now() + 2000);
 	utimesSync(workspace.chainsFile, later, later);
+};
+
+/**
+ * Write a project's Chains file beside a Mac Chains file, under chains-projects/ there, and return
+ * its path: `chainsDir` is the folder the Mac's Chains file lives in (after any link is resolved),
+ * and `relativePath` is "<owner>/<repo>.json" or "<folder>.json" under chains-projects/.
+ */
+const writeProjectChainsFile = (chainsDir: string, relativePath: string, contents: string): string => {
+	const path = join(chainsDir, "chains-projects", relativePath);
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, contents);
+
+	return path;
+};
+
+/** Rewrite a project's Chains file with a later modification time, so the change is unmistakable. */
+const rewriteProjectChainsFile = (path: string, contents: string): void => {
+	writeFileSync(path, contents);
+
+	const later = new Date(Date.now() + 2000);
+	utimesSync(path, later, later);
+};
+
+/** Start a temporary git repo in `dir`, with `origin` as its origin remote when one is given. */
+const makeGitRepo = (dir: string, origin?: string): string => {
+	mkdirSync(dir, { recursive: true });
+
+	const init = spawnSync("git", ["init", "-q", dir], { encoding: "utf8" });
+	assert.equal(init.status, 0, init.stderr);
+
+	if (origin !== undefined) {
+		const remote = spawnSync("git", ["-C", dir, "remote", "add", "origin", origin], { encoding: "utf8" });
+		assert.equal(remote.status, 0, remote.stderr);
+	}
+
+	return dir;
 };
 
 /**
@@ -999,6 +1037,313 @@ test("one bad role in PI_CHAINS_FILE is reported while that file's other roles s
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(run, [["test", "beta", "max"]]);
 		assert.match(run.stderr, new RegExp(`chains: .*${workspace.paneChainsFile}.*"broken" is not a non-empty list`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session in a repo with an origin runs the project file's role in place of the Mac's, while other roles follow the Mac's", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/alpha", thinking: "medium" }],
+		}),
+	});
+
+	try {
+		// The agent folder's Chains file is a link to the one Mac file, so the project file
+		// belongs beside that file, in the folder it links to.
+		const shared = join(workspace.dir, "shared");
+		mkdirSync(shared, { recursive: true });
+		const macChains = join(shared, "mac-chains.json");
+		writeFileSync(macChains, readFileSync(workspace.chainsFile, "utf8"));
+		rmSync(workspace.chainsFile);
+		symlinkSync(macChains, workspace.chainsFile);
+		writeProjectChainsFile(shared, "example/app.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+		const work = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(work, [["test", "beta", "max"]]);
+		const scout = runPiIn(workspace, ["-p", "--model", "chain/scout", "say hello"], { cwd: repo });
+		assertReached(scout, [["test", "alpha", "medium"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role whose project value is an empty list is gone for that project", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/alpha", thinking: "medium" }],
+		}),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ scout: [] }));
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+		const listed = runPiIn(workspace, ["--list-models", "chain"], { cwd: repo });
+		assert.ok(listedRoles(listed.stdout).includes("work"), listed.stdout);
+		assert.ok(!listedRoles(listed.stdout).includes("scout"), listed.stdout);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role only the project names works in that project", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ extra: [{ model: "test/beta", thinking: "max" }] }));
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/extra", "say hello"], { cwd: repo });
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a repo with no origin uses the project file named by its main checkout's folder", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "plainrepo.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+
+		const repo = makeGitRepo(join(workspace.dir, "plainrepo"));
+		const main = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(main, [["test", "beta", "max"]]);
+
+		const commit = spawnSync(
+			"git",
+			["-C", repo, "-c", "user.name=Chains Test", "-c", "user.email=chains-test@example.invalid", "commit", "--allow-empty", "-q", "-m", "init"],
+			{ encoding: "utf8" },
+		);
+
+		assert.equal(commit.status, 0, commit.stderr);
+
+		const worktree = join(workspace.dir, "plain-wt");
+		const added = spawnSync("git", ["-C", repo, "worktree", "add", "-q", worktree], { encoding: "utf8" });
+		assert.equal(added.status, 0, added.stderr);
+
+		const linked = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: worktree });
+		assertReached(linked, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a repo with no origin in a folder with a space uses the project file named by that folder", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "plain repo.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		const repo = makeGitRepo(join(workspace.dir, "plain repo"));
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session outside any git repo uses the Mac's Chains alone", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(
+			workspace.agentDir,
+			"example/app.json",
+			JSON.stringify({
+				work: [{ model: "test/beta", thinking: "max" }],
+				extra: [{ model: "test/beta", thinking: "max" }],
+			}),
+		);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["test", "alpha", "high"]]);
+		const listed = runPiIn(workspace, ["--list-models", "chain"]);
+		assert.ok(!listedRoles(listed.stdout).includes("extra"), listed.stdout);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("two clones of the same origin in different folders find the same project file", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		const first = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+		const second = makeGitRepo(join(workspace.dir, "elsewhere", "clone-b"), "https://github.com/example/app.git");
+		assertReached(runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: first }), [["test", "beta", "max"]]);
+		assertReached(runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: second }), [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an edit to the project file reaches the next request of a running session without a reload", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const projectFile = writeProjectChainsFile(
+			workspace.agentDir,
+			"example/app.json",
+			JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+		);
+
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+
+		const run = await runPiRpcIn(
+			workspace,
+			[
+				{
+					prompt: "say hello",
+					after: () => rewriteProjectChainsFile(projectFile, JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] })),
+				},
+				{ prompt: "say again" },
+			],
+			{ cwd: repo },
+		);
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "alpha", "low"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a malformed project role edit keeps the project's last good entries at the next request", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const projectFile = writeProjectChainsFile(
+			workspace.agentDir,
+			"example/app.json",
+			JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }),
+		);
+
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+
+		const run = await runPiRpcIn(
+			workspace,
+			[
+				{
+					prompt: "say hello",
+					after: () =>
+						rewriteProjectChainsFile(
+							projectFile,
+							JSON.stringify({ work: [{ model: "test/alpha", thinking: "bogus" }] }),
+						),
+				},
+				{ prompt: "say goodbye" },
+				{ prompt: "say again" },
+			],
+			{ cwd: repo },
+		);
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+		assert.ok(run.stderr.includes(realpathSync(projectFile)), run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("fast: true on a project role warns naming the project file, the role and the entry's model", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		const projectFile = writeProjectChainsFile(
+			workspace.agentDir,
+			"example/app.json",
+			JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high", fast: true }] }),
+		);
+
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+
+		assert.equal(run.stderr.split("remove fast from this entry").length - 1, 1, run.stderr);
+		assert.match(run.stderr, new RegExp(`chains: ${realpathSync(projectFile)}.*"work".*claude-bridge/opus.*remove fast from this entry`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an origin with more than two path segments uses the main checkout folder's project file, not its first two segments", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "plaincheckout.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		writeProjectChainsFile(workspace.agentDir, "group/sub.json", JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] }));
+		const repo = makeGitRepo(join(workspace.dir, "plaincheckout"), "https://gitlab.com/group/sub/repo.git");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an edit to the Mac's Chains file reaches a role the project does not override at the next request, while the overridden role stays the project's", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/alpha", thinking: "medium" }],
+		}),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "https://github.com/example/app.git");
+
+		const run = await runPiRpcIn(
+			workspace,
+			[
+				{
+					prompt: "say hello",
+					after: () =>
+						rewriteChainsFile(
+							workspace,
+							JSON.stringify({
+								work: [{ model: "test/alpha", thinking: "low" }],
+								scout: [{ model: "test/beta", thinking: "low" }],
+							}),
+						),
+				},
+				{ setModel: { provider: "chain", modelId: "scout" } },
+				{ prompt: "say scout" },
+				{ setModel: { provider: "chain", modelId: "work" } },
+				{ prompt: "say work again" },
+			],
+			{ cwd: repo },
+		);
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "beta", "low"],
+			["test", "beta", "max"],
+		]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
