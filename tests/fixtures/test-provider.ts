@@ -67,6 +67,14 @@
  * CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS answers the service after that many milliseconds, on
  * the same kind of timer, so a test can see a reading arrive after the session's last answer:
  * the fetch's abort signal still cuts it short, as a real fetch's does.
+ *
+ * Each request also builds the payload a real provider would send — its model and its
+ * messages, plus a service_tier when CHAINS_TEST_PAYLOAD_SERVICE_TIER names one, as the other Mac's login
+ * add-on leaves it — passes it through the onPayload pi's before_provider_request handlers
+ * replace, and records the final payload beside the request without its messages field, so a
+ * test can read the service_tier the request actually carried. CHAINS_TEST_PAYLOAD_MODEL
+ * replaces the model the payload names, so a test can give a request a payload that is not
+ * the routed model.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -314,16 +322,12 @@ export default function testProvider(pi: ExtensionAPI): void {
 	});
 
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
-		appendFileSync(
-			log,
-			`${JSON.stringify({
-				provider: requested.provider,
-				model: requested.id,
-				reasoning: options?.reasoning ?? null,
-				accounts: sharedAccounts(),
-				arrivedAt: Date.now(),
-			})}\n`,
-		);
+		// Captured now, at the call: the payload is read after an await below, by when the
+		// caller may have rewritten its options for the next request, and another session
+		// may have rewritten the shared accounts file.
+		const reasoning = options?.reasoning ?? null;
+		const accounts = sharedAccounts();
+		const arrivedAt = Date.now();
 		const key = `${requested.provider}/${requested.id}`;
 		const attempt = (attempts.get(key) ?? 0) + 1;
 		attempts.set(key, attempt);
@@ -331,6 +335,35 @@ export default function testProvider(pi: ExtensionAPI): void {
 		const headers = headersFor(requested, attempt);
 		const stream = createAssistantMessageEventStream();
 		queueMicrotask(async () => {
+			// The payload a real provider sends, replaced by pi's onPayload as a real one replaces
+			// its own, and recorded as the final payload the request carried. The handlers receive
+			// the messages, as a real payload carries them and as the cached-compaction add-on reads
+			// them, but the log line omits them: no test reads them, and the log would otherwise
+			// duplicate the conversation on every request. An error thrown by onPayload is left to
+			// fail the test, as it would fail the request in a live session.
+			const initialPayload: Record<string, unknown> = { model: requested.id, messages: context.messages };
+
+			if (process.env.CHAINS_TEST_PAYLOAD_SERVICE_TIER) {initialPayload.service_tier = process.env.CHAINS_TEST_PAYLOAD_SERVICE_TIER;}
+
+			if (process.env.CHAINS_TEST_PAYLOAD_MODEL) {initialPayload.model = process.env.CHAINS_TEST_PAYLOAD_MODEL;}
+
+			const payload: unknown = (await options?.onPayload?.(initialPayload, requested)) ?? initialPayload;
+			const loggedPayload: unknown =
+				typeof payload === "object" && payload !== null && !Array.isArray(payload)
+					? Object.fromEntries(Object.entries(payload).filter(([key]) => key !== "messages"))
+					: payload;
+
+			appendFileSync(
+				log,
+				`${JSON.stringify({
+					provider: requested.provider,
+					model: requested.id,
+					reasoning,
+					payload: loggedPayload,
+					accounts,
+					arrivedAt,
+				})}\n`,
+			);
 			// Every answer reports its response, headers or not, as a real provider does, so pi's
 			// after_provider_response event fires for each one; an answer with no headers carries
 			// no header reading.
