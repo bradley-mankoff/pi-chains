@@ -119,10 +119,12 @@
  * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
  * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
  * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
- * key, and only its rolling meter is read. The fetch never blocks the answer: pi awaits this
+ * key, and its rolling and weekly meters are read (the monthly one never is): the rolling
+ * reading writes the planned mark below, and the weekly one is read only so the footer status
+ * can show whichever window is more used. The fetch never blocks the answer: pi awaits this
  * event before the answer streams. The fetch runs beside it with a 5-second timeout, at most
- * once a minute per account. Its reading writes the planned mark whenever it arrives, taking
- * effect on the session's next request. A slow or hung service delays nothing, and Escape is
+ * once a minute per account. The rolling reading writes the planned mark whenever it arrives,
+ * taking effect on the session's next request. A slow or hung service delays nothing, and Escape is
  * never held up by it. Everything the reading needs is captured from the handler's ctx while it
  * is live, session shutdown aborts the fetch, and the chain that applies it cannot throw. A
  * reading that arrives after its session was disposed never crashes the process. The fetch is still the one extra request this reading costs. The
@@ -131,32 +133,44 @@
  * Mac use /openai/v1, /anthropic, /google/v1beta and /systemone/v1 under it), never by its name
  * or its API, since its models speak several APIs. Such an account is read only through the usage
  * service, never through the Claude or Codex header path. An answer with no reading — no key, a
- * failed fetch, no rolling meter — changes nothing
+ * failed fetch, no rolling or weekly meter — changes nothing
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
  * exception is the footer status below, which says the account's usage is unknown.
  *
  * The pane publishes one footer status under the key chains-usage, describing whatever model
- * the pane is using at that moment: the account's name, how much of its 5-hour window is spent
- * in percent and when the window resets ("claude-bridge 5h 42% · resets 19:30"), colored
- * green, orange or red by how full the window is, or "<account> 5h usage unknown" in
+ * the pane is using at that moment: the account's name, how much of one of its windows is spent
+ * in percent and when that window resets ("claude-bridge 5h 42% · resets 19:30"), colored
+ * green, orange or red by how full the window shown is, or "<account> 5h usage unknown" in
  * gray when the account is known but no reading for it is still ahead of its reset time. The
- * account follows the model in use: on a Chain role it is the account the latest routed request
- * went to — a fallback's or a climb's answer included — and before the first request the
- * account the Chain would send that request to, by the same choice the router makes for a new
+ * window shown is the one more used at that moment — the weekly one (named "wk") when its
+ * percent used is higher than the five-hour one's (named "5h"), otherwise the five-hour one,
+ * so a tie and an unknown weekly reading each keep the five-hour text. A reset more than a day
+ * away also names its weekday ("resets Thu 19:30"); one within a day shows only the time. The
+ * choice is made again each time the text is published, so the shown window changes as the
+ * readings change. Weekly readings come from the same sources as five-hour ones: usage-bar's
+ * file (its weekly item) while the file is current, otherwise the 7-day headers of a Claude
+ * answer, the 10,080-minute window of a Codex answer, or OpenCode Go's weekly meter. Planned
+ * moves keep following the five-hour window alone; a weekly reading never writes a planned
+ * mark. The account follows the model in use: on a Chain role it is the account the latest
+ * routed request went to — a fallback's or a climb's answer included — and before the first
+ * request the account the Chain would send that request to, by the same choice the router
+ * makes for a new
  * message from the person, skipping used-up and planned accounts. It is set at session start
  * and on a model switch, before any request goes out. For a model picked by hand the account
  * is the model's provider, when pi-chains can map the model to an account: a Claude or Codex
  * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
  * reading covers it. An answer on such a hand-picked model records its reading exactly as a
  * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
- * same per-account reading, so it shows its percent after it answers and feeds the planned
- * marks below. A model pi-chains cannot map to an account, no model, and a Chain with no
- * account that may take the next request clear the status rather than leave a stale account
- * showing. The planned move and the status read the same per-account reading, recorded before
- * either uses it. They never disagree. Publishing the status adds no provider request
- * of its own. The numbers are the ones an answer already carried (OpenCode Go's are the
- * usage check this extension already makes). When the reset time a status shows passes, the
- * status turns to unknown until a new reading arrives. Only a TUI session publishes — a
+ * same per-account readings, so it shows its percent after it answers and its five-hour
+ * reading feeds the planned marks below. A model pi-chains cannot map to an account, no
+ * model, and a Chain with no account that may take the next request clear the status rather
+ * than leave a stale account showing. The planned move reads the account's five-hour reading,
+ * recorded before either it or the status uses it, so they never disagree on that window.
+ * Publishing the status adds no provider request of its own. The numbers are the ones an
+ * answer already carried (OpenCode Go's are the usage check this extension already makes).
+ * When the reset time of the window a status shows passes, that window turns unknown until a
+ * new reading arrives, and the text falls back to the other window's reading when it has one,
+ * else to unknown. Only a TUI session publishes — a
  * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
  * because chains draws no footer itself. Pi shows the status on its own third footer line,
  * and a footer add-on can place the chains-usage key wherever it likes.
@@ -456,11 +470,30 @@ type RoutedRequest = { role: string; account: string; model: string; api: string
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
 
-/** One 5-hour reading from a provider answer: how much of the window is spent, in percent, and when it resets. */
-type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
+/**
+ * One usage window's reading: how much of the window is spent, in percent, and when it resets.
+ * `color` is the ANSI color the footer draws it in when the reading names one, as usage-bar's
+ * file does; undefined draws the band the percent falls in.
+ */
+type WindowReading = { percent: number; resetsAt: number; color?: string };
 
 /**
- * The footer status key this extension publishes its 5-hour usage under: pi shows it on its
+ * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
+ * against. Planned moves keep following the five-hour window alone.
+ */
+type FiveHourReading = WindowReading & { threshold: number };
+
+/**
+ * One weekly (7-day) reading: a window reading with no move threshold. It never writes a
+ * planned mark and is read only so the footer status can show whichever window is more used.
+ */
+type WeeklyReading = WindowReading;
+
+/** Both windows one provider answer (or usage check) reports, each read on its own so either can be absent without losing the other. */
+type AnswerReadings = { fiveHour: FiveHourReading | undefined; weekly: WeeklyReading | undefined };
+
+/**
+ * The footer status key this extension publishes its usage under: pi shows it on its
  * own third footer line, and a footer add-on that places status keys (such as pi-footer)
  * finds it by this key alone. The text is plain text with its own ANSI color.
  */
@@ -622,6 +655,15 @@ const FIVE_HOUR_WINDOW_MINUTES = 300;
 
 /** How far ahead a 5-hour reading without a readable reset time puts the reset: one window from the reading. */
 const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
+
+/** The reported length of the 7-day (weekly) window, in minutes, by which Codex names it. */
+const WEEKLY_WINDOW_MINUTES = 10_080;
+
+/** How far ahead a weekly reading without a readable reset time puts the reset: one window from the reading. */
+const WEEK_MS = WEEKLY_WINDOW_MINUTES * 60 * 1000;
+
+/** One day in milliseconds: a reset further than this away names its weekday in the footer status. */
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * The cached-compaction add-on's default minimum conversation size, in tokens: the size below
@@ -1220,11 +1262,12 @@ const headerNumber = (headers: Record<string, string>, name: string): number | u
 };
 
 /**
- * When a 5-hour window resets, from the value a provider sends for it — a header, for Claude and
+ * When a window resets, from the value a provider sends for it — a header, for Claude and
  * Codex, or a usage meter, for OpenCode Go: epoch seconds (or epoch milliseconds, or a date
- * string), else one window from the reading.
+ * string), else one window from the reading (`windowMs`, the five-hour window by default, a
+ * week for a weekly reading).
  */
-const resetOf = (value: unknown, now: number): number => {
+const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => {
 	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 
 	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
@@ -1235,68 +1278,86 @@ const resetOf = (value: unknown, now: number): number => {
 		if (Number.isFinite(parsed)) {return parsed;}
 	}
 
-	return now + FIVE_HOUR_MS;
+	return now + windowMs;
 };
 
+/** A Claude unified utilization as a percent spent: a fraction, or already a percent past 1. */
+const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : utilization * 100);
+
 /**
- * The 5-hour reading in one provider answer, for the account the router sent the request to, or
- * undefined when the answer reports no 5-hour window for that account's API. The API decides which
- * headers mean what and which provider's default threshold applies, never the account's name — the
- * account's own entry under "accounts" overrides its provider's default: Claude accounts speak a
- * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report
- * utilization as a fraction, Codex accounts the Codex API and report each
- * window as a percent with its length, of which the 5-hour window is the 300-minute one in either
- * slot. Other windows in the same answer are not read.
+ * Both window readings in one provider answer, each read on its own so either can be absent
+ * without losing the other: the 5-hour reading, which carries the account's planned-move
+ * threshold, and the weekly (7-day) reading, read only for the footer status's choice between
+ * the two windows and never driving a planned move. The API decides which headers mean what
+ * and which provider's default threshold the 5-hour reading carries, never the account's name
+ * — the account's own entry under "accounts" overrides that default: Claude accounts speak a
+ * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report each
+ * window's utilization as a fraction in its unified headers; Codex accounts speak the Codex
+ * API and report each window as a percent with its length, the 5-hour window being the
+ * 300-minute one and the weekly one the 10,080-minute one, in either slot, found by length
+ * and never by slot alone. Another API reports neither window.
  */
-const fiveHourReading = (
+const readingsFromAnswerHeaders = (
 	api: string,
 	account: string,
 	moveThresholds: MoveThresholds,
 	rawHeaders: Record<string, string>,
 	now: number,
-): FiveHourReading | undefined => {
+): AnswerReadings => {
+	// Header names arrive in any case, so they are read here by lower-case name.
 	const headers: Record<string, string> = {};
 
 	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
+
 
 	// The account's own threshold when "accounts" names it; each branch below falls back to its provider's default.
 	const accountThreshold = moveThresholds[account];
 
 	if (CLAUDE_APIS.has(api)) {
-		const utilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
-
-		if (utilization === undefined) {return undefined;}
+		const threshold = accountThreshold ?? defaultMoveAtPercent([api], []);
+		const fiveHourUtilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
+		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
 
 		return {
-			// The unified utilization is a fraction spent; a value past 1 is already a percent.
-			percent: utilization > 1 ? utilization : utilization * 100,
-			resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now),
-			threshold: accountThreshold ?? defaultMoveAtPercent([api], []),
+			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), threshold },
+			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS) },
 		};
 	}
 
 	if (api === CODEX_API) {
-		for (const slot of ["primary", "secondary"]) {
-			if (headerNumber(headers, `x-codex-${slot}-window-minutes`) !== FIVE_HOUR_WINDOW_MINUTES) {continue;}
+		let fiveHour: FiveHourReading | undefined;
+		let weekly: WeeklyReading | undefined;
 
+		for (const slot of ["primary", "secondary"]) {
 			const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
 
-			if (percent === undefined) {return undefined;}
+			if (percent === undefined) {continue;}
 
-			return { percent, resetsAt: resetOf(headers[`x-codex-${slot}-reset-at`], now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };
+			const windowMinutes = headerNumber(headers, `x-codex-${slot}-window-minutes`);
+			const resetValue = headers[`x-codex-${slot}-reset-at`];
+
+			if (windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent, resetsAt: resetOf(resetValue, now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
+
+			if (windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent, resetsAt: resetOf(resetValue, now, WEEK_MS) };}
 		}
+
+		return { fiveHour, weekly };
 	}
 
-	return undefined;
+	return { fiveHour: undefined, weekly: undefined };
 };
 
 /**
- * Each account's latest 5-hour reading in this pi process, keyed by account. This is the one
- * reading both readers use: applying a reading records it here before the planned-mark logic
- * runs, and the footer status is drawn from the same entry, so the text never disagrees with
- * the planned move the reading caused.
+ * Each account's latest 5-hour reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
+ * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (fiveHourReadingOf).
  */
 const fiveHourReadings = new Map<string, FiveHourReading>();
+
+/**
+ * Each account's latest weekly reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
+ * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (weeklyReadingOf).
+ */
+const weeklyReadings = new Map<string, WeeklyReading>();
 
 /**
  * How to publish one session's footer status, captured from its handler ctx while that ctx is
@@ -1316,6 +1377,200 @@ type UsageStatus = { account: string | undefined; publisher: UsageStatusPublishe
 /** Each session's footer status, by session id. */
 const usageStatuses = new Map<string, UsageStatus>();
 
+/** A JSON text read as an object, or undefined when it does not parse or is not an object. */
+const jsonObjectOrUndefined = (text: string): JsonObject | undefined => {
+	let value: unknown;
+
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+
+	return isObject(value) ? value : undefined;
+};
+
+/** A path's stats, or undefined when nothing is there to stat. */
+const statOrUndefined = (path: string) => {
+	try {
+		return statSync(path);
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * usage-bar's snapshot file, the one reader of account usage on a Mac where usage-bar runs (the bars standard):
+ * $XDG_STATE_HOME/bars/usage-bar.json, or ~/.local/state/bars/usage-bar.json when XDG_STATE_HOME is unset.
+ */
+const usageBarPath = (): string => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "bars", "usage-bar.json");
+
+/**
+ * One read of usage-bar's file, identified by its path, modification time and size, so a file that has changed is read again and an
+ * unchanged one is not. `madeAt` is when the snapshot was made (its generatedAt, or the file's modification time when it names none),
+ * `refreshMs` how often usage-bar refreshes it (undefined when the file names no valid refreshSeconds), `fiveHourByAccount` each
+ * account its meters sections cover with that account's five-hour reading, and `weeklyByAccount` the same for its weekly reading.
+ */
+type UsageBarVersion = { key: string; madeAt: number; refreshMs: number | undefined; fiveHourByAccount: Map<string, FiveHourReading>; weeklyByAccount: Map<string, WeeklyReading> };
+
+/** The file version this process last read, and the key of the version whose readings it last applied to the planned marks. */
+type UsageBarState = { version?: UsageBarVersion; appliedKey?: string };
+
+const usageBarState: UsageBarState = {};
+
+/** The ANSI color of each color word usage-bar writes (its severity bands: green, orange, red). A word not listed here draws the band its percent falls in. */
+const USAGE_BAR_COLORS = new Map<string, string>([
+	["green", ANSI_GREEN],
+	["orange", ANSI_ORANGE],
+	["red", ANSI_RED],
+]);
+
+/** The ANSI color a usage-bar color word names, or undefined when it names none — no word, or a word outside green/orange/red — so the caller falls back to the band the percent falls in. */
+const usageBarColorOf = (colorWord: string | undefined): string | undefined => (colorWord === undefined ? undefined : USAGE_BAR_COLORS.get(colorWord));
+
+/**
+ * The planned-move threshold a usage-bar section's logins default to, by the kind of login the section is: OpenCode Go's, a Codex seat's
+ * (`codex:<pi auth key>`), or a Claude login's. These are the defaults the answers' readings use, so a login reads the same from either source.
+ */
+const usageBarDefaultThreshold = (sectionId: string): number => {
+	if (sectionId === "opencode-go") {return defaultMoveAtPercent([], [OPENCODE_GO_BASE_URL_PREFIX]);}
+
+	if (sectionId.startsWith("codex:")) {return defaultMoveAtPercent([CODEX_API], []);}
+
+	if (sectionId === "claude") {return defaultMoveAtPercent([ANTHROPIC_API], []);}
+
+	return defaultMoveAtPercent([], []);
+};
+
+/** One meter item of one section, by its id, as usage-bar writes it: its fraction used, its reset time and its color word. Undefined when the section has none it can read. */
+const usageBarMeterOf = (items: Array<unknown>, id: string): { percent: number; resetsAt: number; color: string | undefined } | undefined => {
+	const item = items.find((candidate) => isObject(candidate) && candidate.id === id);
+
+	if (!isObject(item)) {return undefined;}
+
+	const { fraction, resetsAt, value } = item;
+
+	if (typeof fraction !== "number" || !Number.isFinite(fraction) || typeof resetsAt !== "string") {return undefined;}
+
+	const resetMs = Date.parse(resetsAt);
+
+	if (!Number.isFinite(resetMs)) {return undefined;}
+
+	return { percent: fraction * 100, resetsAt: resetMs, color: isObject(value) && typeof value.color === "string" ? value.color : undefined };
+};
+
+/** The text of a usage-bar file as one version: its five-hour and weekly readings by account. A text that is not bar-snapshot/1 holds none. */
+const parseUsageBarFile = (text: string, key: string, mtimeMs: number): UsageBarVersion => {
+	const fiveHourByAccount = new Map<string, FiveHourReading>();
+	const weeklyByAccount = new Map<string, WeeklyReading>();
+	const parsed = jsonObjectOrUndefined(text);
+
+	if (parsed === undefined || parsed.schema !== "bar-snapshot/1" || !Array.isArray(parsed.sections)) {
+		return { key, madeAt: mtimeMs, refreshMs: undefined, fiveHourByAccount, weeklyByAccount };
+	}
+
+	const generated = typeof parsed.generatedAt === "string" ? Date.parse(parsed.generatedAt) : Number.NaN;
+	const refreshSeconds = parsed.refreshSeconds;
+	const refreshMs = typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0 ? refreshSeconds * 1000 : undefined;
+
+	for (const section of parsed.sections) {
+		if (!isObject(section) || section.kind !== "meters" || !Array.isArray(section.piProviders) || !Array.isArray(section.items)) {continue;}
+
+		const fiveHourMeter = usageBarMeterOf(section.items, "five_hour");
+		const weeklyMeter = usageBarMeterOf(section.items, "weekly");
+
+		if (fiveHourMeter === undefined && weeklyMeter === undefined) {continue;}
+
+		const threshold = usageBarDefaultThreshold(typeof section.id === "string" ? section.id : "");
+
+		for (const account of section.piProviders) {
+			if (typeof account !== "string") {continue;}
+
+			if (fiveHourMeter !== undefined) {fiveHourByAccount.set(account, { percent: fiveHourMeter.percent, resetsAt: fiveHourMeter.resetsAt, threshold, color: usageBarColorOf(fiveHourMeter.color) });}
+
+			if (weeklyMeter !== undefined) {weeklyByAccount.set(account, { percent: weeklyMeter.percent, resetsAt: weeklyMeter.resetsAt, color: usageBarColorOf(weeklyMeter.color) });}
+		}
+	}
+
+	return { key, madeAt: Number.isFinite(generated) ? generated : mtimeMs, refreshMs, fiveHourByAccount, weeklyByAccount };
+};
+
+/** usage-bar's file now, read again only when its identity changed; undefined when the file is missing or cannot be read. */
+const usageBarFileNow = (): UsageBarVersion | undefined => {
+	const path = usageBarPath();
+	const stats = statOrUndefined(path);
+
+	if (stats === undefined) {
+		usageBarState.version = undefined;
+
+		return undefined;
+	}
+
+	const key = `${path}\u0000${stats.mtimeMs}\u0000${stats.size}`;
+
+	if (usageBarState.version?.key === key) {return usageBarState.version;}
+
+	let text: string;
+
+	try {
+		text = readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+
+	usageBarState.version = parseUsageBarFile(text, key, stats.mtimeMs);
+
+	return usageBarState.version;
+};
+
+/**
+ * usage-bar's file as one version, while it is current: its age under twice its refreshSeconds, the age
+ * measured from its generatedAt. Undefined when the file is missing, is not bar-snapshot/1, or is stale.
+ */
+const currentUsageBarVersion = (now: number): UsageBarVersion | undefined => {
+	const version = usageBarFileNow();
+
+	if (version === undefined || version.refreshMs === undefined) {return undefined;}
+
+	return now - version.madeAt < 2 * version.refreshMs ? version : undefined;
+};
+
+/**
+ * The five-hour reading an account's footer status and planned move use: usage-bar's while its file is current and covers the account, else
+ * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
+ */
+const fiveHourReadingOf = (account: string, now: number): FiveHourReading | undefined =>
+	currentUsageBarVersion(now)?.fiveHourByAccount.get(account) ?? fiveHourReadings.get(account);
+
+/**
+ * The weekly reading an account's footer status uses: usage-bar's while its file is current and covers the account, else
+ * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
+ */
+const weeklyReadingOf = (account: string, now: number): WeeklyReading | undefined =>
+	currentUsageBarVersion(now)?.weeklyByAccount.get(account) ?? weeklyReadings.get(account);
+
+/**
+ * Apply usage-bar's file to the planned marks: when the file has changed since this process last applied it and is current, each account it
+ * covers gets its five-hour reading applied as one of pi-chains' own readings is, so its planned mark follows the file's number. The routing
+ * lines name usage-bar as the role. A file that has not changed since its last application changes nothing, so the marks are not rewritten
+ * on every session event.
+ */
+const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number): void => {
+	const version = usageBarFileNow();
+
+	if (version === undefined || version.key === usageBarState.appliedKey) {return;}
+
+	usageBarState.appliedKey = version.key;
+
+	const fiveHourByAccount = currentUsageBarVersion(now)?.fiveHourByAccount;
+
+	if (fiveHourByAccount === undefined) {return;}
+
+	for (const [account, reading] of fiveHourByAccount) {
+		applyPlannedMark({ ...reading, threshold: moveThresholds[account] ?? reading.threshold }, { role: "usage-bar", account, model: "" }, captured);
+	}
+};
+
 /**
  * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
  * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
@@ -1324,22 +1579,58 @@ const usageStatuses = new Map<string, UsageStatus>();
  */
 const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
 
+/** One window a footer's text can show: its name in the text ("5h" or "wk") and its reading. */
+type ShownWindow = { label: "5h" | "wk"; reading: WindowReading };
+
 /**
- * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>" in the band's
- * color when a reading for the account is still ahead of its reset time, else "<account> 5h usage
- * unknown" in gray. A reading whose reset time has passed counts as unknown until a new one
- * arrives, so the text never shows a reset time in the past as if it were still ahead.
+ * The window a login's footer status shows right now: the weekly one when its percent used is
+ * higher than the five-hour one's, otherwise the five-hour one — so a tie, an unknown weekly
+ * reading and an unknown five-hour reading each keep the five-hour window, and a login with
+ * only a weekly reading shows that. A reading whose reset time has passed counts as unknown,
+ * so a passed weekly reset turns that window unknown and the choice falls back to the other.
+ * The choice is made again on every call, so the shown window changes as the readings change.
  */
-const usageStatusText = (account: string, now: number): string => {
-	const reading = fiveHourReadings.get(account);
+const shownWindowOf = (account: string, now: number): ShownWindow | undefined => {
+	const fiveHour = fiveHourReadingOf(account, now);
+	const weekly = weeklyReadingOf(account, now);
+	const fiveHourLive = fiveHour !== undefined && fiveHour.resetsAt > now ? fiveHour : undefined;
+	const weeklyLive = weekly !== undefined && weekly.resetsAt > now ? weekly : undefined;
 
-	if (!reading || reading.resetsAt <= now) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
+	if (weeklyLive !== undefined && (fiveHourLive === undefined || weeklyLive.percent > fiveHourLive.percent)) {return { label: "wk", reading: weeklyLive };}
 
+	return fiveHourLive !== undefined ? { label: "5h", reading: fiveHourLive } : undefined;
+};
+
+/** The weekday names a reset more than a day away shows before its time, by the day's number. */
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * When a shown window resets, as a status shows it: its weekday and its time in local time
+ * ("Thu 19:30") when the reset is more than a day away, else its time alone ("19:30").
+ */
+const resetLabelOf = (resetsAt: number, now: number): string => {
+	const reset = new Date(resetsAt);
+	const time = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
+
+	return resetsAt - now > ONE_DAY_MS ? `${WEEKDAY_NAMES[reset.getDay()]} ${time}` : time;
+};
+
+/**
+ * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>", or with
+ * "wk" for the weekly window when it is the more used one (shownWindowOf), its reset naming
+ * the weekday when it is more than a day away, in the shown window's band color — or the color
+ * its reading names, as usage-bar's file does. Else "<account> 5h usage unknown" in gray when
+ * neither window has a reading still ahead of its reset time. A reading whose reset time has
+ * passed counts as unknown until a new one arrives, so the text never shows a reset time in
+ * the past as if it were still ahead.
+ */
+const usageStatusText = (account: string, shown: ShownWindow | undefined, now: number): string => {
+	if (shown === undefined) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
+
+	const { label, reading } = shown;
 	const percent = Math.round(reading.percent);
-	const reset = new Date(reading.resetsAt);
-	const resetTime = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
 
-	return `${usageColorOf(percent)}${account} 5h ${percent}% \u00b7 resets ${resetTime}${ANSI_RESET}`;
+	return `${reading.color ?? usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
 };
 
 /**
@@ -1360,22 +1651,26 @@ const publishUsageStatus = (sessionKey: string): void => {
 	}
 
 	const now = Date.now();
+	let shown: ShownWindow | undefined;
 
 	try {
-		status.publisher(status.account === undefined ? undefined : usageStatusText(status.account, now));
+		let text: string | undefined;
+
+		if (status.account !== undefined) {
+			shown = shownWindowOf(status.account, now);
+			text = usageStatusText(status.account, shown, now);
+		}
+
+		status.publisher(text);
 	} catch {
 		return;
 	}
 
-	if (status.account === undefined) {return;}
-
-	const reading = fiveHourReadings.get(status.account);
-
-	if (reading && reading.resetsAt > now) {
+	if (shown !== undefined) {
 		const timer = setTimeout(() => {
 			status.timer = undefined;
 			publishUsageStatus(sessionKey);
-		}, reading.resetsAt - now);
+		}, shown.reading.resetsAt - now);
 
 		timer.unref();
 		status.timer = timer;
@@ -2101,12 +2396,26 @@ const fallFromError = (
 	};
 };
 
+/** One OpenCode Go usage meter (its rolling or its weekly one): its percent spent and its reset time. Undefined when the meter holds no percent. */
+const openCodeGoMeter = (meter: unknown, now: number, windowMs: number): WindowReading | undefined => {
+	if (!isObject(meter)) {return undefined;}
+
+	const { percent, resetsAt } = meter;
+
+	if (typeof percent !== "number" || !Number.isFinite(percent)) {return undefined;}
+
+	return { percent, resetsAt: resetOf(resetsAt, now, windowMs) };
+};
+
 /**
- * An OpenCode Go account's rolling 5-hour reading, fetched from its usage service with the account's
- * own key: only the rolling meter is read, never the weekly or monthly one beside it. Undefined
- * when the service gives no reading — no key for the account, a failed or refused fetch, or no
- * rolling percent in the answer — and a missing reading changes nothing and reports nothing, as
- * an answer with no usage headers does for Claude and Codex.
+ * An OpenCode Go account's readings from its usage service, fetched with the account's own key:
+ * its rolling meter as the five-hour reading (the one that drives planned moves) and its weekly
+ * meter as the weekly reading (read only so the footer status can show whichever window is more
+ * used); the monthly meter beside them is never read. Each meter is read on its own, so a
+ * missing rolling percent still gives the weekly reading and the other way round. Undefined when
+ * the service gives no readings at all — no key for the account, or a failed or refused fetch —
+ * and a missing reading changes nothing and reports nothing, as an answer with no usage headers
+ * does for Claude and Codex.
  *
  * It takes only what the handler captured while its ctx was live — the key lookup already
  * started, the account's threshold, and the fetch's abort signal — never the ctx itself: the fetch
@@ -2114,12 +2423,12 @@ const fallFromError = (
  * error, and that must become no reading, never an unhandled rejection.
  * The signal aborts the fetch at its timeout, and session shutdown aborts it sooner.
  */
-const openCodeGoFiveHourReading = async (
+const openCodeGoReadings = async (
 	apiKeyLookup: Promise<string | undefined>,
 	threshold: number,
 	now: number,
 	signal: AbortSignal,
-): Promise<FiveHourReading | undefined> => {
+): Promise<AnswerReadings | undefined> => {
 	try {
 		const apiKey = await apiKeyLookup;
 
@@ -2140,18 +2449,12 @@ const openCodeGoFiveHourReading = async (
 
 		if (!isObject(usage)) {return undefined;}
 
-		const { rolling } = usage;
-
-		if (!isObject(rolling)) {return undefined;}
-
-		const { percent, resetsAt } = rolling;
-
-		if (typeof percent !== "number" || !Number.isFinite(percent)) {return undefined;}
+		const rolling = openCodeGoMeter(usage.rolling, now, FIVE_HOUR_MS);
+		const weekly = openCodeGoMeter(usage.weekly, now, WEEK_MS);
 
 		return {
-			percent,
-			resetsAt: resetOf(resetsAt, now),
-			threshold,
+			fiveHour: rolling === undefined ? undefined : { ...rolling, threshold },
+			weekly,
 		};
 	} catch {
 		return undefined;
@@ -2159,49 +2462,68 @@ const openCodeGoFiveHourReading = async (
 };
 
 /**
- * Apply one 5-hour reading attributed to the account the router sent that request to. At or above
- * the account's threshold it writes the account's planned mark, so every session's next request
- * leaves the account; below it, it clears the mark. Setting and clearing each write one routing
- * line. A failed write is reported once and never thrown into the response being read.
+ * Apply one five-hour reading to the planned mark of the account it is attributed to, judged
+ * against the reading's own threshold: at or above the threshold it writes the account's
+ * planned mark, so every session's next request leaves the account; below it, it clears the
+ * mark. Setting and clearing each write one routing line for `attribution.role`, with
+ * `{ account: attribution.account, model: attribution.model }` as the line's `from` seat (and
+ * its `to` seat when clearing). A failed write is reported once and never thrown into the
+ * response being read.
  *
- * The reading is recorded as the account's latest before either reader uses it, and the session
- * that answered on the account republishes its footer status from that same entry, so the
- * planned move and the status cannot disagree.
+ * Recording the reading as the account's latest is each caller's work before it calls here,
+ * and the two callers differ. `applyAnswerReadings` records an answer's five-hour reading in
+ * `fiveHourReadings` for `attribution.account` — the account the router sent that request to,
+ * carried by the `RoutedRequest` it passes — and then republishes that session's footer status
+ * from the same account's readings. `applyUsageBarFile` instead passes
+ * `{ role: "usage-bar", account, model: "" }` for each account usage-bar's current file covers,
+ * with the account's move threshold substituted into the reading; it records nothing in
+ * `fiveHourReadings`, because `fiveHourReadingOf` reads the current file version itself. This
+ * function therefore only writes or clears the planned mark and its routing line: it records
+ * no reading and publishes no status.
  *
  * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
  * that ctx was live, because an OpenCode Go reading is applied when its fetch arrives, which
  * may be after the session was disposed and its ctx went stale. The catch reports through the
  * same captured mode, so it cannot throw a second, stale-ctx error of its own.
  */
-const applyFiveHourReading = (
-	reading: FiveHourReading,
-	routedRequest: RoutedRequest,
-	captured: CapturedContext,
-): void => {
-	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
-
-	fiveHourReadings.set(routedRequest.account, reading);
+const applyPlannedMark = (reading: FiveHourReading, attribution: Pick<RoutedRequest, "role" | "account" | "model">, captured: CapturedContext): void => {
+	const routingSeat: RoutingSeat = { account: attribution.account, model: attribution.model };
 
 	try {
 		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(routedRequest.account, reading.resetsAt, reading.percent, captured.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: routedRequest.role, mode: captured.mode, session: captured.session, from: seat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
+			if (setPlannedMark(attribution.account, reading.resetsAt, reading.percent, captured.mode)) {
+				logRoutingEvent({ event: "planned_mark_set", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
 			}
-		} else if (clearPlannedMark(routedRequest.account, captured.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: routedRequest.role, mode: captured.mode, session: captured.session, from: seat, to: seat, resetsAt: reading.resetsAt, utilization: reading.percent });
+		} else if (clearPlannedMark(attribution.account, captured.mode)) {
+			logRoutingEvent({ event: "planned_mark_cleared", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent });
 		}
 	} catch (error) {
-		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
+		reportOnce(`chains: cannot update the planned mark on ${attribution.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
 	}
+};
+
+/**
+ * Apply one answer's own readings for the account the router sent the request to: each becomes
+ * that account's latest reading of its window, the five-hour one's planned mark applies (a
+ * weekly reading never writes one), and the footer status is redrawn from both together, so
+ * its choice between the windows sees the same answer's two readings at once.
+ */
+const applyAnswerReadings = (readings: AnswerReadings, routedRequest: RoutedRequest, captured: CapturedContext): void => {
+	if (readings.fiveHour !== undefined) {fiveHourReadings.set(routedRequest.account, readings.fiveHour);}
+
+	if (readings.weekly !== undefined) {weeklyReadings.set(routedRequest.account, readings.weekly);}
+
+	if (readings.fiveHour !== undefined) {applyPlannedMark(readings.fiveHour, routedRequest, captured);}
 
 	publishUsageStatus(captured.session ?? "");
 };
 
 /**
- * One provider answer's 5-hour reading, attributed to the account the router sent that request to,
- * or, for a model picked by hand, to the account that model maps to (handPickedAccountOf): a
- * hand-picked model's answer records its reading exactly as a routed answer does, into the same
- * per-account reading, so it feeds both the footer status and the planned marks. A hand-picked
+ * One provider answer's readings (its five-hour window's and its weekly window's), attributed to
+ * the account the router sent that request to, or, for a model picked by hand, to the account
+ * that model maps to (handPickedAccountOf): a hand-picked model's answer records its readings
+ * exactly as a routed answer does, into the same per-account readings, so they feed both the
+ * footer status and — the five-hour one alone — the planned marks. A hand-picked
  * model that maps to no account records nothing, as its status shows nothing.
  * A successful answer on its own never touches a planned mark: those clear used-up marks
  * (onTurnEnd), and an account past its threshold answered successfully by definition.
@@ -2258,9 +2580,26 @@ const onProviderResponse = (
 	// reading applied after the handler returns publishes through the same captured publisher.
 	registerUsageStatusPublisher(sessionKey, routed.account, usageStatusPublisherOf(ctx, captured));
 
-	// An OpenCode Go account is known by its models' base URL, and its reading comes only from its
+	// usage-bar's file is read first. While it is current and covers this login, its five-hour
+	// reading is the one this answer's headers and OpenCode Go's usage check would supply, so
+	// the planned move follows the file and no usage check is sent: an answer's headers are
+	// still read for a weekly reading when the file names no weekly item for the login, since
+	// reading headers that already arrived costs no request.
+	applyUsageBarFile(captured, moveThresholds, now);
+
+	const usageBarVersion = currentUsageBarVersion(now);
+	const coveredByUsageBar = usageBarVersion?.fiveHourByAccount.has(routed.account) ?? false;
+	const weeklyCoveredByUsageBar = usageBarVersion?.weeklyByAccount.has(routed.account) ?? false;
+
+	// An OpenCode Go account is known by its models' base URL, and its readings come only from its
 	// usage service on a successful answer, never from headers its models' APIs report.
 	if (routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
+		if (coveredByUsageBar) {
+			publishUsageStatus(sessionKey);
+
+			return;
+		}
+
 		if (event.status < 200 || event.status >= 300) {return;}
 
 		const fetchedAt = openCodeGoUsageFetchedAt.get(routed.account);
@@ -2296,12 +2635,12 @@ const onProviderResponse = (
 
 		const threshold = moveThresholds[routed.account] ?? defaultMoveAtPercent([], [routed.baseUrl]);
 
-		void openCodeGoFiveHourReading(apiKeyLookup, threshold, now, controller.signal)
-			.then((reading) => {
-				// A fetch aborted by session shutdown drops its reading, even if a stand-in
+		void openCodeGoReadings(apiKeyLookup, threshold, now, controller.signal)
+			.then((readings) => {
+				// A fetch aborted by session shutdown drops its readings, even if a stand-in
 				// service answers anyway: the next answer fetches again after the interval.
 				if (!controller.signal.aborted) {
-					if (reading) {applyFiveHourReading(reading, routed, captured);}
+					if (readings) {applyAnswerReadings(readings, routed, captured);}
 					else {publishUsageStatus(sessionKey);}
 				}
 			})
@@ -2320,9 +2659,19 @@ const onProviderResponse = (
 		return;
 	}
 
-	const reading = fiveHourReading(routed.api, routed.account, moveThresholds, event.headers, now);
+	const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, event.headers, now);
 
-	if (reading) {applyFiveHourReading(reading, routed, captured);}
+	if (coveredByUsageBar) {
+		// The file's five-hour reading drives the planned move and the footer; this answer's
+		// headers supply only a weekly reading the file does not name for this login.
+		if (readings.weekly !== undefined && !weeklyCoveredByUsageBar) {weeklyReadings.set(routed.account, readings.weekly);}
+
+		publishUsageStatus(sessionKey);
+
+		return;
+	}
+
+	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {applyAnswerReadings(readings, routed, captured);}
 	else {publishUsageStatus(sessionKey);}
 };
 
@@ -2676,6 +3025,10 @@ const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, sele
 	}
 
 	const captured = capturedOf(ctx);
+
+	// usage-bar's file may have changed: its planned marks apply before the account the Chain would route to is worked out.
+	applyUsageBarFile(captured, live.moveThresholds, Date.now());
+
 	let account: string | undefined;
 
 	if (model?.provider === "chain") {
@@ -3251,6 +3604,12 @@ const onInput = async (
 	// Anything the person types — in the TUI, or as an RPC prompt — cancels a pending resume
 	// timer: the person has taken the pane back, and their message starts its own run.
 	if (event.source === "interactive" || event.source === "rpc") {clearResumeTimerFor(resumes, ctx);}
+
+	const captured = capturedOf(ctx);
+
+	// usage-bar's file may have changed since the last event: its planned marks apply before this message's planned move is worked out.
+	applyUsageBarFile(captured, live.moveThresholds, Date.now());
+	publishUsageStatus(captured.session ?? "");
 
 	const prepared = await preparePlannedMove(ctx, live, pending);
 
