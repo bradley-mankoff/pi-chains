@@ -4787,11 +4787,8 @@ const resetsHHMM = (resetMs: number): string => {
 	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 };
 
-/** The weekday names a status shows before a reset time more than a day away, by the day's number. */
-const weekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/** The reset label a status shows for a reset more than a day away: its weekday and its time in local time. */
-const resetsWeekdayHHMM = (resetMs: number): string => `${weekdayNames[new Date(resetMs).getDay()]} ${resetsHHMM(resetMs)}`;
+/** The reset label a status shows for a reset more than a day away: its weekday and its time in local time. The weekday is derived independently of the extension's own weekday list, with Intl.DateTimeFormat weekday short in en-US in the local time zone (Intl's default) the status uses. */
+const resetsWeekdayHHMM = (resetMs: number): string => `${new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(new Date(resetMs))} ${resetsHHMM(resetMs)}`;
 
 test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
