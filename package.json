@@ -18,7 +18,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "lint": "oxlint extensions/ tests/ bin/",
+    "lint": "oxlint extensions/ lib/ tests/ bin/",
     "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts"
   },
   "devDependencies": {

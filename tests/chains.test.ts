@@ -72,7 +72,7 @@ type Request = {
 	arrivedAt?: number;
 };
 
-/** One seat a routing line names: the login a session reached a model through, and the model. */
+/** One seat a routing line names: the account a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
 /** One routing log line: one routing event, the session and role that made it, and the seat it left and moved to. */
@@ -189,7 +189,7 @@ const chainFor = (limit: RecordedLimit) => [
 
 /**
  * An entry of a Chain that names its seats as a group (GLOSSARY.md, `Seat`): one model,
- * reached through any of the group's logins to the same provider.
+ * reached through any of the group's accounts to the same provider.
  */
 const seatsEntry = (model: string, seats: Array<string>, thinking = "high") => ({ model, seats, thinking });
 
@@ -201,7 +201,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
 const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
 
-/** Both seats failing on one model, each with its own login's recorded usage-limit message. */
+/** Both seats failing on one model, each with its own account's recorded usage-limit message. */
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
 
@@ -219,7 +219,7 @@ type PiOutput = {
 	accounts: Record<string, string>;
 	/** The same marks with the time each account was last tried, as the shared file holds them after the session. */
 	marks: SharedMarks;
-	/** The Mac's planned marks, from the shared file, by login to reset time and reading. */
+	/** The Mac's planned marks, from the shared file, by account to reset time and reading. */
 	plannedMarks: Record<string, PlannedMark>;
 	/** Every footer status the recording interface stub saw, in the order pi received them. */
 	statuses: Array<StatusRecord>;
@@ -256,7 +256,7 @@ type Options = {
 	probeAgesAccount?: string;
 	/** The account whose mark a request the test provider fails removes before answering, as though another session cleared it while the request was in flight. */
 	failureClearsAccount?: string;
-	/** The login whose planned mark the test provider removes from the shared file at each new message, as though another session's reading or the reset itself cleared it while this session sat idle. */
+	/** The account whose planned mark the test provider removes from the shared file at each new message, as though another session's reading or the reset itself cleared it while this session sat idle. */
 	inputClearsPlannedAccount?: string;
 	/** The routing log's contents before the session starts, lines a test seeds as earlier sessions wrote them. */
 	routingLog?: string;
@@ -274,7 +274,7 @@ type Options = {
 	probeDelayMs?: number;
 	/** How long the test provider's settle-boundary handler waits on a used-up stop, so a test can abort the run there. */
 	beforeSettleDelayMs?: number;
-	/** The service_tier the test provider puts on each request's payload before pi's payload handlers run, as the work Mac's login add-on leaves it. */
+	/** The service_tier the test provider puts on each request's payload before pi's payload handlers run, as the work Mac's tier add-on leaves it. */
 	payloadServiceTier?: string;
 	/** The model the test provider puts on each request's payload, when a test gives a request a payload that is not the routed model. */
 	payloadModel?: string;
@@ -316,7 +316,7 @@ type Workspace = {
 	probeAgesAccount?: string;
 	/** The account a failing request clears before answering, when a test sets one. */
 	failureClearsAccount?: string;
-	/** The login whose planned mark the test provider clears at each new message, when a test sets one. */
+	/** The account whose planned mark the test provider clears at each new message, when a test sets one. */
 	inputClearsPlannedAccount?: string;
 	/** The prompt-cache read the test provider reports, when a test sets one. */
 	cacheRead?: number;
@@ -929,7 +929,7 @@ const readMarks = (path: string): SharedMarks => {
 	);
 };
 
-/** The Mac's planned marks in the shared file, as written: each login's reset time and reading. */
+/** The Mac's planned marks in the shared file, as written: each account's reset time and reading. */
 const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 	if (!existsSync(path)) {return {};}
 
@@ -994,7 +994,7 @@ const assertReached = (run: PiOutput, expected: Array<[string, string, string | 
 	);
 };
 
-/** Assert the run's one compaction came from the add-on through pi on the login that answered last, and return it. */
+/** Assert the run's one compaction came from the add-on through pi on the account that answered last, and return it. */
 const assertCachedCompactionOnClaudeBridge = (run: PiOutput, workspace: Workspace): SessionLine => {
 	const compactions = run.session.filter((entry) => entry.type === "compaction");
 
@@ -1425,6 +1425,60 @@ test("an origin with more than two path segments uses the main checkout folder's
 		writeProjectChainsFile(workspace.agentDir, "group/sub.json", JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] }));
 		const repo = makeGitRepo(join(workspace.dir, "plaincheckout"), "https://gitlab.com/group/sub/repo.git");
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a file: origin names no owner/repo, so the session uses the project file named by its main checkout's folder", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "filecheckout.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] }));
+
+		const repo = makeGitRepo(join(workspace.dir, "filecheckout"), "file:///example/app");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an scp-style origin names its owner/repo, so the session uses that project's file", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		writeProjectChainsFile(workspace.agentDir, "clone-a.json", JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] }));
+
+		const repo = makeGitRepo(join(workspace.dir, "clone-a"), "git@github.com:example/app.git");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+
+		assertReached(run, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a local-path origin names no owner/repo, so the session uses the project file named by its main checkout's folder", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+	});
+
+	try {
+		writeProjectChainsFile(workspace.agentDir, "localcheckout.json", JSON.stringify({ work: [{ model: "test/beta", thinking: "max" }] }));
+		writeProjectChainsFile(workspace.agentDir, "example/app.json", JSON.stringify({ work: [{ model: "test/alpha", thinking: "low" }] }));
+
+		const repo = makeGitRepo(join(workspace.dir, "localcheckout"), "/example/app");
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { cwd: repo });
+
 		assertReached(run, [["test", "beta", "max"]]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
@@ -2736,8 +2790,35 @@ test("a role removed from the Chains file disappears from the running session's 
 	}
 });
 
-test("when pi throws registering an added role after start-up, the same save's edited entries and move-at percents still take effect, a removed role leaves routing, and the failure is reported once naming the added role and /reload", async () => {
-	const workspace = makeWorkspace({
+/** Run the one session whose re-read registers an added role through a pi that throws on registration, edits work, removes scout, and lowers claude-bridge's move-at percent to 95. */
+const runRegistrationConflict = async (workspace: Workspace): Promise<PiOutput> =>
+	await runPiRpcIn(
+		workspace,
+		[
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							accounts: { "claude-bridge": 95 },
+							work: [{ model: "claude-bridge/opus", thinking: "high" }],
+							extra: [{ model: "test/beta", thinking: "medium" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+			{ availableModels: true },
+		],
+		{ registrationConflicts: true },
+	);
+
+/** The workspace the registration-conflict session starts from: scout on beta, work on alpha, and claude-bridge allowed to 99 percent. */
+const makeRegistrationConflictWorkspace = (): Workspace =>
+	makeWorkspace({
 		chainsFile: JSON.stringify({
 			accounts: { "claude-bridge": 99 },
 			work: [{ model: "test/alpha", thinking: "high" }],
@@ -2746,43 +2827,64 @@ test("when pi throws registering an added role after start-up, the same save's e
 		headers: { "claude-bridge/opus": claudeFiveHour(0.96, plannedResetSeconds()) },
 	});
 
+test("when pi throws registering an added role after start-up, the same save's edited entries still take effect", async () => {
+	const workspace = makeRegistrationConflictWorkspace();
+
 	try {
-		const run = await runPiRpcIn(
-			workspace,
-			[
-				{ setModel: { provider: "chain", modelId: "scout" } },
-				{
-					prompt: "say hello",
-					after: () =>
-						rewriteChainsFile(
-							workspace,
-							JSON.stringify({
-								accounts: { "claude-bridge": 95 },
-								work: [{ model: "claude-bridge/opus", thinking: "high" }],
-								extra: [{ model: "test/beta", thinking: "medium" }],
-							}),
-						),
-				},
-				{ prompt: "say goodbye" },
-				{ setModel: { provider: "chain", modelId: "work" } },
-				{ prompt: "say again" },
-				{ availableModels: true },
-			],
-			{ registrationConflicts: true },
-		);
+		const run = await runRegistrationConflict(workspace);
 
 		assertReached(run, [
 			["test", "beta", "max"],
 			["claude-bridge", "opus", "high"],
 		]);
-		assert.match(failedRequestMessageOf(run), /scout/);
-		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
 
+test("when pi throws registering an added role after start-up, the same save's move-at percents still take effect", async () => {
+	const workspace = makeRegistrationConflictWorkspace();
+
+	try {
+		const run = await runRegistrationConflict(workspace);
+
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when pi throws registering an added role after start-up, a role the same save removed leaves routing", async () => {
+	const workspace = makeRegistrationConflictWorkspace();
+
+	try {
+		const run = await runRegistrationConflict(workspace);
+
+		assert.match(failedRequestMessageOf(run), /scout/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when pi throws registering an added role after start-up, a role the same save removed leaves the model list", async () => {
+	const workspace = makeRegistrationConflictWorkspace();
+
+	try {
+		const run = await runRegistrationConflict(workspace);
 		const roleIds = chainRoleIdsIn(run.stdout);
 
 		assert.ok(roleIds.includes("work"), roleIds.join(", "));
 		assert.ok(!roleIds.includes("scout"), roleIds.join(", "));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
 
+test("when pi throws registering an added role after start-up, the failure is reported once naming the added role and /reload", async () => {
+	const workspace = makeRegistrationConflictWorkspace();
+
+	try {
+		const run = await runRegistrationConflict(workspace);
 		const reloadReports = run.stderr.split("\n").filter((line) => line.includes('"extra"') && line.includes("/reload"));
 
 		assert.equal(reloadReports.length, 1, run.stderr);
@@ -3256,7 +3358,7 @@ test("a pi retry of a request that failed on a lower entry stays on the seat it 
 	}
 });
 
-test("a continuation does not climb back onto a higher entry whose login carries a live planned mark", () => {
+test("a continuation does not climb back onto a higher entry whose account carries a live planned mark", () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [
@@ -3356,7 +3458,7 @@ test("a continuation that climbs back after a non-usage failure on the lower ent
 	}
 });
 
-test("a session that falls after its login runs out writes one routing line naming the time, session, role, and the login and model it left and moved to", () => {
+test("a session that falls after its account runs out writes one routing line naming the time, session, role, and the account and model it left and moved to", () => {
 	const limit = limitFor("codex-a");
 
 	const workspace = makeWorkspace({
@@ -3440,7 +3542,7 @@ test("a session that climbs back to a higher entry on a new message from the per
 	}
 });
 
-test("a mark set on a login that runs out writes one mark_set routing line naming its reset time", () => {
+test("a mark set on an account that runs out writes one mark_set routing line naming its reset time", () => {
 	const limit = limitFor("codex-a");
 
 	const workspace = makeWorkspace({
@@ -3603,7 +3705,7 @@ test("a TUI session writes the routing log and nothing to stderr", async () => {
 /** The reset time a planned test's headers name, two hours out, in epoch seconds as the providers send it. */
 const plannedResetSeconds = (): number => Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
 
-/** A Claude login's 5-hour headers: utilization as a fraction, and its reset time. */
+/** A Claude account's 5-hour headers: utilization as a fraction, and its reset time. */
 const claudeFiveHour = (utilization: number, resetSeconds: number) => ({
 	headers: {
 		"anthropic-ratelimit-unified-5h-utilization": String(utilization),
@@ -3611,7 +3713,7 @@ const claudeFiveHour = (utilization: number, resetSeconds: number) => ({
 	},
 });
 
-/** A Codex login's headers for one window, in the slot named, as a percent with its length and reset. */
+/** A Codex account's headers for one window, in the slot named, as a percent with its length and reset. */
 const codexWindow = (slot: string, usedPercent: number, windowMinutes: number, resetSeconds: number) => ({
 	headers: {
 		[`x-codex-${slot}-used-percent`]: String(usedPercent),
@@ -3646,7 +3748,7 @@ const openCodeGoUsage = (rollingPercent: number, resetsAt: string, weeklyPercent
 	},
 });
 
-test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that login, and the person's next message goes to the next entry", () => {
+test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that account, and the person's next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -3656,7 +3758,7 @@ test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, 
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
-		// The request after the tool result stays on the marked login, finishing the turn there;
+		// The request after the tool result stays on the marked account, finishing the turn there;
 		// the next message from the person goes to the next entry.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
@@ -3677,7 +3779,7 @@ test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, 
 	}
 });
 
-test("a Claude answer at 94 percent of its 5-hour window writes no planned mark, and the session stays on that login", () => {
+test("a Claude answer at 94 percent of its 5-hour window writes no planned mark, and the session stays on that account", () => {
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.94, plannedResetSeconds()) },
@@ -3690,7 +3792,7 @@ test("a Claude answer at 94 percent of its 5-hour window writes no planned mark,
 	assert.deepEqual(run.plannedMarks, {});
 });
 
-test("a Codex answer at 90 percent of its 300-minute window writes a planned mark, the same turn stays on that login, and the next message goes to the next entry", () => {
+test("a Codex answer at 90 percent of its 300-minute window writes a planned mark, the same turn stays on that account, and the next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	// The 300-minute window sits in secondary behind a weekly window in primary, so choosing
@@ -3763,7 +3865,7 @@ test("a Codex answer carrying only a weekly window in primary at 95 percent writ
 	assert.deepEqual(run.plannedMarks, {});
 });
 
-test("an OpenCode Go answer at 95 percent of its rolling 5-hour window writes a planned mark for the opencode-go login, the same turn stays on that login, and the person's next message goes to the next entry", () => {
+test("an OpenCode Go answer at 95 percent of its rolling 5-hour window writes a planned mark for the opencode-go account, the same turn stays on that account, and the person's next message goes to the next entry", () => {
 	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
 	const workspace = makeWorkspace({
@@ -3773,7 +3875,7 @@ test("an OpenCode Go answer at 95 percent of its rolling 5-hour window writes a 
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
-		// The request after the tool result stays on the marked login, finishing the turn there;
+		// The request after the tool result stays on the marked account, finishing the turn there;
 		// the next message from the person goes to the next entry.
 		assertReached(run, [
 			["opencode-go", "flash", "max"],
@@ -3794,7 +3896,7 @@ test("an OpenCode Go answer at 95 percent of its rolling 5-hour window writes a 
 	}
 });
 
-test("an OpenCode Go answer at 94 percent of its rolling 5-hour window writes no planned mark, and the session stays on that login", () => {
+test("an OpenCode Go answer at 94 percent of its rolling 5-hour window writes no planned mark, and the session stays on that account", () => {
 	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
@@ -3842,7 +3944,7 @@ test("an OpenCode Go answer that carries no reading changes nothing and reports 
 	}
 });
 
-test("an OpenCode Go login under another name is known by its models' base URL: at 95 percent of its rolling window it writes a planned mark for that login, and the next message goes to the next entry", () => {
+test("an OpenCode Go account under another name is known by its models' base URL: at 95 percent of its rolling window it writes a planned mark for that account, and the next message goes to the next entry", () => {
 	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
 	const workspace = makeWorkspace({
@@ -3911,7 +4013,7 @@ test("when OpenCode Go's usage service answers after the session's last answer, 
 	assert.ok(elapsedMs < 4000, `the run took ${elapsedMs}ms with a usage service answering 2500ms late`);
 });
 
-test("a second session on a login with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {
+test("a second session on an account with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.97, plannedResetSeconds()) },
@@ -3919,7 +4021,7 @@ test("a second session on a login with a planned mark moves on its next request 
 
 	try {
 		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
-		// The first turn finishes on the marked login; the next message goes to the next entry.
+		// The first turn finishes on the marked account; the next message goes to the next entry.
 		assertReached(first, [
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
@@ -3929,7 +4031,7 @@ test("a second session on a login with a planned mark moves on its next request 
 		// A new session on the same Mac has no reading of its own, but sees the planned mark.
 		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(second, [["opencode-go", "flash", "max"]]);
-		// The first session, now on the fallback, does not climb back onto the marked login
+		// The first session, now on the fallback, does not climb back onto the marked account
 		// on a new message from the person.
 		const resumed = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
 		assertReached(resumed, [["opencode-go", "flash", "max"]]);
@@ -3938,7 +4040,7 @@ test("a second session on a login with a planned mark moves on its next request 
 	}
 });
 
-test("when no other seat or entry may take the request, the session keeps using a login with a planned mark and does not fail", () => {
+test("when no other seat or entry may take the request, the session keeps using an account with a planned mark and does not fail", () => {
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
 		headers: { "claude-bridge/opus": claudeFiveHour(0.99, plannedResetSeconds()) },
@@ -3952,7 +4054,7 @@ test("when no other seat or entry may take the request, the session keeps using 
 	assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
 });
 
-test("a later reading below the threshold from that login clears its planned mark, and setting and clearing each write one routing line", () => {
+test("a later reading below the threshold from that account clears its planned mark, and setting and clearing each write one routing line", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -3977,7 +4079,7 @@ test("a later reading below the threshold from that login clears its planned mar
 	}
 });
 
-test("a planned mark whose reset time has passed is cleared, writes one planned_mark_cleared line, and the login may take the request again", () => {
+test("a planned mark whose reset time has passed is cleared, writes one planned_mark_cleared line, and the account may take the request again", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		plannedAccounts: { "claude-bridge": { resetsAt: new Date(Date.now() - 60_000).toISOString(), utilization: 99 } },
@@ -4014,7 +4116,7 @@ test("a planned mark never gets a retry probe", () => {
 	}
 });
 
-test("a used-up mark on a login wins over a planned one: with nowhere else to go, the session fails as used up instead of using the login", () => {
+test("a used-up mark on an account wins over a planned one: with nowhere else to go, the session fails as used up instead of using the account", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: [{ model: "claude-bridge/opus", thinking: "high" }] }),
 		accounts: { "claude-bridge": inAnHour() },
@@ -4027,7 +4129,7 @@ test("a used-up mark on a login wins over a planned one: with nowhere else to go
 	assert.match(run.stderr, /chain\/work is used up/);
 });
 
-test("when its turn ends and the session settles, a session past its threshold compacts through pi on the login that answered last, with the cached-compaction add-on loaded, before the person's next message goes to the next entry", () => {
+test("when its turn ends and the session settles, a session past its threshold compacts through pi on the account that answered last, with the cached-compaction add-on loaded, before the person's next message goes to the next entry", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
@@ -4046,7 +4148,7 @@ test("when its turn ends and the session settles, a session past its threshold c
 		// after a one-request first turn the compaction goes out at the routed thinking level
 		// instead of none (pi-chains-okq.7).
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
-		// The third request is the add-on's compaction summary, sent to the login that answered
+		// The third request is the add-on's compaction summary, sent to the account that answered
 		// last, before the person's next message goes to the next entry.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
@@ -4086,7 +4188,7 @@ test("a turn that ends past its threshold compacts on settling, with no next mes
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { cachedCompaction: true });
 		// No next message prompts this compaction: the turn settling past the threshold is what
-		// asks pi to compact, on the login that answered last, before the process goes idle.
+		// asks pi to compact, on the account that answered last, before the process goes idle.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
@@ -4147,7 +4249,7 @@ test("a bad cachedCompaction.minContextTokens is reported once and the default m
 	}
 });
 
-test("a session idle on a login when another session's reading set its planned mark is compacted through pi before its next request, and then moves", () => {
+test("a session idle on an account when another session's reading set its planned mark is compacted through pi before its next request, and then moves", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		cacheRead: 5000,
@@ -4155,14 +4257,14 @@ test("a session idle on a login when another session's reading set its planned m
 	});
 
 	try {
-		// The idle session first: it answers on the login while nothing is past its threshold,
-		// then sits idle on that login.
+		// The idle session first: it answers on the account while nothing is past its threshold,
+		// then sits idle on that account.
 		const idle = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(idle, [["claude-bridge", "opus", "high"]]);
 		assert.deepEqual(idle.plannedMarks, {});
 		const session = firstSessionFile(workspace);
 
-		// Another session on the same login answers at 95 percent: its reading sets the planned
+		// Another session on the same account answers at 95 percent: its reading sets the planned
 		// mark the idle session now carries. Its own conversation is under the default minimum,
 		// so it does not compact on settling.
 		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) }));
@@ -4173,7 +4275,7 @@ test("a session idle on a login when another session's reading set its planned m
 		// Resuming the idle session and sending its next message compacts through pi first:
 		// the settings keep only the last exchange verbatim, so pi has something to compact,
 		// and put the conversation over the add-on's minimum. The summary request goes to the
-		// login that answered last, then the message is answered by the next entry. A resumed
+		// account that answered last, then the message is answered by the next entry. A resumed
 		// process has made no request for the add-on to capture, so pi's own compaction runs
 		// here; a session that sat idle in its own process compacts on the add-on's cached
 		// path at this same input event, as the settled-turn test above shows.
@@ -4220,7 +4322,7 @@ test("a session with nowhere else to go neither compacts nor leaves a planned-mo
 	}
 });
 
-test("a planned move leaves one note naming the login, its 5-hour reading and where it continues, and writes one planned-move line to the shared log", () => {
+test("a planned move leaves one note naming the account, its 5-hour reading and where it continues, and writes one planned-move line to the shared log", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
@@ -4251,13 +4353,13 @@ test("a planned move leaves one note naming the login, its 5-hour reading and wh
 	}
 });
 
-test("when the planned mark is cleared between the settled turn and the person's next message, the session stays on that login and leaves no planned-move note or log line", () => {
+test("when the planned mark is cleared between the settled turn and the person's next message, the session stays on that account and leaves no planned-move note or log line", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		// Only the first answer reports 95 percent; the second reports no headers, so the cleared
 		// mark is not set again by the answer that follows.
 		headers: { "claude-bridge/opus": [claudeFiveHour(0.95, plannedResetSeconds())] },
-		// The provider removes the login's planned mark from the shared file when the person's next
+		// The provider removes the account's planned mark from the shared file when the person's next
 		// message arrives, as another session's lower reading or the passing reset would while this
 		// session sat idle after its settled turn.
 		inputClearsPlannedAccount: "claude-bridge",
@@ -4265,7 +4367,7 @@ test("when the planned mark is cleared between the settled turn and the person's
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
-		// The cleared login may take the request again, so the next message stays on it; no move
+		// The cleared account may take the request again, so the next message stays on it; no move
 		// happened, so no note describes one and no planned-move line is written.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
@@ -4311,7 +4413,7 @@ test('with "accounts": { "codex-a": 98 } in the Chains file, a Codex reading of 
 	assert.deepEqual(Object.keys(at98.plannedMarks), ["codex-a"]);
 });
 
-test("a Claude login not listed under \"accounts\" keeps its provider's default: 95 percent", () => {
+test("a Claude account not listed under \"accounts\" keeps its provider's default: 95 percent", () => {
 	const claude = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({
 			accounts: { "codex-a": 98 },
@@ -4331,7 +4433,7 @@ test("a Claude login not listed under \"accounts\" keeps its provider's default:
 	assert.deepEqual(Object.keys(claude.plannedMarks), ["claude-bridge"]);
 });
 
-test("a Codex login not listed under \"accounts\" keeps its provider's default: 90 percent", () => {
+test("a Codex account not listed under \"accounts\" keeps its provider's default: 90 percent", () => {
 	const codex = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 		chainsFile: JSON.stringify({
 			accounts: { "codex-a": 98 },
@@ -4362,7 +4464,7 @@ test("\"accounts\" is not registered as a role: chain/accounts is not a selectab
 	assert.deepEqual(listedRoles(run.stdout).sort(), ["work"]);
 });
 
-test("an invalid \"accounts\" value is reported like a malformed role, that login gets its default, and every role still registers", () => {
+test("an invalid \"accounts\" value is reported like a malformed role, that account gets its default, and every role still registers", () => {
 	for (const invalid of [0, 101, "98"]) {
 		const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
 			chainsFile: JSON.stringify({
@@ -4548,7 +4650,7 @@ test("fast: true on an entry of another API warns again after the Chains file is
 	}
 });
 
-test("starting a session writes the pi folder's registered-model list, including a model only an extension registers, excluding a built-in model whose provider has no login, and no credential", () => {
+test("starting a session writes the pi folder's registered-model list, including a model only an extension registers, excluding a built-in model whose provider has no account, and no credential", () => {
 	const workspace = makeWorkspace();
 
 	try {
@@ -4566,11 +4668,11 @@ test("starting a session writes the pi folder's registered-model list, including
 		);
 		assert.ok(
 			models.some((model) => model.provider === "claude-bridge" && model.id === "claude-opus-5-5" && model.api === "claude-bridge"),
-			"the list has no claude-bridge/claude-opus-5-5, the extension model's provider having a configured login",
+			"the list has no claude-bridge/claude-opus-5-5, the extension model's provider having a configured account",
 		);
 		assert.ok(
 			!models.some((model) => model.provider === "google"),
-			"the list holds a google model, a built-in model of a provider with no login in this folder",
+			"the list holds a google model, a built-in model of a provider with no account in this folder",
 		);
 		assert.ok(!models.some((model) => model.provider === "chain"), "the list offers a chain role as a physical model");
 		assert.ok(!text.includes("test-key"), "the list carries a credential");
@@ -4646,7 +4748,7 @@ const resetsHHMM = (resetMs: number): string => {
 	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 };
 
-test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -4663,7 +4765,7 @@ test("after a claude-bridge answer carrying 5-hour headers, the footer status sh
 	}
 });
 
-test("after an anthropic answer carrying 5-hour headers, the footer status names the anthropic login", async () => {
+test("after an anthropic answer carrying 5-hour headers, the footer status names the anthropic account", async () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -4685,7 +4787,7 @@ test("after an anthropic answer carrying 5-hour headers, the footer status names
 	}
 });
 
-test("after a hand-picked claude-bridge answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+test("after a hand-picked claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -4702,7 +4804,7 @@ test("after a hand-picked claude-bridge answer carrying 5-hour headers, the foot
 	}
 });
 
-test("after a hand-picked anthropic answer carrying 5-hour headers, the footer status shows its login, percent and reset time in green at 42 percent", async () => {
+test("after a hand-picked anthropic answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -4760,7 +4862,7 @@ test("after a hand-picked OpenCode Go answer, its own usage check runs and the f
 	}
 });
 
-test("a hand-picked Claude answer at 95 percent writes a planned mark for its login, the same way a routed reading does", () => {
+test("a hand-picked Claude answer at 95 percent writes a planned mark for its account, the same way a routed reading does", () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -4909,7 +5011,7 @@ test("a Claude answer at 85 percent shows the footer status in red", async () =>
 	}
 });
 
-test("a Codex answer with no usage headers shows the login's usage as unknown in gray", async () => {
+test("a Codex answer with no usage headers shows the account's usage as unknown in gray", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [
@@ -5096,7 +5198,7 @@ test("one header reading both sets the footer status and writes the planned mark
 	}
 });
 
-test("switching to a hand-picked model changes the chains-usage text to its login at once, before any request", async () => {
+test("switching to a hand-picked model changes the chains-usage text to its account at once, before any request", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,
@@ -5115,7 +5217,7 @@ test("switching to a hand-picked model changes the chains-usage text to its logi
 	}
 });
 
-test("a fresh pane on a Chain role shows, before its first request, the login the next request will go to, skipping used-up and planned logins", async () => {
+test("a fresh pane on a Chain role shows, before its first request, the account the next request will go to, skipping used-up and planned accounts", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [
@@ -5160,7 +5262,7 @@ test("a fresh pane on a seat-group entry shows, before its first request, the se
 	}
 });
 
-test("when a request falls back to another seat, the chains-usage text names the login that answered", async () => {
+test("when a request falls back to another seat, the chains-usage text names the account that answered", async () => {
 	const limit = limitFor("codex-a");
 	const resetSeconds = plannedResetSeconds();
 
@@ -5184,7 +5286,7 @@ test("when a request falls back to another seat, the chains-usage text names the
 	}
 });
 
-test("when a resumed pane climbs back to a higher entry, the chains-usage text names the login that answered", async () => {
+test("when a resumed pane climbs back to a higher entry, the chains-usage text names the account that answered", async () => {
 	const resetSeconds = plannedResetSeconds();
 
 	const workspace = makeWorkspace({
@@ -5214,7 +5316,7 @@ test("when a resumed pane climbs back to a higher entry, the chains-usage text n
 	}
 });
 
-test("switching to a model pi-chains cannot map to a login clears the chains-usage text rather than showing a stale login", async () => {
+test("switching to a model pi-chains cannot map to an account clears the chains-usage text rather than showing a stale account", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,

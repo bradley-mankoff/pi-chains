@@ -97,7 +97,7 @@ const initialChains = {
 const writeAgentFolder = (
 	dir: string,
 	providers: JsonObject,
-	logins: JsonObject,
+	accounts: JsonObject,
 ): void => {
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
@@ -109,7 +109,7 @@ const writeAgentFolder = (
 			},
 		}),
 	);
-	writeFileSync(join(dir, "auth.json"), JSON.stringify(logins));
+	writeFileSync(join(dir, "auth.json"), JSON.stringify(accounts));
 };
 
 /** Make the temporary Mac: two pi folders that agree on most models, and one Chains file. */
@@ -246,7 +246,7 @@ const expectRefusal = (workspace: Workspace, values: JsonObject, field: string):
 	assertNoSecret(run.stdout);
 };
 
-/** Replace both pi folders' providers and sign-ins with three logins that share one model name. */
+/** Replace both pi folders' providers and sign-ins with three accounts that share one model name. */
 const writeSharedSeatProviders = (workspace: Workspace): void => {
 	for (const agentDir of workspace.agentDirs) {
 		writeFileSync(
@@ -270,7 +270,7 @@ const writeSharedSeatProviders = (workspace: Workspace): void => {
 	}
 };
 
-/** Give both pi folders two logins whose providers serve a model whose id carries a slash, as OpenRouter-style ids do. */
+/** Give both pi folders two accounts whose providers serve a model whose id carries a slash, as OpenRouter-style ids do. */
 const writeSlashModelProviders = (workspace: Workspace): void => {
 	for (const agentDir of workspace.agentDirs) {
 		writeFileSync(
@@ -362,7 +362,7 @@ const writeRegisteredListsForEveryFolder = (workspace: Workspace): void => {
 const modelChoicesOf = (document: GetDocument, role: string): Array<string> =>
 	(fieldOf(document, `chain.${role}`).entryFields?.find((entryField) => entryField.id === "model")?.choices ?? []).map((choice) => choice.id);
 
-test("get prints a bar-config/1 document with the roles field, one entries field per role and one move-at field per signed-in login", () => {
+test("get prints a bar-config/1 document from pi-chains with one field per role and one move-at field per signed-in account, in order", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);
 
@@ -380,14 +380,22 @@ test("get prints a bar-config/1 document with the roles field, one entries field
 			"moveAt.lonely-login",
 		],
 	);
+});
 
+test("get's roles field is an entries field in the Chains group listing the roles in order by name", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
 	const roles = fieldOf(document, "roles");
 
 	assert.equal(roles.kind, "entries");
 	assert.equal(roles.group, "Chains");
 	assert.deepEqual(roles.entryFields?.map((entryField) => entryField.id), ["name"]);
 	assert.deepEqual(roles.value, [{ name: "pm" }, { name: "work" }]);
+});
 
+test("get's chain.pm field carries model, thinking, seats and fast entry fields and shows the stored plain entry as written", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
 	const pm = fieldOf(document, "chain.pm");
 
 	assert.equal(pm.kind, "entries");
@@ -402,14 +410,22 @@ test("get prints a bar-config/1 document with the roles field, one entries field
 		],
 	);
 	assert.deepEqual(pm.value, [{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false }]);
+});
 
+test("get shows a stored seat-group entry with its first seat as the provider and its ordered seats", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
 	const work = fieldOf(document, "chain.work");
 
 	assert.deepEqual(work.value, [
 		{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
 		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
 	]);
+});
 
+test("get's move-at field is a percent number from 1 to 100 in the move-at group", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
 	const moveAt = fieldOf(document, "moveAt.codex-a");
 
 	assert.equal(moveAt.kind, "number");
@@ -419,29 +435,60 @@ test("get prints a bar-config/1 document with the roles field, one entries field
 	assert.equal(moveAt.unit, "percent");
 });
 
-test("get offers only models every given pi folder knows, and seats are the logins signed in across those folders", () => {
+test("get runs under plain node with no flags", () => {
+	const workspace = makeWorkspace();
+	const env = { ...process.env, PI_CHAINS_FILE: workspace.chainsFile };
+
+	delete env.PI_CODING_AGENT_DIR;
+	delete env.NODE_OPTIONS;
+
+	const agentArgs = workspace.agentDirs.flatMap((agentDir) => ["--agent-dir", agentDir]);
+	const run = spawnSync("node", [configProgram, "get", ...agentArgs], { encoding: "utf8", env });
+
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.equal(document.schema, "bar-config/1");
+});
+
+test("get offers only models every given pi folder knows", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);
 	const pm = fieldOf(document, "chain.pm");
 	const modelField = pm.entryFields?.find((entryField) => entryField.id === "model");
-	const seatsField = pm.entryFields?.find((entryField) => entryField.id === "seats");
-	const thinkingField = pm.entryFields?.find((entryField) => entryField.id === "thinking");
 
 	assert.deepEqual(
 		modelField?.choices?.map((choice) => choice.id),
 		["claude-bridge/opus-5-5", "codex-a/sol", "codex-a/terra", "codex-b/sol"],
 	);
+});
+
+test("get's seats choices are the accounts signed in across those folders", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+	const pm = fieldOf(document, "chain.pm");
+	const seatsField = pm.entryFields?.find((entryField) => entryField.id === "seats");
+
 	assert.deepEqual(
 		seatsField?.choices?.map((choice) => choice.id),
 		["claude-bridge", "codex-a", "codex-b", "lonely-login"],
 	);
+});
+
+test("get's thinking choices are the thinking levels pi-chains offers", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+	const pm = fieldOf(document, "chain.pm");
+	const thinkingField = pm.entryFields?.find((entryField) => entryField.id === "thinking");
+
 	assert.deepEqual(
 		thinkingField?.choices?.map((choice) => choice.id),
 		["off", "minimal", "low", "medium", "high", "xhigh", "max"],
 	);
 });
 
-test("get shows each login's own move-at percent, or its provider's default when the Chains file names none", () => {
+test("get shows each account's own move-at percent, or its provider's default when the Chains file names none", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);
 
@@ -458,10 +505,9 @@ test("get never prints a credential from the pi folders it reads", () => {
 	assertNoSecret(run.stdout);
 });
 
-test("a good set writes the Chains file, keeps keys it does not manage, exits 0 and prints the new get document", () => {
-	const workspace = makeWorkspace();
-
-	const run = runConfig(
+/** Run the one good set the split set tests below each check one side of: add scout, give it a chain, and move codex-b on at 88. */
+const runGoodSet = (workspace: Workspace): ConfigRun =>
+	runConfig(
 		workspace,
 		["set"],
 		setInput({
@@ -471,8 +517,11 @@ test("a good set writes the Chains file, keeps keys it does not manage, exits 0 
 		}),
 	);
 
+test("a good set exits 0 and prints the new get document showing the values it set", () => {
+	const workspace = makeWorkspace();
+	const run = runGoodSet(workspace);
+
 	assert.equal(run.status, 0, run.stdout);
-	assertNoSecret(run.stdout);
 
 	const document = asRecord<GetDocument>(run.stdout);
 
@@ -481,6 +530,13 @@ test("a good set writes the Chains file, keeps keys it does not manage, exits 0 
 	assert.deepEqual(fieldOf(document, "chain.scout").value, [
 		{ model: "claude-bridge/opus-5-5", thinking: "low", seats: [], fast: false },
 	]);
+});
+
+test("a good set writes the new role and move-at percent and keeps keys and roles it does not manage", () => {
+	const workspace = makeWorkspace();
+	const run = runGoodSet(workspace);
+
+	assert.equal(run.status, 0, run.stdout);
 
 	const written: unknown = JSON.parse(run.fileText);
 
@@ -489,33 +545,50 @@ test("a good set writes the Chains file, keeps keys it does not manage, exits 0 
 	assert.deepEqual(written.accounts, { "codex-a": 98, "codex-b": 88 });
 	assert.deepEqual(written.scout, [{ model: "claude-bridge/opus-5-5", thinking: "low" }]);
 	assert.deepEqual(written.work, initialChains.work);
+});
+
+test("a good set writes the Chains file atomically, leaving no temporary file beside it", () => {
+	const workspace = makeWorkspace();
+	const run = runGoodSet(workspace);
+
+	assert.equal(run.status, 0, run.stdout);
 	assert.deepEqual(
 		readdirSync(workspace.dir).filter((name) => name.endsWith(".tmp")),
 		[],
 	);
 });
 
-test("adding a name to roles adds an empty role, and removing one removes the role", () => {
+test("a good set prints no credential", () => {
+	const workspace = makeWorkspace();
+	const run = runGoodSet(workspace);
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+});
+
+test("adding a name to roles adds an empty role", () => {
 	const workspace = makeWorkspace();
 	const added = runConfig(workspace, ["set"], setInput({ roles: [{ name: "pm" }, { name: "work" }, { name: "new" }] }));
 
 	assert.equal(added.status, 0, added.stdout);
 
-	const afterAdd: unknown = JSON.parse(added.fileText);
+	const written: unknown = JSON.parse(added.fileText);
 
-	assert.ok(isJsonObject(afterAdd));
-	assert.deepEqual(afterAdd.new, []);
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.new, []);
+});
 
+test("removing a name from roles removes the role and keeps the roles still named", () => {
+	const workspace = makeWorkspace();
 	const removed = runConfig(workspace, ["set"], setInput({ roles: [{ name: "pm" }] }));
 
 	assert.equal(removed.status, 0, removed.stdout);
 
-	const afterRemove: unknown = JSON.parse(removed.fileText);
+	const written: unknown = JSON.parse(removed.fileText);
 
-	assert.ok(isJsonObject(afterRemove));
-	assert.ok(!("work" in afterRemove));
-	assert.ok(!("new" in afterRemove));
-	assert.deepEqual(afterRemove.pm, initialChains.pm);
+	assert.ok(isJsonObject(written));
+	assert.ok(!("work" in written));
+	assert.deepEqual(written.pm, initialChains.pm);
 });
 
 test("set refuses a model outside the choices", () => {
@@ -528,7 +601,7 @@ test("set refuses a model outside the choices", () => {
 	);
 });
 
-test("set refuses a seat login outside the choices", () => {
+test("set refuses a seat account outside the choices", () => {
 	const workspace = makeWorkspace();
 
 	expectRefusal(
@@ -703,7 +776,7 @@ test("set writes chains.json in the first pi folder when PI_CHAINS_FILE names no
 	assert.deepEqual(written.pm, [{ model: "codex-a/sol", thinking: "high" }]);
 });
 
-test("set refuses a seat group when a seat login does not serve the model", () => {
+test("set refuses a seat group when a seat account does not serve the model", () => {
 	const workspace = makeWorkspace();
 
 	expectRefusal(
@@ -1450,12 +1523,12 @@ test("set --project accepts an empty role it inherits unchanged from the Mac whe
 	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
 });
 
-test("with no registered-model list, get offers no model of a provider with no login and set refuses one, while a provider with a login is offered", () => {
+test("with no registered-model list, get offers no model of a provider with no account and set refuses one, while a provider with an account is offered", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);
 
-	assert.ok(!modelChoicesOf(document, "pm").includes("deepseek/deepseek-v4"), "deepseek/deepseek-v4 is offered though no folder has a deepseek login");
-	assert.ok(modelChoicesOf(document, "pm").includes("codex-a/sol"), "codex-a/sol is not offered though codex-a has a login");
+	assert.ok(!modelChoicesOf(document, "pm").includes("deepseek/deepseek-v4"), "deepseek/deepseek-v4 is offered though no folder has a deepseek account");
+	assert.ok(modelChoicesOf(document, "pm").includes("codex-a/sol"), "codex-a/sol is not offered though codex-a has an account");
 	assertNoSecret(JSON.stringify(document));
 
 	expectRefusal(
