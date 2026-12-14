@@ -69,12 +69,17 @@
  * the fetch's abort signal still cuts it short, as a real fetch's does.
  *
  * Each request also builds the payload a real provider would send — its model and its
- * messages, plus a service_tier when CHAINS_TEST_PAYLOAD_SERVICE_TIER names one, as the work Mac's login
- * add-on leaves it — passes it through the onPayload pi's before_provider_request handlers
- * replace, and records the final payload beside the request without its messages field, so a
- * test can read the service_tier the request actually carried. CHAINS_TEST_PAYLOAD_MODEL
- * replaces the model the payload names, so a test can give a request a payload that is not
- * the routed model.
+ * messages, its reasoning effort when the request carries one (as a real provider encodes
+ * the level it was sent at in its payload, which is how the cached-compaction add-on reads
+ * back the level a captured request went out at), plus a service_tier when
+ * CHAINS_TEST_PAYLOAD_SERVICE_TIER names one, as the work Mac's login add-on leaves it —
+ * passes it through the onPayload pi's before_provider_request handlers replace (models on
+ * the claude-bridge API excepted: the real bridge provider never calls onPayload, so its
+ * requests are captured at message_start instead and the add-on reads no level from a
+ * payload), and records the final payload beside the request without its messages field,
+ * so a test can read the service_tier the request actually carried.
+ * CHAINS_TEST_PAYLOAD_MODEL replaces the model the payload names, so a test can give a
+ * request a payload that is not the routed model.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -343,11 +348,15 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// fail the test, as it would fail the request in a live session.
 			const initialPayload: Record<string, unknown> = { model: requested.id, messages: context.messages };
 
+			if (reasoning !== null) {initialPayload.reasoning_effort = reasoning;}
+
 			if (process.env.CHAINS_TEST_PAYLOAD_SERVICE_TIER) {initialPayload.service_tier = process.env.CHAINS_TEST_PAYLOAD_SERVICE_TIER;}
 
 			if (process.env.CHAINS_TEST_PAYLOAD_MODEL) {initialPayload.model = process.env.CHAINS_TEST_PAYLOAD_MODEL;}
 
-			const payload: unknown = (await options?.onPayload?.(initialPayload, requested)) ?? initialPayload;
+			let payload: unknown = initialPayload;
+
+			if (requested.api !== "claude-bridge") {payload = (await options?.onPayload?.(initialPayload, requested)) ?? initialPayload;}
 			const loggedPayload: unknown =
 				typeof payload === "object" && payload !== null && !Array.isArray(payload)
 					? Object.fromEntries(Object.entries(payload).filter(([key]) => key !== "messages"))

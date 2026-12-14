@@ -3282,16 +3282,22 @@ test("when its turn ends and the session settles, a session past its threshold c
 	try {
 		// The first turn makes two requests (a probe call and its continuation), so the add-on's
 		// captured request names the physical model it answered on, as a later request in a turn
-		// leaves it in a live pane. The one-request form of this test cannot be restored yet:
-		// after a one-request first turn the compaction goes out at the routed thinking level
-		// instead of none (pi-chains-okq.7).
+		// leaves it in a live pane. The one-request form beside this test takes the same cached
+		// path at the same level: the bridge capture names the physical model at message_start
+		// and the add-on records the turn's thinking level from the final assistant message at
+		// message_end, because the bridge provider never calls onPayload and its capture carries
+		// no payload level to read back. That recording is the add-on's own fix, in its project
+		// (pi-chains-okq.7); pi-chains routes each request and does not report the routed
+		// level as the session level.
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "call the probe tool, then say goodbye"], { cachedCompaction: true });
 		// The third request is the add-on's compaction summary, sent to the login that answered
 		// last, before the person's next message goes to the next entry.
+		// The compaction summary goes out at the turn's last request's thinking level (high),
+		// not at the session's off: the level is what the warm cache was written with.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", null],
+			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 			["opencode-go", "flash", "max"],
 		]);
@@ -3315,6 +3321,37 @@ test("when its turn ends and the session settles, a session past its threshold c
 	}
 });
 
+test("a session whose first turn makes one request compacts through the add-on at that turn's thinking level when it settles, before the person's next message goes to the next entry", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: 1000 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { cachedCompaction: true });
+		// The one-request form beside the two-request form above: the turn's only request went
+		// out at high, and the compaction summary goes out at high too, on the login that
+		// answered last, before the next message goes to the next entry. The summary reads from
+		// the warm cache: the add-on took its cached path (fromHook, cached trace outcome), at
+		// the turn's high, recorded from the final assistant message at message_end because the
+		// bridge capture names no level in a payload (pi-chains-okq.7).
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		const compaction = assertCachedCompactionOnClaudeBridge(run, workspace);
+		const userMessages = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+
+		assert.ok(run.session.indexOf(compaction) < run.session.indexOf(userMessages[1]), "the compaction did not happen when the first turn ended");
+		assert.match(run.stdout, /answered by flash/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a turn that ends past its threshold compacts on settling, with no next message to prompt it", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
@@ -3330,7 +3367,7 @@ test("a turn that ends past its threshold compacts on settling, with no next mes
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", null],
+			["claude-bridge", "opus", "high"],
 		]);
 		assertCachedCompactionOnClaudeBridge(run, workspace);
 	} finally {
