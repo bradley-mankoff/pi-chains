@@ -67,6 +67,8 @@
  * CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS answers the service after that many milliseconds, on
  * the same kind of timer, so a test can see a reading arrive after the session's last answer:
  * the fetch's abort signal still cuts it short, as a real fetch's does.
+ * CHAINS_TEST_OPENCODE_GO_USAGE_LOG names a file each request to the usage service is appended to, one
+ * line each, so a test can count the requests the extension sent it, whatever the service answered.
  *
  * Each request also builds the payload a real provider would send — its model and its
  * messages, plus a service_tier when CHAINS_TEST_PAYLOAD_SERVICE_TIER names one, as the work Mac's login
@@ -227,12 +229,21 @@ const delayedUsageResponse = (delayMs: number, init: unknown, respond: () => Res
 	});
 };
 
+/** Append one line to the file a test names for the usage-service requests, when it names one. */
+const logUsageRequest = (): void => {
+	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE_LOG;
+
+	if (path) {appendFileSync(path, "{}\n");}
+};
+
 globalThis.fetch = (input: unknown, init?: unknown) => {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
 
 	if (!url.includes("opencode.ai") || !url.includes("/inference/go/v1/usage")) {
 		return realFetch(input as never, init as never);
 	}
+
+	logUsageRequest();
 
 	if (process.env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG === "1") {
 		return delayedUsageResponse(8000, init, () => new Response("{}", { status: 503 }));
@@ -439,6 +450,8 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// recognised by its base URL, never by its name, and read through the usage service,
 		// never through Claude's headers.
 		"opencode-go-b": [model("flash")],
+		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
+		antigravity: [model("pro")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",

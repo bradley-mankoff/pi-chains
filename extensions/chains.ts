@@ -456,8 +456,12 @@ type RoutedRequest = { role: string; account: string; model: string; api: string
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
 
-/** One 5-hour reading from a provider answer: how much of the window is spent, in percent, and when it resets. */
-type FiveHourReading = { percent: number; resetsAt: number; threshold: number };
+/**
+ * One 5-hour reading: how much of the window is spent, in percent, and when it resets. `threshold` is the planned-move percent it is judged
+ * against. `color` is the ANSI color the footer draws it in when the reading names one, as usage-bar's file does; undefined draws the band
+ * the percent falls in.
+ */
+type FiveHourReading = { percent: number; resetsAt: number; threshold: number; color?: string };
 
 /**
  * The footer status key this extension publishes its 5-hour usage under: pi shows it on its
@@ -1291,10 +1295,8 @@ const fiveHourReading = (
 };
 
 /**
- * Each account's latest 5-hour reading in this pi process, keyed by account. This is the one
- * reading both readers use: applying a reading records it here before the planned-mark logic
- * runs, and the footer status is drawn from the same entry, so the text never disagrees with
- * the planned move the reading caused.
+ * Each account's latest 5-hour reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
+ * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (fiveHourReadingOf).
  */
 const fiveHourReadings = new Map<string, FiveHourReading>();
 
@@ -1316,6 +1318,184 @@ type UsageStatus = { account: string | undefined; publisher: UsageStatusPublishe
 /** Each session's footer status, by session id. */
 const usageStatuses = new Map<string, UsageStatus>();
 
+/** A JSON text read as an object, or undefined when it does not parse or is not an object. */
+const jsonObjectOrUndefined = (text: string): JsonObject | undefined => {
+	let value: unknown;
+
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+
+	return isObject(value) ? value : undefined;
+};
+
+/** A path's stats, or undefined when nothing is there to stat. */
+const statOrUndefined = (path: string) => {
+	try {
+		return statSync(path);
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * usage-bar's snapshot file, the one reader of account usage on a Mac where usage-bar runs (the bars standard):
+ * $XDG_STATE_HOME/bars/usage-bar.json, or ~/.local/state/bars/usage-bar.json when XDG_STATE_HOME is unset.
+ */
+const usageBarPath = (): string => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "bars", "usage-bar.json");
+
+/**
+ * One read of usage-bar's file, identified by its path, modification time and size, so a file that has changed is read again and an
+ * unchanged one is not. `madeAt` is when the snapshot was made (its generatedAt, or the file's modification time when it names none),
+ * `refreshMs` how often usage-bar refreshes it (undefined when the file names no valid refreshSeconds), and `readings` each pi provider
+ * its meters sections cover with that login's five-hour reading.
+ */
+type UsageBarVersion = { key: string; madeAt: number; refreshMs: number | undefined; readings: Map<string, FiveHourReading> };
+
+/** The file version this process last read, and the key of the version whose readings it last applied to the planned marks. */
+type UsageBarState = { version?: UsageBarVersion; appliedKey?: string };
+
+const usageBarState: UsageBarState = {};
+
+/** The ANSI color of each color word usage-bar writes (its severity bands: green, orange, red). A word not listed here draws the band its percent falls in. */
+const USAGE_BAR_COLORS = new Map<string, string>([
+	["green", ANSI_GREEN],
+	["orange", ANSI_ORANGE],
+	["red", ANSI_RED],
+]);
+
+/**
+ * The planned-move threshold a usage-bar section's logins default to, by the kind of login the section is: OpenCode Go's, a Codex seat's
+ * (`codex:<pi auth key>`), or a Claude login's. These are the defaults the answers' readings use, so a login reads the same from either source.
+ */
+const usageBarDefaultThreshold = (sectionId: string): number => {
+	if (sectionId === "opencode-go") {return defaultMoveAtPercent([], [OPENCODE_GO_BASE_URL_PREFIX]);}
+
+	if (sectionId.startsWith("codex:")) {return defaultMoveAtPercent([CODEX_API], []);}
+
+	if (sectionId === "claude") {return defaultMoveAtPercent([ANTHROPIC_API], []);}
+
+	return defaultMoveAtPercent([], []);
+};
+
+/** The five-hour meter item of one section, as usage-bar writes it: its fraction used, its reset time and its color word. Undefined when the section has none it can read. */
+const usageBarFiveHourOf = (items: Array<unknown>): { percent: number; resetsAt: number; color: string | undefined } | undefined => {
+	const item = items.find((candidate) => isObject(candidate) && candidate.id === "five_hour");
+
+	if (!isObject(item)) {return undefined;}
+
+	const { fraction, resetsAt, value } = item;
+
+	if (typeof fraction !== "number" || !Number.isFinite(fraction) || typeof resetsAt !== "string") {return undefined;}
+
+	const resetMs = Date.parse(resetsAt);
+
+	if (!Number.isFinite(resetMs)) {return undefined;}
+
+	return { percent: fraction * 100, resetsAt: resetMs, color: isObject(value) && typeof value.color === "string" ? value.color : undefined };
+};
+
+/** The text of a usage-bar file as one version: its five-hour readings by pi provider. A text that is not bar-snapshot/1 holds none. */
+const parseUsageBarFile = (text: string, key: string, mtimeMs: number): UsageBarVersion => {
+	const readings = new Map<string, FiveHourReading>();
+	const parsed = jsonObjectOrUndefined(text);
+
+	if (parsed === undefined || parsed.schema !== "bar-snapshot/1" || !Array.isArray(parsed.sections)) {
+		return { key, madeAt: mtimeMs, refreshMs: undefined, readings };
+	}
+
+	const generated = typeof parsed.generatedAt === "string" ? Date.parse(parsed.generatedAt) : Number.NaN;
+	const refreshSeconds = parsed.refreshSeconds;
+	const refreshMs = typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0 ? refreshSeconds * 1000 : undefined;
+
+	for (const section of parsed.sections) {
+		if (!isObject(section) || section.kind !== "meters" || !Array.isArray(section.piProviders) || !Array.isArray(section.items)) {continue;}
+
+		const meter = usageBarFiveHourOf(section.items);
+
+		if (meter === undefined) {continue;}
+
+		const threshold = usageBarDefaultThreshold(typeof section.id === "string" ? section.id : "");
+
+		for (const provider of section.piProviders) {
+			if (typeof provider === "string") {readings.set(provider, { percent: meter.percent, resetsAt: meter.resetsAt, threshold, color: USAGE_BAR_COLORS.get(meter.color ?? "") });}
+		}
+	}
+
+	return { key, madeAt: Number.isFinite(generated) ? generated : mtimeMs, refreshMs, readings };
+};
+
+/** usage-bar's file now, read again only when its identity changed; undefined when the file is missing or cannot be read. */
+const usageBarFileNow = (): UsageBarVersion | undefined => {
+	const path = usageBarPath();
+	const stats = statOrUndefined(path);
+
+	if (stats === undefined) {
+		usageBarState.version = undefined;
+
+		return undefined;
+	}
+
+	const key = `${path}\u0000${stats.mtimeMs}\u0000${stats.size}`;
+
+	if (usageBarState.version?.key === key) {return usageBarState.version;}
+
+	let text: string;
+
+	try {
+		text = readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+
+	usageBarState.version = parseUsageBarFile(text, key, stats.mtimeMs);
+
+	return usageBarState.version;
+};
+
+/**
+ * The five-hour readings usage-bar's file gives right now, while it is current: its age under twice its refreshSeconds, the age
+ * measured from its generatedAt. Undefined when the file is missing, is not bar-snapshot/1, or is stale.
+ */
+const usageBarReadingsNow = (now: number): Map<string, FiveHourReading> | undefined => {
+	const version = usageBarFileNow();
+
+	if (version === undefined || version.refreshMs === undefined) {return undefined;}
+
+	return now - version.madeAt < 2 * version.refreshMs ? version.readings : undefined;
+};
+
+/**
+ * The five-hour reading a login's footer status and planned move use: usage-bar's while its file is current and covers the login, else
+ * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
+ */
+const fiveHourReadingOf = (account: string, now: number): FiveHourReading | undefined =>
+	usageBarReadingsNow(now)?.get(account) ?? fiveHourReadings.get(account);
+
+/**
+ * Apply usage-bar's file to the planned marks: when the file has changed since this process last applied it and is current, each login it
+ * covers gets its five-hour reading applied as one of pi-chains' own readings is, so its planned mark follows the file's number. The routing
+ * lines name usage-bar as the role. A file that has not changed since its last application changes nothing, so the marks are not rewritten
+ * on every session event.
+ */
+const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number): void => {
+	const version = usageBarFileNow();
+
+	if (version === undefined || version.key === usageBarState.appliedKey) {return;}
+
+	usageBarState.appliedKey = version.key;
+
+	const readings = usageBarReadingsNow(now);
+
+	if (readings === undefined) {return;}
+
+	for (const [account, reading] of readings) {
+		applyPlannedMark({ ...reading, threshold: moveThresholds[account] ?? reading.threshold }, { role: "usage-bar", account, model: "" }, captured);
+	}
+};
+
 /**
  * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
  * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
@@ -1331,7 +1511,7 @@ const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : pe
  * arrives, so the text never shows a reset time in the past as if it were still ahead.
  */
 const usageStatusText = (account: string, now: number): string => {
-	const reading = fiveHourReadings.get(account);
+	const reading = fiveHourReadingOf(account, now);
 
 	if (!reading || reading.resetsAt <= now) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
 
@@ -1339,7 +1519,7 @@ const usageStatusText = (account: string, now: number): string => {
 	const reset = new Date(reading.resetsAt);
 	const resetTime = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
 
-	return `${usageColorOf(percent)}${account} 5h ${percent}% \u00b7 resets ${resetTime}${ANSI_RESET}`;
+	return `${reading.color ?? usageColorOf(percent)}${account} 5h ${percent}% \u00b7 resets ${resetTime}${ANSI_RESET}`;
 };
 
 /**
@@ -1369,7 +1549,7 @@ const publishUsageStatus = (sessionKey: string): void => {
 
 	if (status.account === undefined) {return;}
 
-	const reading = fiveHourReadings.get(status.account);
+	const reading = fiveHourReadingOf(status.account, now);
 
 	if (reading && reading.resetsAt > now) {
 		const timer = setTimeout(() => {
@@ -2173,27 +2353,26 @@ const openCodeGoFiveHourReading = async (
  * may be after the session was disposed and its ctx went stale. The catch reports through the
  * same captured mode, so it cannot throw a second, stale-ctx error of its own.
  */
-const applyFiveHourReading = (
-	reading: FiveHourReading,
-	routedRequest: RoutedRequest,
-	captured: CapturedContext,
-): void => {
-	const seat: RoutingSeat = { account: routedRequest.account, model: routedRequest.model };
-
-	fiveHourReadings.set(routedRequest.account, reading);
+const applyPlannedMark = (reading: FiveHourReading, seat: { role: string; account: string; model: string }, captured: CapturedContext): void => {
+	const routingSeat: RoutingSeat = { account: seat.account, model: seat.model };
 
 	try {
 		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(routedRequest.account, reading.resetsAt, reading.percent, captured.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: routedRequest.role, mode: captured.mode, session: captured.session, from: seat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
+			if (setPlannedMark(seat.account, reading.resetsAt, reading.percent, captured.mode)) {
+				logRoutingEvent({ event: "planned_mark_set", role: seat.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
 			}
-		} else if (clearPlannedMark(routedRequest.account, captured.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: routedRequest.role, mode: captured.mode, session: captured.session, from: seat, to: seat, resetsAt: reading.resetsAt, utilization: reading.percent });
+		} else if (clearPlannedMark(seat.account, captured.mode)) {
+			logRoutingEvent({ event: "planned_mark_cleared", role: seat.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent });
 		}
 	} catch (error) {
-		reportOnce(`chains: cannot update the planned mark on ${routedRequest.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
+		reportOnce(`chains: cannot update the planned mark on ${seat.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
 	}
+};
 
+/** Apply one of pi-chains' own readings for the account the router sent the request to: it becomes that account's latest reading, its planned mark applies, and the footer status is redrawn from it. */
+const applyFiveHourReading = (reading: FiveHourReading, routedRequest: RoutedRequest, captured: CapturedContext): void => {
+	fiveHourReadings.set(routedRequest.account, reading);
+	applyPlannedMark(reading, routedRequest, captured);
 	publishUsageStatus(captured.session ?? "");
 };
 
@@ -2257,6 +2436,16 @@ const onProviderResponse = (
 	// mode: a session with no interface (print or RPC) publishes no status, and an OpenCode Go
 	// reading applied after the handler returns publishes through the same captured publisher.
 	registerUsageStatusPublisher(sessionKey, routed.account, usageStatusPublisherOf(ctx, captured));
+
+	// usage-bar's file is read first. While it is current and covers this login, its reading is the one this answer's headers and
+	// OpenCode Go's usage check would supply, so neither is read: the footer and the planned move follow the file.
+	applyUsageBarFile(captured, moveThresholds, now);
+
+	if (usageBarReadingsNow(now)?.has(routed.account)) {
+		publishUsageStatus(sessionKey);
+
+		return;
+	}
 
 	// An OpenCode Go account is known by its models' base URL, and its reading comes only from its
 	// usage service on a successful answer, never from headers its models' APIs report.
@@ -2676,6 +2865,10 @@ const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, sele
 	}
 
 	const captured = capturedOf(ctx);
+
+	// usage-bar's file may have changed: its planned marks apply before the account the Chain would route to is worked out.
+	applyUsageBarFile(captured, live.moveThresholds, Date.now());
+
 	let account: string | undefined;
 
 	if (model?.provider === "chain") {
@@ -3251,6 +3444,12 @@ const onInput = async (
 	// Anything the person types — in the TUI, or as an RPC prompt — cancels a pending resume
 	// timer: the person has taken the pane back, and their message starts its own run.
 	if (event.source === "interactive" || event.source === "rpc") {clearResumeTimerFor(resumes, ctx);}
+
+	const captured = capturedOf(ctx);
+
+	// usage-bar's file may have changed since the last event: its planned marks apply before this message's planned move is worked out.
+	applyUsageBarFile(captured, live.moveThresholds, Date.now());
+	publishUsageStatus(captured.session ?? "");
 
 	const prepared = await preparePlannedMove(ctx, live, pending);
 

@@ -288,6 +288,8 @@ type Options = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
 	openCodeGoUsageDelayMs?: number;
+	/** The contents of usage-bar's snapshot file, written under the state folder as bars/usage-bar.json, for a test that gives pi-chains a usage-bar reading. */
+	usageBar?: JsonValue;
 	/** Record every footer status the session publishes, through the recording interface stub. */
 	recordStatus?: boolean;
 	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
@@ -334,6 +336,8 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
+	openCodeGoUsageLog: string;
 	/** The model the /pickmodel command picks, when a test sets one. */
 	pickModel?: string;
 	/** The thinking level the /pickthinking command picks, when a test sets one. */
@@ -433,10 +437,12 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const home = join(dir, "home");
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
-	const stateHome = options.stateHome ? join(dir, options.stateHome) : undefined;
+	const stateHomeName = options.stateHome ?? (options.usageBar !== undefined ? "state" : undefined);
+	const stateHome = stateHomeName ? join(dir, stateHomeName) : undefined;
 
 	const workspace: Workspace = {
 		dir, home, agentDir, chainsFile, stateHome, runs: 0,
+		openCodeGoUsageLog: join(dir, "opencode-go-usage-requests.jsonl"),
 		probeClearsAccount: options.probeClearsAccount,
 		probeAgesAccount: options.probeAgesAccount,
 		failureClearsAccount: options.failureClearsAccount,
@@ -462,6 +468,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 
 	if (options.accounts || options.seatTurns !== undefined || options.plannedAccounts) {
 		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns, options.plannedAccounts);
+	}
+
+	if (options.usageBar !== undefined && stateHome) {
+		mkdirSync(join(stateHome, "bars"), { recursive: true });
+		writeFileSync(join(stateHome, "bars", "usage-bar.json"), JSON.stringify(options.usageBar, null, 2));
 	}
 
 	if (options.routingLog !== undefined) {
@@ -581,6 +592,8 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.openCodeGoUsageDelayMs !== undefined) {env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS = String(workspace.openCodeGoUsageDelayMs);}
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
+
+	env.CHAINS_TEST_OPENCODE_GO_USAGE_LOG = workspace.openCodeGoUsageLog;
 
 	if (workspace.pickModel !== undefined) {env.CHAINS_TEST_PICK_MODEL = workspace.pickModel;}
 	else {delete env.CHAINS_TEST_PICK_MODEL;}
@@ -5330,6 +5343,245 @@ test("switching to a model pi-chains cannot map to an account clears the chains-
 			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", null],
 		);
 		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** One five-hour meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
+const usageBarFiveHour = (fraction: number, resetsAt: string, color: string) => ({
+	id: "five_hour",
+	name: "5 Hour",
+	fraction,
+	resetsAt,
+	value: { value: Math.round(fraction * 100), unit: "%", text: `${Math.round(fraction * 100)}% used`, color },
+});
+
+/** One signed-in account's meters section, listing the pi providers it covers, as usage-bar's snapshot writes it. */
+const usageBarSection = (id: string, piProviders: Array<string>, items: Array<ReturnType<typeof usageBarFiveHour>>) => ({
+	id,
+	kind: "meters",
+	title: id,
+	piProviders,
+	items,
+});
+
+/** A usage-bar snapshot in the bar-snapshot/1 shape, generated at the time given, refreshing every 60 seconds. */
+const usageBarSnapshot = (sections: Array<ReturnType<typeof usageBarSection>>, generatedAt: string = new Date().toISOString()) => ({
+	generatedAt,
+	refreshSeconds: 60,
+	schema: "bar-snapshot/1",
+	source: "usage-bar",
+	title: "Usage",
+	sections,
+});
+
+/** How many requests the extension sent OpenCode Go's usage service, as the test provider logged them. */
+const usageRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.openCodeGoUsageLog).length;
+
+const inTwoHoursIso = (): string => new Date(Date.now() + 2 * HOUR_MS).toISOString();
+const inThreeHoursIso = (): string => new Date(Date.now() + 3 * HOUR_MS).toISOString();
+
+test("a current usage-bar file shows its five-hour percent, reset time and color word in the footer status, ahead of the answer's headers", async () => {
+	const resetsAt = inThreeHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, resetsAt, "orange")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 67% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a usage-bar file older than twice its refreshSeconds leaves the footer status on the answer's headers", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const generatedAt = new Date(Date.now() - 150_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, inThreeHoursIso(), "orange")]),
+		], generatedAt),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a current usage-bar file with no section for the login leaves the footer status on the answer's headers", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("while usage-bar's file is current and covers OpenCode Go, pi-chains sends OpenCode Go's usage service no request", () => {
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
+		usageBar: usageBarSnapshot([
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, inTwoHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		runPiIn(workspace, ["-p", "--model", "opencode-go/flash", "say hello"]);
+		assert.equal(usageRequestsOf(workspace), 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("while usage-bar's file is missing, pi-chains asks OpenCode Go's usage service itself", () => {
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
+	});
+
+	try {
+		runPiIn(workspace, ["-p", "--model", "opencode-go/flash", "say hello"]);
+		assert.equal(usageRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("OpenCode Go's footer status shows usage-bar's rolling numbers while its file is current", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, resetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 33% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an Antigravity login that pi-chains cannot read shows the five-hour numbers of usage-bar's file", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("gemini", ["antigravity"], [usageBarFiveHour(0.20, resetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mantigravity 5h 20% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an Antigravity login that usage-bar's file does not cover shows its usage as unknown", async () => {
+	const workspace = makeWorkspace({
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mantigravity 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane sends its first request past a login that usage-bar's file says is planned", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inTwoHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane's footer status names the login its first request goes to, past a login usage-bar's file says is planned", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("usage-bar's file wins over an answer's headers for the planned move: its reading below the threshold keeps the login for the next message", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.96, plannedResetSeconds()) },
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
