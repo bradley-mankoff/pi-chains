@@ -9,16 +9,43 @@
  * virtual model as the session's selection and the physical model on every assistant
  * message, so a session shows which model actually answered.
  *
+ * A project can override some of the Mac's roles without touching the Mac's Chains file. Beside
+ * that file — after resolving links, so every pi folder linked to one Mac file shares the same
+ * project files — a project's file at chains-projects/<owner>/<repo>.json (for a git origin that
+ * names owner/repo) or chains-projects/<folder>.json (named by the main checkout's folder, when
+ * the origin names no owner/repo) holds only the roles it overrides, in the Chains file's shape: such a
+ * role replaces the Mac's role of the same name whole. An empty list removes the role for the
+ * project. A role only the project names is added for it. A session finds its project from
+ * its working folder's git origin, so a project's Manager, its Epic Managers' worktrees and its
+ * Runs' clones all use the same file. A session outside any git repo uses the Mac's Chains alone.
+ * Move-at percents stay Mac-only: a project's "accounts" key, if it has one, is ignored. Edits
+ * to the project file are re-read at the session's next request, as edits to the Mac's file are.
+ *
+ * When a session starts in a pi folder, and again when a re-read of the Chains files registers
+ * or unregisters a chain role, pi-chains writes that folder's registered-model list to
+ * registered-models.json in the folder (pi's agent folder, as above): every model pi has
+ * registered there whose provider has configured auth in that folder, by provider, model id
+ * and the API it speaks, the chain roles themselves excluded, and no credential in it. A
+ * model object can carry provider headers. Only those three fields are ever written.
+ * pi-chains-config offers the models every given folder's list names, which is how a model an
+ * extension registers at run time (such as pi-claude-bridge's)
+ * becomes a choice there even though no models file names it, and stays one after the last role
+ * naming it moves off it. A folder with no list yet — no session has started there since this
+ * writing began — is read by pi-chains-config from its models files instead, offering only
+ * the providers that folder can run (an account in its auth.json, or its own apiKey in its
+ * models.json), as a list would. A failed write is
+ * reported once and never stops the session.
+ *
  * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
  * session goes back up to the highest entry above the seat that answered last that may take the
  * request, even when it fell to a lower entry earlier: a message from the person, a continuation
  * after a tool result, a turn a custom message started (as the Factory's Notices start a Manager's
  * turns, with triggerTurn) and a direct request climb alike, so a pane driven by Notices climbs as
  * well as one the person types into. A seat may take a person's message when its account has usage,
- * when its used-up mark's reset time has passed, or when it is due its 15-minute retry probe; it may
+ * when its used-up mark's reset time has passed, or when it is due its 15-minute retry probe. It may
  * take any other request only when it has no used-up mark or its mark's reset time has passed, and
- * it is neither blocked by a live planned mark nor cooling after a non-usage error, so a due probe
- * alone does not draw a non-user climb — the probe still runs for requests that flow to it anyway,
+ * it is neither blocked by a live planned mark nor cooling after a non-usage error. A due probe
+ * alone does not draw a non-user climb. The probe still runs for requests that flow to it anyway,
  * as a fresh or falling request does. The one exception is a pi retry of a request that just failed,
  * which stays on the seat it failed on, so a transient error does not bounce between entries. The
  * cost accepted is one cold-cache request per climb, which costs less than running on the fallback
@@ -26,53 +53,51 @@
  * model on a group of seats
  * (GLOSSARY.md, `Seat`), written with "seats": when a session's seat runs out it moves to
  * the same model on the next seat of the group, and only when every seat is used up does it
- * move down the Chain. A new session starts on the seat its turn names; the turns are
+ * move down the Chain. A new session starts on the seat its turn names. The turns are
  * counted in the shared file, so sessions in different processes alternate, and the session
  * keeps its turn on its branch, so a retry or a fallback inside it takes no new turn.
  *
- * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one login share
+ * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
  * its limit. When a request fails because the account has run out, this extension marks that
  * account used up in ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by
  * every pi session on the Mac, with the reset time the provider's message gives or twenty minutes
  * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
  * It then continues the session from agent_before_settle, so the next request goes to the next
- * seat or the next entry of the Chain; an expired mark is ignored.
+ * seat or the next entry of the Chain. An expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time. When a run ends that way — the route threw that used-up error and the turn then
  * settled without the person aborting it — that error message stays on the session's branch
- * as its last assistant message, and the extension starts one in-process timer, in that
+ * as its last assistant message. The extension starts one in-process timer, in that
  * pane, for the earliest reset time among the
  * Chain's accounts: the time the provider's message gave, or twenty minutes after the mark
  * when it gave none. When the timer fires and the session is idle, the timer sends a custom
  * message through pi.sendMessage with triggerTurn whose visible text is "Usage is back on
- * <account>; carrying on", naming the account whose time came; that turn's request goes to
+ * <account>; carrying on", naming the account whose time came. That turn's request goes to
  * that account by the climb, and if it runs out again the new mark sets the next timer. No
- * request is sent while waiting. A run the person aborted with Escape sets no timer, and
- * anything the person types cancels a pending one: a typed message or shell command, a
+ * request is sent while waiting. A run the person aborted with Escape sets no timer. Anything the person types cancels a pending one: a typed message or shell command, a
  * model switch (the /model command and model cycling included, which pi shows this
  * extension as model_select, never as input) and a thinking-level change each clear it.
  * A turn that answers on the pane clears it too, at turn_end: a custom-message turn such
  * as a Notice may start while the timer waits (after another pane cleared the marks, say)
- * and answer, and then the pane is no longer stopped for usage, so no stale timer is left
+ * and answer. Then the pane is no longer stopped for usage, so no stale timer is left
  * waiting to fire days later behind a weekly reset. And at fire time the timer sends
  * nothing unless the session is still stopped for usage — its branch's last assistant
  * message is still this role's used-up error, which also means its model is still
  * chain/<role> — so a turn this extension cannot cancel for, or a command it cannot
- * observe, cannot leave an unrequested resume turn behind it; the timer then ends quietly,
+ * observe, cannot leave an unrequested resume turn behind it. The timer then ends quietly,
  * with no resume_fired line. Sending from the timer's own callback,
- * outside any session handler, is the one place pi-chains calls pi.* after registration:
- * the session handlers only record the stop and arm the timer. The stop itself needs no
- * record of its own: it already is the branch's last assistant message, so when a session
+ * outside any session handler, is the one place pi-chains calls pi.* after registration. The session handlers only record the stop and arm the timer. The stop itself needs no
+ * record of its own. It already is the branch's last assistant message. When a session
  * starts again on that branch — a resumed session, or /reload, which the Factory's install
  * step does to Manager panes — session_start reads that last message and, while the
  * session's model is still chain/<role>, arms the timer again from the shared file's
  * marks. On that re-arm, a Chain account with no mark counts as due now and wins over a
  * marked account: at the stop every account carried a mark, so a missing one means
- * another pane answered on that account and cleared it, and the resume fires at once
+ * another pane answered on that account and cleared it. The resume fires at once
  * naming that account instead of waiting for a later reset or never resuming at all.
- * One narrow gap is accepted, and nothing is persisted for it: a stop the person aborted
+ * One narrow gap is accepted, and nothing is persisted for it. A stop the person aborted
  * at the settle boundary, or cancelled by a shell command or a thinking-level change,
- * still leaves the used-up error as the branch's last assistant message, so a later
+ * still leaves the used-up error as the branch's last assistant message. A later
  * reload or resume on that branch re-arms the timer even though the person stopped or
  * cancelled it. The timer is cleared on session_shutdown, so a print-mode run that
  * stopped for usage still exits at once.
@@ -80,60 +105,60 @@
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
  * its triedAt to now before the request goes out, so other sessions skip it for RETRY_AFTER. A
- * request that answers removes the mark; one that runs out again marks the account afresh. So a
+ * request that answers removes the mark. One that runs out again marks the account afresh. So a
  * plan upgrade or an early reset is noticed within RETRY_AFTER, with no step from the person.
  *
- * A login can also carry a planned mark, which means its 5-hour window is nearly spent rather
+ * An account can also carry a planned mark, which means its 5-hour window is nearly spent rather
  * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
  * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
  * window is the one whose length is 300 minutes, never the one in a named position. OpenCode Go
  * reports no usage in its response headers, and the opencode.allowance field each of its responses
  * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
- * rolling percent and no reset time, so it cannot say how much of the 5-hour window is spent across
+ * rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
  * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
  * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
- * monthly ones — so an OpenCode Go answer starts one fetch of that service, with the login's own
+ * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
  * key, and only its rolling meter is read. The fetch never blocks the answer: pi awaits this
- * event before the answer streams, so the fetch runs beside it with a 5-second timeout, at most
- * once a minute per login, and its reading writes the planned mark whenever it arrives, taking
- * effect on the session's next request; a slow or hung service delays nothing, and Escape is
+ * event before the answer streams. The fetch runs beside it with a 5-second timeout, at most
+ * once a minute per account. Its reading writes the planned mark whenever it arrives, taking
+ * effect on the session's next request. A slow or hung service delays nothing, and Escape is
  * never held up by it. Everything the reading needs is captured from the handler's ctx while it
- * is live, session shutdown aborts the fetch, and the chain that applies it cannot throw, so a
- * reading that arrives after its session was disposed never crashes the process. The fetch is still the one extra request this reading costs: the
- * service is the only source that gives the rolling percent. A login is an OpenCode Go login by
+ * is live, session shutdown aborts the fetch, and the chain that applies it cannot throw. A
+ * reading that arrives after its session was disposed never crashes the process. The fetch is still the one extra request this reading costs. The
+ * service is the only source that gives the rolling percent. An account is an OpenCode Go account by
  * its models' base URL, which starts with https://opencode.ai/inference/go/ (the models on this
  * Mac use /openai/v1, /anthropic, /google/v1beta and /systemone/v1 under it), never by its name
- * or its API, since its models speak several APIs; such a login is read only through the usage
+ * or its API, since its models speak several APIs. Such an account is read only through the usage
  * service, never through the Claude or Codex header path. An answer with no reading — no key, a
  * failed fetch, no rolling meter — changes nothing
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
- * exception is the footer status below, which says the login's usage is unknown.
+ * exception is the footer status below, which says the account's usage is unknown.
  *
  * The pane publishes one footer status under the key chains-usage, describing whatever model
- * the pane is using at that moment: the login's name, how much of its 5-hour window is spent
+ * the pane is using at that moment: the account's name, how much of its 5-hour window is spent
  * in percent and when the window resets ("claude-bridge 5h 42% · resets 19:30"), colored
- * green, orange or red by how full the window is, or "<login> 5h usage unknown" in
- * gray when the login is known but no reading for it is still ahead of its reset time. The
- * login follows the model in use: on a Chain role it is the login the latest routed request
+ * green, orange or red by how full the window is, or "<account> 5h usage unknown" in
+ * gray when the account is known but no reading for it is still ahead of its reset time. The
+ * account follows the model in use: on a Chain role it is the account the latest routed request
  * went to — a fallback's or a climb's answer included — and before the first request the
- * login the Chain would send that request to, by the same choice the router makes for a new
- * message from the person, skipping used-up and planned logins; it is set at session start
- * and on a model switch, before any request goes out. For a model picked by hand the login
- * is the model's provider, when pi-chains can map the model to a login: a Claude or Codex
+ * account the Chain would send that request to, by the same choice the router makes for a new
+ * message from the person, skipping used-up and planned accounts. It is set at session start
+ * and on a model switch, before any request goes out. For a model picked by hand the account
+ * is the model's provider, when pi-chains can map the model to an account: a Claude or Codex
  * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
- * reading covers it; an answer on such a hand-picked model records its reading exactly as a
+ * reading covers it. An answer on such a hand-picked model records its reading exactly as a
  * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
- * same per-login reading, so it shows its percent after it answers and feeds the planned
- * marks below. A model pi-chains cannot map to a login, no model, and a Chain with no
- * login that may take the next request clear the status rather than leave a stale login
- * showing. The planned move and the status read the same per-login reading, recorded before
- * either uses it, so they never disagree, and publishing the status adds no provider request
- * of its own: the numbers are the ones an answer already carried (OpenCode Go's are the
+ * same per-account reading, so it shows its percent after it answers and feeds the planned
+ * marks below. A model pi-chains cannot map to an account, no model, and a Chain with no
+ * account that may take the next request clear the status rather than leave a stale account
+ * showing. The planned move and the status read the same per-account reading, recorded before
+ * either uses it. They never disagree. Publishing the status adds no provider request
+ * of its own. The numbers are the ones an answer already carried (OpenCode Go's are the
  * usage check this extension already makes). When the reset time a status shows passes, the
  * status turns to unknown until a new reading arrives. Only a TUI session publishes — a
  * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
- * because chains draws no footer itself: pi shows the status on its own third footer line,
+ * because chains draws no footer itself. Pi shows the status on its own third footer line,
  * and a footer add-on can place the chains-usage key wherever it likes.
  *
  * Beside it, the pane publishes a second footer status under the key chains-model: the whole
@@ -142,33 +167,33 @@
  * that thinking level (the arrow names the model and level the latest answer came from, so a
  * fallback or a climb replaces it), and "(provider) model • <level>" for a model picked by hand,
  * with "• thinking off" for a reasoning model at the off level. It updates at session start,
- * on a model switch and a thinking-level change, before each run and at each turn's end; with
+ * on a model switch and a thinking-level change, before each run and at each turn's end. With
  * no model it clears the status, and only a TUI session publishes it, as the usage status does.
  * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
  *
- * A login's
+ * An account's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
- * names, when it names one ("accounts": { "codex-a": 98 } lets that login run to 98 percent), and
- * its provider's default otherwise: 95 percent for a login whose models use a Claude API —
+ * names, when it names one ("accounts": { "codex-a": 98 } lets that account run to 98 percent). Otherwise
+ * it is its provider's default: 95 percent for an account whose models use a Claude API —
  * anthropic-messages, or claude-bridge through pi-claude-bridge — the $100/month plan, 90 for one
  * whose models use the Codex API, the $20 to $25/month and business plans, and 95 for OpenCode Go,
  * the $10/month plan. A reading at or above that threshold writes a
- * planned mark for that login into the same shared file,
- * under "planned", with the reset time the reading gives; a later reading below the threshold, or
- * the reset time passing, clears it. The router treats a login with a planned mark as unable to
+ * planned mark for that account into the same shared file,
+ * under "planned", with the reset time the reading gives. A later reading below the threshold, or
+ * the reset time passing, clears it. The router treats an account with a planned mark as unable to
  * take a request while any other seat or entry of the Chain can — falling, the climb back and
  * staying on a new message from the person all skip it — but a request inside the running turn
  * (a continuation after a tool result, a retry, or a direct request) stays on the seat that
- * answered last even when that login carries a planned mark, so the turn finishes on the login
- * that answered last. A login with nowhere else to go keeps working. A planned mark gets no
- * retry probe, and a used-up mark on the same login takes precedence over it. Weekly and
- * monthly windows are never read here, and logins on other APIs keep today's behaviour.
+ * answered last even when that account carries a planned mark. The turn finishes on the account
+ * that answered last. An account with nowhere else to go keeps working. A planned mark gets no
+ * retry probe, and a used-up mark on the same account takes precedence over it. Weekly and
+ * monthly windows are never read here, and accounts on other APIs keep today's behaviour.
  *
  * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), the session
- * asks pi to compact with ctx.compact(), while the answering model's cache is still warm: pi
- * awaits the settled handlers, so the compaction finishes before the session goes idle for the
- * person's next message, whose request then routes past the planned login by the router's rules.
- * A session that was already idle on the login when another session's reading set the mark has no
+ * asks pi to compact with ctx.compact(), while the answering model's cache is still warm. Pi
+ * awaits the settled handlers. The compaction finishes before the session goes idle for the
+ * person's next message, whose request then routes past the planned account by the router's rules.
+ * A session that was already idle on the account when another session's reading set the mark has no
  * settled moment of its own, so its next message compacts the same way from the input event,
  * waiting for the compaction to finish. Either way the cached-compaction add-on answers through
  * session_before_compact with its warm-cache compaction on the model that answered last. pi-chains
@@ -177,22 +202,22 @@
  * the add-on project's decision).
  * The add-on checks its minimum conversation size (cachedCompaction.minContextTokens in the agent
  * folder's settings.json, 140,000 tokens when absent) only on its before-expiry timer path, never
- * in session_before_compact, so pi-chains applies that size rule itself before every ctx.compact():
- * below the minimum, or when the context size is unknown, nothing is compacted and the session
- * moves anyway. The run the person's message starts then leaves a note naming the login, its
+ * in session_before_compact. Pi-chains applies that size rule itself before every ctx.compact().
+ * Below the minimum, or when the context size is unknown, nothing is compacted, and the session
+ * moves anyway. The run the person's message starts then leaves a note naming the account, its
  * 5-hour reading and the seat or entry it continues on, and writes one planned-move line to the
  * shared routing log.
  *
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
- * JSON line a routing event: a fall after a login ran out, a fall after any other error, a climb
+ * JSON line a routing event: a fall after an account ran out, a fall after any other error, a climb
  * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
  * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed, a
  * resume timer set, a resume fired and a Chains file re-read that validated.
- * Each line names the time, the event, the session, the role, the login and model the session
- * left and the login and model it moved to, and the reset time when there is one. Lines older
+ * Each line names the time, the event, the session, the role, the account and model the session
+ * left and the account and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
- * sessions in different pi processes neither lose nor interleave each other's lines; a write
+ * sessions in different pi processes neither lose nor interleave each other's lines. A write
  * that fails is reported once, as a failed accounts write is, and never stops a request.
  *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
@@ -201,21 +226,28 @@
  * seat or entry. A turn stops once every distinct seat of the Chain has failed in it, so a Chain
  * that fails everywhere ends with the last error instead of looping.
  *
- * Every role's model is registered once, when pi loads this extension, and never from a
- * session handler: a handler that calls pi.* breaks the next node of a Run, because Archon
- * shares one loaded extension between its nodes (pi-agent/README.md). Registration stays
- * once-only, but the entries behind a registered role live in a holder the router reads at
- * each request: before routing, the extension checks the Chains file's modification time and
- * size against its last read, and when either changed it reads and validates the file again
- * and replaces each registered role's entries in its holder, so an edit (a reordered Chain, a
- * changed model, thinking level or seat list) reaches every live pane at its next request,
- * Run nodes included, with no /reload. A file that fails validation keeps the last good
- * entries for every role and is reported once per change, as a malformed file is at load. A
- * role the edit adds or removes cannot be registered or unregistered in a live session, so
- * it is reported in one line naming /reload, and the removed role keeps its last good entries
- * until then. The session handlers read the handler's ctx and the shared file only, and ask
- * pi to compact through the ctx they were handed, never through pi.*; the timed resume
- * above is sent by its timer callback, not by a handler.
+ * Every role's model is registered when pi loads this extension, and the entries behind a
+ * registered role live in a holder the router reads at each request: before routing, the
+ * extension checks the Chains files' modification times and sizes against their last reads,
+ * and when either changed it reads and validates the files again and replaces each registered
+ * role's entries in its holder. An edit (a reordered Chain, a changed model, thinking level
+ * or seat list) reaches every live pane at its next request, Run nodes included, with no
+ * /reload. When a re-read changes the set of roles — from either file — it registers each added
+ * role's model and unregisters each removed role's through pi's virtual-model registration,
+ * which pi applies at once after start-up. A new role is usable within seconds. A removed role
+ * leaves the model list. A session already on a removed role fails its next request with a
+ * message naming the role. Registration after start-up can fail where Archon shares one loaded
+ * extension between a Run's nodes and an earlier node's disposed session has invalidated pi's
+ * runtime. A re-read updates every holder and the move thresholds first, and only then
+ * registers or unregisters each role in its own try: a failure there is reported once naming
+ * the role and saying /reload or a new session makes it usable, and never stops the rest of
+ * the same save from taking effect. A role named with an empty list in the Mac's file registers
+ * no model until entries appear. A role the edit empties leaves the same way as a removed one. A file
+ * that fails validation keeps the last good entries for every role and is reported once per
+ * change, as a malformed file is at load. A validated re-read that changed the role list
+ * records that in its chains_reloaded routing line. The session handlers ask pi to compact
+ * through the ctx they were handed. The one pi.* call a re-read makes is the (un)registration
+ * above, and the timed resume is sent by its timer callback, not by a handler.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -230,39 +262,60 @@
  *     ]
  *   }
  *
- * "accounts" is reserved and is therefore never a role: it maps each login to the percent of its
- * 5-hour window at which sessions leave it on purpose, a number from 1 to 100, for logins on
- * bigger plans that can run closer to their limit. A login it does not name keeps its provider's
+ * "accounts" is reserved and is therefore never a role: it maps each account to the percent of its
+ * 5-hour window at which sessions leave it on purpose, a number from 1 to 100, for accounts on
+ * bigger plans that can run closer to their limit. An account it does not name keeps its provider's
  * default (Claude 95, Codex 90, OpenCode Go 95). An invalid value is reported like a malformed
- * role, that login gets its default, and no role is unregistered and no
+ * role, that account gets its default, and no role is unregistered and no
  * session is stopped by it.
  *
  * An entry may also carry "fast": true or false, plain or seat-group alike, to choose the
- * service tier of the requests pi-chains routes to it: true sends a Codex request (one on
+ * service tier of the requests pi-chains routes to it. True sends a Codex request (one on
  * the openai-codex-responses or openai-responses API) at the priority tier, and any other
  * routed request to such a model carries no service_tier at all, even one another add-on
- * set, so the Chains file decides the tier of every routed request. A model picked by hand
+ * set. The Chains file decides the tier of every routed request. A model picked by hand
  * outside a role keeps its payload untouched. The tier is applied by rewriting the payload
- * in pi's before_provider_request event, because a route cannot carry one, and only to the
+ * in pi's before_provider_request event, because a route cannot carry one. It applies only to the
  * payload of the request the router chose last. A "fast" that is not true or false, or
  * true on an entry whose API has no tier, warns once per read of the Chains file, naming
  * the Chains file, the role and the entry's model and saying to remove fast from that
- * entry; neither unregisters a role and both run at the normal tier. A routed request
+ * entry. Neither unregisters a role and both run at the normal tier. A routed request
  * sent at the priority tier names "serviceTier": "priority" on its routing line.
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
- * slashes; an entry with "seats" names the model alone, because every seat serves it. The
+ * slashes. An entry with "seats" names the model alone, because every seat serves it. The
  * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
  * and when it was last tried, { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } },
- * whose "planned" holds each login past its 5-hour threshold, when that window resets and the
+ * whose "planned" holds each account past its 5-hour threshold, when that window resets and the
  * reading that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } }, and
  * whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
  * was written before triedAt existed, and counts as tried long ago.
  */
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	ACCOUNTS_KEY,
+	ANTHROPIC_API,
+	CLAUDE_APIS,
+	CLAUDE_BRIDGE_API,
+	CODEX_API,
+	OPENCODE_GO_BASE_URL_PREFIX,
+	TIER_APIS,
+	defaultMoveAtPercent,
+	errorMessage,
+	isObject,
+	isPercent,
+	isPathSegment,
+	mergeProjectChains,
+	ownerRepoOfOrigin,
+	parseStoredChains,
+	projectChainsPath,
+	readJsonObject,
+} from "../lib/chains-rules.mjs";
+import type { ChainEntry, JsonObject, ParsedStoredChains, THINKING_LEVELS } from "../lib/chains-rules.mjs";
 import type {
 	AgentBeforeSettleEvent,
 	AgentBeforeSettleEventResult,
@@ -280,18 +333,13 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
-// The levels are copied from pi-ai's ModelThinkingLevel rather than imported: it lives in
-// the package's providers/model-schema subpath, not its root, and an extension that fails to
-// load breaks every node of a Run. A pi upgrade that adds a level must add it here too.
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 /**
  * One entry of a Chain (GLOSSARY.md): one model at one thinking level, reached through one or
- * more seats. A plain entry has one seat, its provider; a seat group has one login per seat.
+ * more seats. A plain entry has one seat, its provider; a seat group has one account per seat.
  */
-type Entry = { model: string; thinking: ThinkingLevel; seats: Array<string>; fast?: boolean };
+type Entry = ChainEntry;
 
 type Chain = Array<Entry>;
 
@@ -305,42 +353,89 @@ type Mark = { resetsAt: number; triedAt?: number };
 
 type Marks = Record<string, Mark>;
 
-/** A login past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
+/** An account past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
 type PlannedMark = { resetsAt: number; utilization?: number };
 
 type PlannedMarks = Record<string, PlannedMark>;
-
-/** One JSON value the extension reads or writes: the files hold only JSON. */
-type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
-
-/** One JSON object from a file the extension reads: field values are JSON, never functions. */
-type JsonObject = { [key: string]: JsonValue };
 
 /** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
 type SharedFile = JsonObject;
 
 /**
- * One read of the Chains file: the Chains by role, each login's move threshold from "accounts",
- * the report for each malformed role or accounts entry, and every role the file names, malformed
- * ones included — or the problem that kept the whole file from being read as one JSON object.
+ * One read of the Chains file: the Chains by role, each account's move threshold from "accounts",
+ * the report for each malformed role or accounts entry, every role the file names, malformed
+ * ones included, and the roles it names with an empty list — a role with no entries yet, which
+ * registers no model and reports nothing — or the problem that kept the whole file from being
+ * read as one JSON object.
  */
 type ChainsRead =
-	| { chains: Chains; errors: Array<string>; moveThresholds: MoveThresholds; rolesInFile: Array<string> }
+	| { chains: Chains; emptyRoles: Array<string>; errors: Array<string>; moveThresholds: MoveThresholds; namedRoles: Array<string> }
 	| { problem: string };
 
 /** The current entries of one registered role. The router reads through this holder at each request, so a re-read Chains file replaces the entries in place and every live pane sees them at its next request. */
 type ChainHolder = { entries: Chain };
 
-/** Every registered role's holder, keyed by role. Registration is once-only, so this set of roles never changes in a live session. */
+/** Every registered role's holder, keyed by role. A re-read adds a holder for a role the edit added and drops one for a role it removed, registering and unregistering that role's model to match. */
 type ChainsHolders = Record<string, ChainHolder>;
 
 /** When the Chains file last changed, as its path, modification time and size name it. */
 type ChainsFileStamp = { path: string; mtimeMs: number; size: number };
 
-/** The live Chains: the holders a re-read replaces in place, each login's move threshold (mutated in place, so the response handler holds the same object), the stamp of the file as last read, and the misplaced-"fast" warnings already shown for the file as last read, which a re-read clears. */
-type LiveChains = { holders: ChainsHolders; moveThresholds: MoveThresholds; stamp: ChainsFileStamp; fastWarnings: Set<string> };
+/**
+ * One read of a project's Chains file: the roles it overrides beside the Mac's, the roles it
+ * removes with an empty list, the roles whose own entry is malformed (so a re-read keeps their
+ * holders instead of falling back to the Mac's entries), the report for each malformed role, and
+ * every role the file names, removed ones included — or the problem that kept the whole file
+ * from being read as one JSON object.
+ */
+type ProjectChainsRead =
+	| { chains: Chains; errors: Array<string>; removals: Array<string>; malformedRoles: Array<string>; namedRoles: Array<string> }
+	| { problem: string };
 
-/** Each login's move threshold in percent, from the Chains file's reserved "accounts" key: logins it does not name keep their provider's default. */
+/**
+ * One project's usable Chains: one read of its project file that a session can run on, beside
+ * the path it was read from, so the file a role's entries came from travels with the Chains
+ * themselves. A project file that cannot be read as one JSON object has no usable form here;
+ * the problem is reported where the read happens (see normalisedProjectChains).
+ */
+type ProjectChains = {
+	path: string;
+	chains: Chains;
+	errors: Array<string>;
+	removals: Array<string>;
+	malformedRoles: Array<string>;
+	namedRoles: Array<string>;
+};
+
+/** The two Chains files a session reads: the Mac's file, and its project's usable Chains when it has one. */
+type ChainsFiles = { macPath: string; project: ProjectChains | undefined };
+
+/** Where a session's project is found from: its working folder, the project file that folder resolves to, and that file's stamp as last read. */
+type ProjectLocation = { cwd: string; path: string | undefined; stamp: ChainsFileStamp | undefined };
+
+/**
+ * The live Chains: the holders a re-read replaces in place, each account's move threshold (mutated in
+ * place, so the response handler holds the same object), the stamp of the Mac's Chains file as last
+ * read, where the session's project is found from (its folder, its project file and that file's
+ * stamp as last read, grouped as one location), and the
+ * misplaced-"fast" warnings already shown for the files as last read, which a re-read clears,
+ * and the file each role's current entries came from (the Mac's or its project's), so a warning
+ * about an entry names the file holding that entry. It also holds the extension API and the last
+ * routed request a re-read needs to register a role the edit added, because registration after
+ * start-up is applied by pi at once.
+ */
+type LiveChains = {
+	pi: ExtensionAPI;
+	lastRouted: LastRoutedHolder;
+	holders: ChainsHolders;
+	sources: Record<string, string>;
+	moveThresholds: MoveThresholds;
+	stamp: ChainsFileStamp;
+	project: ProjectLocation;
+	fastWarnings: Set<string>;
+};
+
+/** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
 type MoveThresholds = Record<string, number>;
 
 /** The wall clock a time zone shows at an instant, in pieces. */
@@ -355,7 +450,7 @@ type RouterState = { turn?: number; claim?: Claim };
 /** The service tier Codex fast mode sends a request at: the only tier pi-chains ever sets. */
 type ServiceTier = "priority";
 
-/** The request the router last sent: its role, login, model, the API and base URL its models use, and the tier it goes out at, if any. */
+/** The request the router last sent: its role, account, model, the API and base URL its models use, and the tier it goes out at, if any. */
 type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string; serviceTier: ServiceTier | undefined };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
@@ -386,10 +481,10 @@ const ANSI_ORANGE = "\u001b[38;5;208m";
 const ANSI_RED = "\u001b[31m";
 const ANSI_GRAY = "\u001b[90m";
 
-/** One seat a routing line names: the login a session reached a model through, and the model. */
+/** One seat a routing line names: the account a session reached a model through, and the model. */
 type RoutingSeat = { account: string; model: string };
 
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated. */
+/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated — its reason naming any roles the re-read added or removed when it re-registered them. */
 type RoutingEventKind =
 	| "climb_back"
 	| "fall_after_error"
@@ -441,7 +536,7 @@ type RoutingEventDetails = {
  * The mode and session id read from a handler's ctx while it is still live, held as plain values
  * because the ctx may be stale by the time they are used: a usage reading applied when its fetch
  * arrives, after the session was disposed, when any use of that ctx throws. These never throw,
- * so a late reading may still write its planned mark — it belongs to the login, not the session.
+ * so a late reading may still write its planned mark — it belongs to the account, not the session.
  */
 type CapturedContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
 
@@ -481,26 +576,6 @@ const ROUTING_LOG_LOCK_STALE_MS = 10_000;
  */
 const RETRY_AFTER = 15 * 60 * 1000;
 
-/**
- * The APIs a Claude login's models use, and the percent of its 5-hour window at which sessions
- * leave it on purpose. Built-in Anthropic models use anthropic-messages; a login through
- * pi-claude-bridge uses claude-bridge, because the bridge registers its models under that API
- * name and rebuilds the Anthropic rate-limit headers itself. Both report the same unified
- * 5h-utilization and 5h-reset headers, so both take the Claude threshold: 95 percent, the default
- * for the $100/month plan, unless the Chains file's "accounts" names the login's own threshold.
- */
-const ANTHROPIC_API = "anthropic-messages";
-const CLAUDE_BRIDGE_API = "claude-bridge";
-const CLAUDE_MOVE_THRESHOLD = 95;
-
-/** The API a Codex login's models use, and its default 5-hour move threshold in percent: 90, for the $20 to $25/month and business plans, unless "accounts" names the login's own. */
-const CODEX_API = "openai-codex-responses";
-const CODEX_MOVE_THRESHOLD = 90;
-
-/** The APIs that take a service tier: Codex fast mode is the priority tier on either. */
-const OPENAI_RESPONSES_API = "openai-responses";
-const TIER_APIS: ReadonlySet<string> = new Set([CODEX_API, OPENAI_RESPONSES_API]);
-
 /** The service tier Codex fast mode sends a request at, on either API that takes one. */
 const PRIORITY_TIER: ServiceTier = "priority";
 
@@ -508,23 +583,13 @@ const PRIORITY_TIER: ServiceTier = "priority";
 const serviceTierOf = (entry: Entry, api: string | undefined): ServiceTier | undefined =>
 	entry.fast === true && api !== undefined && TIER_APIS.has(api) ? PRIORITY_TIER : undefined;
 
-/**
- * OpenCode Go logins are known by their models' base URL, and its default 5-hour move
- * threshold in percent: 95, for the $10/month plan, unless "accounts" names the login's own.
- * The base URL decides, never the login's name or the API its models use, since OpenCode Go
- * models speak several APIs and a Mac may register more than one OpenCode Go login, each under
- * its own provider name.
- */
-const OPENCODE_GO_BASE_URL_PREFIX = "https://opencode.ai/inference/go/";
-const OPENCODE_GO_MOVE_THRESHOLD = 95;
-
 /** How long an OpenCode Go usage fetch may run before it is aborted and its reading dropped: a slow service never delays a session. */
 const OPENCODE_GO_USAGE_TIMEOUT_MS = 5000;
 
-/** How often at most one login's usage service is fetched, in this pi process: answers in a tool loop do not each spend a fetch. */
+/** How often at most one account's usage service is fetched, in this pi process: answers in a tool loop do not each spend a fetch. */
 const OPENCODE_GO_USAGE_INTERVAL_MS = 60_000;
 
-/** When each login's usage service was last fetched, in this pi process, keyed by login. */
+/** When each account's usage service was last fetched, in this pi process, keyed by account. */
 const openCodeGoUsageFetchedAt = new Map<string, number>();
 
 /**
@@ -566,6 +631,14 @@ const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
 const DEFAULT_MIN_CONTEXT_TOKENS = 140_000;
 
 /**
+ * How long one git command that finds a session's project may run before its answer is dropped
+ * and the Mac's Chains stand alone. The command runs synchronously (spawnSync), so a slow git
+ * blocks the caller for up to this long per call: finding a project makes up to three calls at
+ * session load, and only again when the session's working folder changes.
+ */
+const GIT_COMMAND_TIMEOUT_MS = 5000;
+
+/**
  * The Chains file: PI_CHAINS_FILE when it names an existing file, else pi's agent folder,
  * PI_CODING_AGENT_DIR when set and ~/.pi/agent otherwise. A PI_CHAINS_FILE that names no
  * file falls through to the agent folder, so a pane before its first copy still runs on the
@@ -587,6 +660,46 @@ const accountsPath = (): string =>
 /** The Mac's routing log: one file beside the accounts file, shared by every pi session. */
 const routingLogPath = (): string => join(dirname(accountsPath()), "routing.jsonl");
 
+/** What one git command in a working folder printed, trimmed, or undefined when git is unavailable, the folder is in no repo, or the command failed. */
+const gitText = (cwd: string, args: Array<string>): string | undefined => {
+	try {
+		const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: GIT_COMMAND_TIMEOUT_MS });
+
+		if (result.status !== 0) {return undefined;}
+
+		const text = result.stdout.trim();
+
+		return text.length > 0 ? text : undefined;
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * The project file for the project a working folder belongs to, beside the Mac's Chains file:
+ * chains-projects/<owner>/<repo>.json when the repo's git origin names owner/repo, else
+ * chains-projects/<folder>.json named by the main checkout's folder — a linked worktree's common
+ * folder, never the worktree's own — so a project's Manager, its Epic Managers' worktrees and its
+ * Runs' clones all find the same file. Undefined outside any git repo, where the Mac's Chains stand alone.
+ */
+const findProjectChainsPath = (cwd: string): string | undefined => {
+	const top = gitText(cwd, ["rev-parse", "--show-toplevel"]);
+
+	if (top === undefined) {return undefined;}
+
+	const origin = gitText(cwd, ["remote", "get-url", "origin"]);
+	const ownerRepo = origin !== undefined ? ownerRepoOfOrigin(origin) : undefined;
+
+	if (ownerRepo !== undefined) {return projectChainsPath(chainsPath(), [ownerRepo.owner, ownerRepo.repo]);}
+
+	const common = gitText(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+	const folder = common !== undefined && basename(common) === ".git" ? basename(dirname(common)) : basename(top);
+
+	if (!isPathSegment(folder)) {return undefined;}
+
+	return projectChainsPath(chainsPath(), [folder]);
+};
+
 /**
  * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has
  * each one and where it came from). A rate-limit warning such as Claude's
@@ -604,64 +717,6 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
 ];
 
-const isObject = (value: unknown): value is JsonObject =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** Whether a string names a thinking level the Chains file may use: membership in THINKING_LEVELS. */
-const isThinkingLevel = (value: string): value is ThinkingLevel =>
-	THINKING_LEVELS.some((level) => level === value);
-
-/** What a caught value reports: an Error's message, else the value written out. */
-const errorMessage = (error: unknown): string =>
-	error instanceof Error ? error.message : String(error);
-
-/**
- * Read one entry of the file. A plain entry splits its "provider/model" and rejects an empty
- * side; a seat group names the one model and the seats that share it, so its model carries no
- * provider. An optional boolean "fast" rides on the entry either way; a "fast" that is not
- * a boolean comes back beside the entry, written out, so the caller can report it, and
- * leaves the entry at the normal tier, so the role it sits in still registers.
- */
-const readEntry = (value: unknown): { entry: Entry; nonBooleanFast: string | undefined } | undefined => {
-	if (!isObject(value)) {return undefined;}
-
-	const { model, thinking, seats, fast } = value;
-
-	if (typeof model !== "string" || typeof thinking !== "string") {return undefined;}
-
-	if (!isThinkingLevel(thinking)) {return undefined;}
-
-	const nonBooleanFast = fast !== undefined && typeof fast !== "boolean" ? JSON.stringify(fast) : undefined;
-	const fastValue = typeof fast === "boolean" ? fast : undefined;
-
-	let entry: Entry;
-
-	if (seats === undefined) {
-		const slash = model.indexOf("/");
-
-		if (slash <= 0 || slash === model.length - 1) {return undefined;}
-
-		entry = {
-			seats: [model.slice(0, slash)],
-			model: model.slice(slash + 1),
-			thinking,
-		};
-	} else {
-		if (model.includes("/") || !Array.isArray(seats)) {return undefined;}
-
-		const named = seats.filter((seat): seat is string => typeof seat === "string" && seat.length > 0);
-		const unique = [...new Set(named)];
-
-		if (unique.length < 2 || unique.length !== seats.length) {return undefined;}
-
-		entry = { seats: unique, model, thinking };
-	}
-
-	if (fastValue !== undefined) {entry.fast = fastValue;}
-
-	return { entry, nonBooleanFast };
-};
-
 /**
  * Where a physical model sits in a Chain, if it sits in one: the account that answered names its
  * seat.
@@ -676,109 +731,102 @@ const seatRefOf = (entries: Chain, answered: { provider: string; model: string }
 	return undefined;
 };
 
-/** The account a seat is reached through: each seat names one login. */
+/** The account a seat is reached through: each seat names one account. */
 const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].seats[at.seat];
 
-/** Read one role's Chain, or the reason it is not one: the role's value and each entry fail differently. A non-boolean "fast" on an entry is a warning beside the entries, never a reason the Chain fails. */
-const readChain = (role: string, value: unknown): { entries: Chain; warnings: Array<string> } | { problem: string } => {
-	const entryFormat = `{model: "provider/model", thinking: one of ${THINKING_LEVELS.join(", ")}} or {model: "model", thinking: one of ${THINKING_LEVELS.join(", ")}, seats: ["account", "account"]}`;
-
-	if (!Array.isArray(value) || value.length === 0) {
-		return { problem: `"${role}" is not a non-empty list; a Chain is a list of ${entryFormat}` };
-	}
-
-	const entries: Chain = [];
-	const warnings: Array<string> = [];
-
-	for (const [index, item] of value.entries()) {
-		const read = readEntry(item);
-
-		if (!read) {return { problem: `entry ${index + 1} of "${role}" is not ${entryFormat}` };}
-
-		entries.push(read.entry);
-
-		if (read.nonBooleanFast !== undefined) {
-			const shown = read.entry.seats.length === 1 ? `${read.entry.seats[0]}/${read.entry.model}` : read.entry.model;
-
-			warnings.push(`entry ${index + 1} of "${role}" for ${shown} gives "fast" the value ${read.nonBooleanFast}; a fast setting is true or false — remove fast from this entry or set it to true or false`);
-		}
-	}
-
-	return { entries, warnings };
-};
+/** The reports a shared parse produced, each prefixed with the file it came from: its problems first, then its warnings. */
+const reportsWithPath = (path: string, parsed: ParsedStoredChains): Array<string> => [
+	...parsed.problems.map((problem) => `chains: ${path} ${problem}`),
+	...parsed.warnings.map((warning) => `chains: ${path} ${warning}`),
+];
 
 /**
- * Read a file of one JSON object, or the reason it is not one. A missing file is an empty
- * object: before a Mac has the file, it runs on its defaults.
+ * Read the Mac's Chains file: its Chains, its empty roles and its move thresholds, beside the
+ * report for each malformed role, accounts entry or misplaced "fast". The roles themselves are
+ * parsed by parseStoredChains in the shared module (lib/chains-rules.mjs), which both this
+ * extension and the settings program read them by, so a value means the same thing in both. What
+ * this read adds is the Mac's own reserve: "accounts" is never a role there either, its bad
+ * entries are reported like a malformed role's and that account keeps its provider's default,
+ * and every role still registers.
  */
-const readJsonObject = (path: string): { file: JsonObject } | { problem: string } => {
-	let text: string;
-
-	try {
-		text = readFileSync(path, "utf8");
-	} catch (error) {
-		if (isObject(error) && error.code === "ENOENT") {return { file: {} };}
-
-		return { problem: `cannot read ${path}: ${errorMessage(error)}` };
-	}
-
-	let parsed: unknown;
-
-	try {
-		parsed = JSON.parse(text);
-	} catch (error) {
-		return { problem: `${path} is not valid JSON: ${errorMessage(error)}` };
-	}
-
-	return isObject(parsed) ? { file: parsed } : { problem: `${path} must be a JSON object` };
-};
-
 const readChains = (path: string): ChainsRead => {
 	const read = readJsonObject(path);
 
 	if ("problem" in read) {return { problem: read.problem };}
 
-	const chains: Chains = {};
+	const parsed = parseStoredChains(read.file, false);
 	const moveThresholds: MoveThresholds = {};
 	const errors: Array<string> = [];
 
-	for (const [key, value] of Object.entries(read.file)) {
-		// "accounts" is reserved for the logins' move thresholds, so it is never a role: a bad
-		// entry is reported like a malformed role, that login keeps its provider's default, and
-		// every role still registers.
-		if (key === "accounts") {
-			if (!isObject(value)) {
-				errors.push(`chains: ${path} "accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100`);
-				continue;
-			}
+	if (ACCOUNTS_KEY in read.file) {
+		const accounts = read.file[ACCOUNTS_KEY];
 
-			for (const [login, threshold] of Object.entries(value)) {
-				if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
-					errors.push(`chains: ${path} "accounts" gives "${login}" the threshold ${JSON.stringify(threshold)}; a move threshold is a number from 1 to 100`);
+		if (!isObject(accounts)) {
+			errors.push(`chains: ${path} "accounts" is not an object mapping each login to its move threshold in percent, a number from 1 to 100`);
+		} else {
+			for (const [account, threshold] of Object.entries(accounts)) {
+				if (!isPercent(threshold)) {
+					errors.push(`chains: ${path} "accounts" gives "${account}" the threshold ${JSON.stringify(threshold)}; a move threshold is a number from 1 to 100`);
 					continue;
 				}
 
-				moveThresholds[login] = threshold;
+				moveThresholds[account] = threshold;
 			}
-
-			continue;
 		}
-
-		// One bad role does not take the other Chains with it.
-		const chain = readChain(key, value);
-
-		if ("problem" in chain) {
-			errors.push(`chains: ${path} ${chain.problem}`);
-			continue;
-		}
-
-		chains[key] = chain.entries;
-
-		for (const warning of chain.warnings) {errors.push(`chains: ${path} ${warning}`);}
 	}
 
-	return { chains, errors, moveThresholds, rolesInFile: Object.keys(read.file).filter((key) => key !== "accounts") };
+	errors.push(...reportsWithPath(path, parsed));
+
+	return { chains: parsed.chains, emptyRoles: parsed.emptyRoles, errors, moveThresholds, namedRoles: parsed.namedRoles };
 };
+
+/**
+ * Read a project's Chains file by the same shared parsing, in project scope: a role with a
+ * non-empty list replaces the Mac's role of the same name whole, an empty list removes that role
+ * for the project, and a malformed role is reported beside the others, which stand. Move-at
+ * percents stay Mac-only, so a project's reserved "accounts" key is ignored whole, as the
+ * shared parsing skips it.
+ */
+const readProjectChains = (path: string): ProjectChainsRead => {
+	const read = readJsonObject(path);
+
+	if ("problem" in read) {return { problem: read.problem };}
+
+	const parsed = parseStoredChains(read.file, true);
+	const errors = reportsWithPath(path, parsed);
+
+	return { chains: parsed.chains, errors, removals: parsed.removals, malformedRoles: parsed.malformedRoles, namedRoles: parsed.namedRoles };
+};
+
+/**
+ * One project file normalised at its read, in exactly one of three shapes a caller branches
+ * on once: a usable project, carrying the reports its read produced on its own `errors` (its
+ * malformed roles and warnings); an unreadable file, naming the problem that kept it from
+ * being read as one JSON object; or no project file at all. Nothing is inferred from an absent
+ * project or a reports list: an unreadable file says so in its `kind`, as its problem says why.
+ */
+type NormalisedProjectChains =
+	| { kind: "usable"; project: ProjectChains }
+	| { kind: "unreadable"; problem: string }
+	| { kind: "none" };
+
+/**
+ * One project file read once into its usable form, or unreadable when it cannot be read as one
+ * JSON object, or none when the session has no project file.
+ */
+const normalisedProjectChains = (path: string | undefined): NormalisedProjectChains => {
+	if (path === undefined) {return { kind: "none" };}
+
+	const read = readProjectChains(path);
+
+	if ("problem" in read) {return { kind: "unreadable", problem: read.problem };}
+
+	return { kind: "usable", project: { path, ...read } };
+};
+
+/** The file a role's effective entries came from: its project's file when the project overrides that role with a valid Chain, else the Mac's. */
+const sourceOfRole = (role: string, files: ChainsFiles): string =>
+	files.project !== undefined && role in files.project.chains ? files.project.path : files.macPath;
 
 // One report per process, so a broken file does not fill a Run's log on every request.
 const reported = new Set<string>();
@@ -862,7 +910,7 @@ const marksOf = (file: SharedFile) => {
 const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
 	marks[account] !== undefined && marks[account].resetsAt > now;
 
-/** One login's planned mark from the file, or undefined when the value is not a readable reset time. */
+/** One account's planned mark from the file, or undefined when the value is not a readable reset time. */
 const readPlannedMark = (value: unknown): PlannedMark | undefined => {
 	if (!isObject(value) || typeof value.resetsAt !== "string") {return undefined;}
 
@@ -889,7 +937,7 @@ const plannedMarksOf = (file: SharedFile) => {
 	return planned;
 };
 
-/** Whether a login carries a planned mark whose 5-hour window has not yet reset. */
+/** Whether an account carries a planned mark whose 5-hour window has not yet reset. */
 const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
 	planned[account] !== undefined && planned[account].resetsAt > now;
 
@@ -906,13 +954,18 @@ const isDue = (marks: Marks, account: string, now: number): boolean => {
 const isAvailable = (marks: Marks, account: string, now: number): boolean =>
 	!isUsedUp(marks, account, now) || isDue(marks, account, now);
 
-/** Replace the shared file in one move, so another agent never reads half of it. */
-const writeSharedFile = (file: SharedFile): void => {
-	const path = accountsPath();
+/** Write text to a file in one move: a temporary file beside it, renamed over it, so no reader sees half of it. */
+const writeFileInOneMove = (path: string, text: string): void => {
 	mkdirSync(dirname(path), { recursive: true });
 	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, `${JSON.stringify(file, null, 2)}\n`);
+
+	writeFileSync(temp, text);
 	renameSync(temp, path);
+};
+
+/** Replace the shared file in one move, so another agent never reads half of it. */
+const writeSharedFile = (file: SharedFile): void => {
+	writeFileInOneMove(accountsPath(), `${JSON.stringify(file, null, 2)}\n`);
 };
 
 /**
@@ -948,8 +1001,8 @@ const clearMark = (account: string, mode?: ExtensionMode): boolean => {
 };
 
 /**
- * Write one login's planned mark, keeping the other accounts, fields and planned marks and dropping
- * planned marks whose reset time has passed. Returns whether the login had no live planned mark
+ * Write one account's planned mark, keeping the other accounts, fields and planned marks and dropping
+ * planned marks whose reset time has passed. Returns whether the account had no live planned mark
  * already, so the caller logs a mark being set once, not on every reading past the threshold.
  */
 const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionMode): boolean => {
@@ -973,10 +1026,10 @@ const setPlannedMark = (account: string, resetsAt: number, utilization: number, 
 };
 
 /**
- * Remove one login's planned mark, keeping everything else. Returns whether a live planned mark was
+ * Remove one account's planned mark, keeping everything else. Returns whether a live planned mark was
  * there to clear, so the caller logs a clearing once. A mark whose reset time has passed is already
  * cleared in effect — the router logs and drops it when it first finds it expired, before any
- * reading from that login can arrive — so this removes its entry without a line of its own.
+ * reading from that account can arrive — so this removes its entry without a line of its own.
  */
 const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
 	const file = readAccountsFile(mode);
@@ -992,8 +1045,8 @@ const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
 };
 
 /**
- * Remove the planned marks whose reset time has passed, among the logins named, keeping everything
- * else. Returns each expired mark with its login, so the caller writes one planned_mark_cleared
+ * Remove the planned marks whose reset time has passed, among the accounts named, keeping everything
+ * else. Returns each expired mark with its account, so the caller writes one planned_mark_cleared
  * routing line per mark. The entries leave the shared file here, so no later session finds them
  * again and logs a second line for the same expiry.
  */
@@ -1186,12 +1239,12 @@ const resetOf = (value: unknown, now: number): number => {
 };
 
 /**
- * The 5-hour reading in one provider answer, for the login the router sent the request to, or
- * undefined when the answer reports no 5-hour window for that login's API. The API decides which
- * headers mean what and which provider's default threshold applies, never the login's name — the
- * login's own entry under "accounts" overrides its provider's default: Claude logins speak a
+ * The 5-hour reading in one provider answer, for the account the router sent the request to, or
+ * undefined when the answer reports no 5-hour window for that account's API. The API decides which
+ * headers mean what and which provider's default threshold applies, never the account's name — the
+ * account's own entry under "accounts" overrides its provider's default: Claude accounts speak a
  * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report
- * utilization as a fraction, Codex logins the Codex API and report each
+ * utilization as a fraction, Codex accounts the Codex API and report each
  * window as a percent with its length, of which the 5-hour window is the 300-minute one in either
  * slot. Other windows in the same answer are not read.
  */
@@ -1206,10 +1259,10 @@ const fiveHourReading = (
 
 	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
 
-	// The login's own threshold when "accounts" names it; each branch below falls back to its provider's default.
-	const loginThreshold = moveThresholds[account];
+	// The account's own threshold when "accounts" names it; each branch below falls back to its provider's default.
+	const accountThreshold = moveThresholds[account];
 
-	if (api === ANTHROPIC_API || api === CLAUDE_BRIDGE_API) {
+	if (CLAUDE_APIS.has(api)) {
 		const utilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
 
 		if (utilization === undefined) {return undefined;}
@@ -1218,7 +1271,7 @@ const fiveHourReading = (
 			// The unified utilization is a fraction spent; a value past 1 is already a percent.
 			percent: utilization > 1 ? utilization : utilization * 100,
 			resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now),
-			threshold: loginThreshold ?? CLAUDE_MOVE_THRESHOLD,
+			threshold: accountThreshold ?? defaultMoveAtPercent([api], []),
 		};
 	}
 
@@ -1230,7 +1283,7 @@ const fiveHourReading = (
 
 			if (percent === undefined) {return undefined;}
 
-			return { percent, resetsAt: resetOf(headers[`x-codex-${slot}-reset-at`], now), threshold: loginThreshold ?? CODEX_MOVE_THRESHOLD };
+			return { percent, resetsAt: resetOf(headers[`x-codex-${slot}-reset-at`], now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };
 		}
 	}
 
@@ -1238,7 +1291,7 @@ const fiveHourReading = (
 };
 
 /**
- * Each login's latest 5-hour reading in this pi process, keyed by login. This is the one
+ * Each account's latest 5-hour reading in this pi process, keyed by account. This is the one
  * reading both readers use: applying a reading records it here before the planned-mark logic
  * runs, and the footer status is drawn from the same entry, so the text never disagrees with
  * the planned move the reading caused.
@@ -1254,8 +1307,8 @@ const fiveHourReadings = new Map<string, FiveHourReading>();
 type UsageStatusPublisher = (text: string | undefined) => void;
 
 /**
- * One session's footer status: the login it currently describes (undefined when the model in
- * use maps to no login, so publishing clears the status), how to publish it, and the timer
+ * One session's footer status: the account it currently describes (undefined when the model in
+ * use maps to no account, so publishing clears the status), how to publish it, and the timer
  * that turns a shown reset time to unknown when it passes.
  */
 type UsageStatus = { account: string | undefined; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
@@ -1272,8 +1325,8 @@ const usageStatuses = new Map<string, UsageStatus>();
 const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
 
 /**
- * The footer status text for one login: "<login> 5h <percent>% · resets <HH:MM>" in the band's
- * color when a reading for the login is still ahead of its reset time, else "<login> 5h usage
+ * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>" in the band's
+ * color when a reading for the account is still ahead of its reset time, else "<account> 5h usage
  * unknown" in gray. A reading whose reset time has passed counts as unknown until a new one
  * arrives, so the text never shows a reset time in the past as if it were still ahead.
  */
@@ -1290,7 +1343,7 @@ const usageStatusText = (account: string, now: number): string => {
 };
 
 /**
- * Publish one session's footer status for the login it currently describes, clearing the
+ * Publish one session's footer status for the account it currently describes, clearing the
  * status when it describes none, and re-arm the timer that turns the text to unknown when
  * the shown reset time passes. It never throws: a publisher called through a stale ctx
  * throws pi's stale-ctx error, and that becomes no status, never a crashed answer or a
@@ -1329,7 +1382,7 @@ const publishUsageStatus = (sessionKey: string): void => {
 	}
 };
 
-/** Record which login a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
+/** Record which account a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
 const registerUsageStatusPublisher = (sessionKey: string, account: string | undefined, publisher: UsageStatusPublisher): void => {
 	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
 };
@@ -1346,11 +1399,11 @@ const clearUsageStatus = (sessionKey: string): void => {
 /** The "provider/model" a seat sends requests to, the key a failed seat is recorded under. */
 const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, at)}/${entries[at.entry].model}`;
 
-/** How many distinct seats a Chain has: the same model on two logins is two seats. */
+/** How many distinct seats a Chain has: the same model on two accounts is two seats. */
 const distinctSeats = (entries: Chain): number =>
 	new Set(entries.flatMap((entry, index) => entry.seats.map((_, seat) => seatKey(entries, { entry: index, seat })))).size;
 
-/** The seat a SeatRef names, in the words a routing line uses: its login and its model. */
+/** The seat a SeatRef names, in the words a routing line uses: its account and its model. */
 const routingSeatOf = (entries: Chain, at: SeatRef): RoutingSeat => ({ account: accountAt(entries, at), model: entries[at.entry].model });
 
 /**
@@ -1367,7 +1420,7 @@ const usageStatusPublisherOf = (ctx: ExtensionContext, captured: CapturedContext
 /** Whether a seat is cooling after a failure with a non-usage error, until its cooldown ends. */
 const isCoolingSeat = (entries: Chain, at: SeatRef, now: number): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
 
-/** Whether a login is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
+/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
 	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
 
@@ -1382,7 +1435,7 @@ const startingSeatOf = (entries: Chain, entry: number, turn: number | undefined)
 /**
  * The first seat in one order that may take a request, in the router's tiers: a seat that may
  * take it and is not cooling, then any seat that may take it, then a seat with usage that is
- * not cooling, then any seat with usage. `mayTake` already excludes planned logins.
+ * not cooling, then any seat with usage. `mayTake` already excludes planned accounts.
  */
 const firstSeatInOrder = (
 	order: Array<SeatRef>,
@@ -1538,6 +1591,10 @@ const logRoutingEvent = (details: RoutingEventDetails): void => {
 	writeRoutingLog(line, now, details.mode);
 };
 
+/** Whether two file stamps name the same unchanged file, a missing project file counting as no stamp. */
+const stampsEqual = (a: ChainsFileStamp | undefined, b: ChainsFileStamp | undefined): boolean =>
+	a?.path === b?.path && a?.mtimeMs === b?.mtimeMs && a?.size === b?.size;
+
 /** The Chains file's stamp: its path, modification time and size, with -1 for the time and size when the file is not there. */
 const stampOfChainsFile = (path: string): ChainsFileStamp => {
 	try {
@@ -1550,26 +1607,45 @@ const stampOfChainsFile = (path: string): ChainsFileStamp => {
 };
 
 /**
- * Re-read the Chains file when it changed since the last read, and replace each registered
- * role's entries in its holder. Called at each route (and before a planned move is worked
- * out, which runs just before the route it prepares for), never from a registration: roles
- * are registered once at load, so a role the edit adds or removes is reported in one line
- * naming /reload and is not registered or unregistered, and a removed role keeps its last
- * good entries. A file that fails validation as a whole keeps the last good entries for
- * every role; a role whose own entry is malformed likewise keeps its holder, while the
- * file's valid roles still replace theirs. Each outcome is reported once per change, not
- * once per request: the stamp is taken before the read, so later requests see no change
- * until the file changes again. A validated re-read writes one chains_reloaded line. A
- * failure to re-read at all never stops the request.
+ * Re-read the Chains files when either changed since the last read, and replace each registered
+ * role's entries in its holder with the effective entries: the Mac's Chains with the project's
+ * overrides in their place. Called at each route (and before a planned move is worked out, which
+ * runs just before the route it prepares for). When the re-read changes the set of roles — a role
+ * added, removed, or emptied in the Mac's file, from either file — each added role is registered
+ * and each removed role unregistered through pi's virtual-model registration, which pi applies
+ * at once after start-up, so the change reaches running sessions with no /reload; the
+ * chains_reloaded line records it in its reason. The holders (an added role's included) and
+ * the move thresholds are replaced before any registration is attempted, and each registration
+ * or unregistration runs in its own try: registration can fail after start-up because Archon
+ * shares one loaded extension between the nodes of a Run, and disposing an earlier node's
+ * session invalidates pi's runtime (AgentSession.dispose calls _extensionRunner.invalidate,
+ * after which assertActive throws on every pi.* call), so one role's failure is reported once
+ * naming the role and saying /reload or a new session makes it usable, while the rest of the
+ * same save — edited entries, new thresholds, other roles' registrations and removals — still
+ * takes effect. A file that fails validation as a whole keeps
+ * the last good entries for every role; a role whose own entry is malformed likewise keeps its
+ * holder, while the valid roles still replace theirs. Each outcome is reported once per change,
+ * not once per request: the stamps are taken before the read, so later requests see no change
+ * until a file changes again. A validated re-read writes one chains_reloaded line. A failure to
+ * re-read at all never stops the request. The project is found from the session's working
+ * folder, recomputed only when that folder changes.
  */
 const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: string): void => {
 	const captured = capturedOf(ctx);
 	const path = chainsPath();
-	const stamp = stampOfChainsFile(path);
 
-	if (stamp.path === live.stamp.path && stamp.mtimeMs === live.stamp.mtimeMs && stamp.size === live.stamp.size) {return;}
+	if (ctx.cwd !== live.project.cwd) {
+		live.project = { cwd: ctx.cwd, path: findProjectChainsPath(ctx.cwd), stamp: undefined };
+	}
+
+	const projectPath = live.project.path;
+	const stamp = stampOfChainsFile(path);
+	const projectStamp = projectPath === undefined ? undefined : stampOfChainsFile(projectPath);
+
+	if (stampsEqual(stamp, live.stamp) && stampsEqual(projectStamp, live.project.stamp)) {return;}
 
 	live.stamp = stamp;
+	live.project = { ...live.project, stamp: projectStamp };
 
 	// Once per change, the way a malformed file is reported at load.
 
@@ -1582,6 +1658,18 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 			return;
 		}
 
+		const normalisedProject = normalisedProjectChains(projectPath);
+
+		if (normalisedProject.kind === "unreadable") {
+			reportWarning(`chains: ${normalisedProject.problem}`, ctx);
+
+			return;
+		}
+
+		const project = normalisedProject.kind === "usable" ? normalisedProject.project : undefined;
+		const files: ChainsFiles = { macPath: path, project };
+		const effective = mergeProjectChains(read, project);
+
 		// A misplaced "fast" on an API with no tier warns once per read, at the entry's first
 		// route after the read, so a re-read clears the warnings already shown: a mistake still
 		// in the file warns again on the next route, and one the edit removed stays silent. A
@@ -1590,33 +1678,94 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 		live.fastWarnings.clear();
 
 		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
-		// nothing else; removed comes from every role the file names, so a role still named there,
-		// malformed or not, keeps its last good entries and is not reported as removed.
-		const added = Object.keys(read.chains).filter((name) => !(name in live.holders));
-		const removed = Object.keys(live.holders).filter((name) => !read.rolesInFile.includes(name));
+		// nothing else; removed comes from every role the effective files name, so a role still
+		// named there, malformed or not, keeps its last good entries — except a role the files
+		// now name with an empty list, which has no entries any more and leaves like a removed one.
+		const added = Object.keys(effective.chains).filter((name) => !(name in live.holders));
+		const removed = Object.keys(live.holders).filter((name) => !effective.effectiveRoles.includes(name) || effective.emptyRoles.includes(name));
 
-		for (const [name, entries] of Object.entries(read.chains)) {
+		// Every holder and the move thresholds first, registrations second: an added role is
+		// given its holder here, and only the registrations below can fail, so a failure cannot
+		// leave holders after the added role on their old entries, keep the old thresholds, or
+		// keep a removed role routing — the stamps above have already advanced, and no later
+		// request would re-read this save.
+		for (const [name, entries] of Object.entries(effective.chains)) {
 			const holder = live.holders[name];
 
-			if (holder) {holder.entries = entries;}
+			live.sources[name] = sourceOfRole(name, files);
+
+			if (holder) {
+				holder.entries = entries;
+			} else {
+				live.holders[name] = { entries };
+			}
 		}
 
-		for (const login of Object.keys(live.moveThresholds)) {delete live.moveThresholds[login];}
+		for (const account of Object.keys(live.moveThresholds)) {delete live.moveThresholds[account];}
 
 		Object.assign(live.moveThresholds, read.moveThresholds);
 
 		for (const error of read.errors) {reportWarning(error, ctx);}
 
-		if (added.length > 0 || removed.length > 0) {
-			const changes = [
-				...added.map((name) => `adds role "${name}"`),
-				...removed.map((name) => `removes role "${name}"`),
-			].join(" and ");
-
-			reportWarning(`chains: ${path} ${changes}; run /reload to register the new role list`, ctx);
+		if (normalisedProject.kind === "usable") {
+			for (const error of normalisedProject.project.errors) {reportWarning(error, ctx);}
 		}
 
-		logRoutingEvent({ event: "chains_reloaded", role, ...captured, from: null, to: null });
+		// Each added role is registered now, through pi's virtual-model registration, which pi
+		// applies at once after start-up: the model appears in this session's list and routes
+		// through the holder created above, with no /reload. Registration can fail here even
+		// though it succeeded at load: Archon shares one loaded extension between the nodes of
+		// a Run, and disposing an earlier node's session invalidates pi's runtime
+		// (AgentSession.dispose calls _extensionRunner.invalidate, after which pi's assertActive
+		// throws on every pi.* call), so a later node's re-read throws on registration. Each
+		// role therefore registers in its own try, and a failure is reported once naming the
+		// role; its holder above stands ready for the /reload or new session that registers it
+		// for real, and no other role's registration waits on it.
+		const reportRegistrationFailure = (verb: string, name: string, error: unknown, remedy: string): void => {
+			reportWarning(
+				`chains: cannot ${verb} role "${name}" (${errorMessage(error)}); run /reload or start a new session ${remedy}`,
+				ctx,
+			);
+		};
+
+		for (const name of added) {
+			try {
+				register(live, name, live.holders[name]);
+			} catch (error) {
+				reportRegistrationFailure("register", name, error, `to make role "${name}" usable`);
+			}
+		}
+
+		// A role the edit removed leaves routing at once: its holder goes first, so no route
+		// reads its last good entries again even when unregistration then fails, and its model
+		// is unregistered in its own try, for the same stale-runtime reason as above. A session
+		// already on it fails its next request naming the role (the router throws when its own
+		// role was removed in this re-read; pi's dispatch names the unregistered model after it).
+		for (const name of removed) {
+			delete live.holders[name];
+			delete live.sources[name];
+
+			try {
+				live.pi.unregisterVirtualModel("chain", name);
+			} catch (error) {
+				reportRegistrationFailure("unregister", name, error, `so role "${name}" leaves the model list`);
+			}
+		}
+
+		const changes = [
+			...added.map((name) => `adds role "${name}"`),
+			...removed.map((name) => `removes role "${name}"`),
+		].join(" and ");
+
+		const reloadDetails: RoutingEventDetails = { event: "chains_reloaded", role, ...captured, from: null, to: null };
+
+		if (changes.length > 0) {reloadDetails.reason = changes;}
+
+		logRoutingEvent(reloadDetails);
+
+		// The chain models were registered or unregistered again, so the folder's
+		// registered-model list is written afresh, as at session start.
+		if (changes.length > 0) {writeRegisteredModels(ctx);}
 	} catch (error) {
 		reportWarning(`chains: cannot re-read ${path}: ${errorMessage(error)}; keeping the last good Chains`, ctx);
 	}
@@ -1634,13 +1783,13 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return typeof account === "string" && typeof triedAt === "number" ? { account, triedAt } : undefined;
 };
 
-const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: ChainHolder, lastRouted: LastRoutedHolder): void => {
+const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
 	const usedUpMessage = (entries: Chain, marks: Marks): string =>
 		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
 			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
 
-	pi.registerVirtualModel<RouterState>({
+	live.pi.registerVirtualModel<RouterState>({
 		provider: "chain",
 		id: role,
 		// The role names the model, so the Chains file stays the one place the roles are listed.
@@ -1650,6 +1799,14 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 		thinkingLevels: ["off"],
 		route(request, ctx) {
 			refreshChainsIfChanged(live, ctx, role);
+
+			// This re-read may have removed this very role and unregistered it: the request
+			// fails naming the role instead of running on the holder's last good entries.
+			if (live.holders[role] !== holder) {
+				throw new Error(
+					`chain/${role} was removed from the Chains file: role "${role}" is gone, so this request cannot run on it; choose another model`,
+				);
+			}
 
 			const entries = holder.entries;
 			const now = Date.now();
@@ -1696,10 +1853,10 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 				return isAvailable(marks, account, now) || ownRetry;
 			};
 
-			// A login with a live planned mark is skipped while any other seat or entry can take the
+			// An account with a live planned mark is skipped while any other seat or entry can take the
 			// request, by staying on a new message, by falling and by climbing back alike; a used-up
-			// mark on the same login takes precedence, so its retry probe is not held back by the
-			// planned one. When nothing else can take the request the planned login is used below,
+			// mark on the same account takes precedence, so its retry probe is not held back by the
+			// planned one. When nothing else can take the request the planned account is used below,
 			// rather than failing. Staying inside a running turn is the one exception, below.
 			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, accountAt(entries, at), now);
 
@@ -1762,9 +1919,9 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 
 			// Stay on the seat that answered last while its account has usage: switching costs the
 			// prompt cache. A planned mark does not move a session partway through its turn: a
-			// continuation, a retry and a direct request stay on that seat even when its login is
+			// continuation, a retry and a direct request stay on that seat even when its account is
 			// past its threshold, so the turn finishes there, and the move happens on the person's
-			// next message, whose route skips a planned login by mayTake. Once it runs out, try the
+			// next message, whose route skips a planned account by mayTake. Once it runs out, try the
 			// entry's other seats, which keep the same model, then the Chain's later entries, then
 			// round the Chain again in case a mark expired.
 			chosen ??=
@@ -1789,10 +1946,13 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
 			const model = ctx.modelRegistry.find(account, entry.model);
+			// The file this role's entries came from, so a warning about an entry names the file
+			// holding it — the project's file for a role it overrides, the Mac's otherwise.
+			const sourcePath = live.sources[role] ?? chainsPath();
 
 			if (!model) {
 				throw new Error(
-					`chains: ${chainsPath()} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
+					`chains: ${sourcePath} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
 				);
 			}
 
@@ -1808,15 +1968,15 @@ const register = (pi: ExtensionAPI, live: LiveChains, role: string, holder: Chai
 				if (!live.fastWarnings.has(key)) {
 					live.fastWarnings.add(key);
 
-					const problem = `chains: ${chainsPath()} gives "${role}" fast: true on ${account}/${entry.model}, whose API ${model.api} has no service tier; remove fast from this entry`;
+					const problem = `chains: ${sourcePath} gives "${role}" fast: true on ${account}/${entry.model}, whose API ${model.api} has no service tier; remove fast from this entry`;
 
 					reportWarning(problem, ctx);
 				}
 			}
 
-			// The login this request goes to, so its answer's 5-hour reading can be attributed to it,
-			// and its models' base URL, which is how an OpenCode Go login is known.
-			lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
+			// The account this request goes to, so its answer's 5-hour reading can be attributed to it,
+			// and its models' base URL, which is how an OpenCode Go account is known.
+			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
 			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
@@ -1942,14 +2102,14 @@ const fallFromError = (
 };
 
 /**
- * An OpenCode Go login's rolling 5-hour reading, fetched from its usage service with the login's
+ * An OpenCode Go account's rolling 5-hour reading, fetched from its usage service with the account's
  * own key: only the rolling meter is read, never the weekly or monthly one beside it. Undefined
- * when the service gives no reading — no key for the login, a failed or refused fetch, or no
+ * when the service gives no reading — no key for the account, a failed or refused fetch, or no
  * rolling percent in the answer — and a missing reading changes nothing and reports nothing, as
  * an answer with no usage headers does for Claude and Codex.
  *
  * It takes only what the handler captured while its ctx was live — the key lookup already
- * started, the login's threshold, and the fetch's abort signal — never the ctx itself: the fetch
+ * started, the account's threshold, and the fetch's abort signal — never the ctx itself: the fetch
  * may settle after the session was disposed, when any use of that ctx throws pi's stale-ctx
  * error, and that must become no reading, never an unhandled rejection.
  * The signal aborts the fetch at its timeout, and session shutdown aborts it sooner.
@@ -1999,13 +2159,13 @@ const openCodeGoFiveHourReading = async (
 };
 
 /**
- * Apply one 5-hour reading attributed to the login the router sent that request to. At or above
- * the login's threshold it writes the login's planned mark, so every session's next request
- * leaves the login; below it, it clears the mark. Setting and clearing each write one routing
+ * Apply one 5-hour reading attributed to the account the router sent that request to. At or above
+ * the account's threshold it writes the account's planned mark, so every session's next request
+ * leaves the account; below it, it clears the mark. Setting and clearing each write one routing
  * line. A failed write is reported once and never thrown into the response being read.
  *
- * The reading is recorded as the login's latest before either reader uses it, and the session
- * that answered on the login republishes its footer status from that same entry, so the
+ * The reading is recorded as the account's latest before either reader uses it, and the session
+ * that answered on the account republishes its footer status from that same entry, so the
  * planned move and the status cannot disagree.
  *
  * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
@@ -2038,25 +2198,25 @@ const applyFiveHourReading = (
 };
 
 /**
- * One provider answer's 5-hour reading, attributed to the login the router sent that request to,
- * or, for a model picked by hand, to the login that model maps to (handPickedLoginOf): a
+ * One provider answer's 5-hour reading, attributed to the account the router sent that request to,
+ * or, for a model picked by hand, to the account that model maps to (handPickedAccountOf): a
  * hand-picked model's answer records its reading exactly as a routed answer does, into the same
- * per-login reading, so it feeds both the footer status and the planned marks. A hand-picked
- * model that maps to no login records nothing, as its status shows nothing.
+ * per-account reading, so it feeds both the footer status and the planned marks. A hand-picked
+ * model that maps to no account records nothing, as its status shows nothing.
  * A successful answer on its own never touches a planned mark: those clear used-up marks
- * (onTurnEnd), and a login past its threshold answered successfully by definition.
+ * (onTurnEnd), and an account past its threshold answered successfully by definition.
  *
- * An OpenCode Go login — known by its models' base URL — starts a usage-service fetch beside
+ * An OpenCode Go account — known by its models' base URL — starts a usage-service fetch beside
  * the answer and returns at once: pi awaits this handler before the answer streams, so awaiting
  * the fetch would delay every answer by a service round trip and hang the turn outright if the
- * service stalled. The fetch is throttled to once a minute per login and carries a 5-second
+ * service stalled. The fetch is throttled to once a minute per account and carries a 5-second
  * timeout; session shutdown aborts it at once, so a finished session is never held open by it.
  * Everything the fetch's reading needs is captured here, while the handler's ctx is live — the
- * routed request, the mode and session id, the login's threshold and its key lookup, started
+ * routed request, the mode and session id, the account's threshold and its key lookup, started
  * now — because the reading arrives later, possibly after disposal made the ctx stale. The
  * chain ends in a catch that cannot throw, so a late reading can write its planned mark (it
- * belongs to the login) but never crash the process as an unhandled rejection. Every other
- * login's reading comes from this answer's headers, as before.
+ * belongs to the account) but never crash the process as an unhandled rejection. Every other
+ * account's reading comes from this answer's headers, as before.
  */
 const onProviderResponse = (
 	event: { status: number; headers: Record<string, string> },
@@ -2077,12 +2237,12 @@ const onProviderResponse = (
 
 		routed = { ...routedRequest };
 	} else {
-		const account = handPickedLoginOf(model);
+		const account = handPickedAccountOf(model);
 
 		if (account === undefined) {return;}
 
 		// No router sent this request, so there is no role and no tier: the routing lines a
-		// reading writes name the hand-picked model by its login and model, as its seat does.
+		// reading writes name the hand-picked model by its account and model, as its seat does.
 		routed = { role: "hand-picked", account, model: model.id, api: typeof model.api === "string" ? model.api : "", provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier: undefined };
 	}
 
@@ -2092,13 +2252,13 @@ const onProviderResponse = (
 	const captured: CapturedContext = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	// This answer came from this login, so it is the login the session's footer status now
+	// This answer came from this account, so it is the account the session's footer status now
 	// describes. The publisher is captured while the ctx is live and publishes only in TUI
 	// mode: a session with no interface (print or RPC) publishes no status, and an OpenCode Go
 	// reading applied after the handler returns publishes through the same captured publisher.
 	registerUsageStatusPublisher(sessionKey, routed.account, usageStatusPublisherOf(ctx, captured));
 
-	// An OpenCode Go login is known by its models' base URL, and its reading comes only from its
+	// An OpenCode Go account is known by its models' base URL, and its reading comes only from its
 	// usage service on a successful answer, never from headers its models' APIs report.
 	if (routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
 		if (event.status < 200 || event.status >= 300) {return;}
@@ -2124,7 +2284,7 @@ const onProviderResponse = (
 		const timeout = setTimeout(() => controller.abort(), OPENCODE_GO_USAGE_TIMEOUT_MS);
 		timeout.unref();
 
-		// The login's key lookup, started now while the ctx is live; awaiting this promise when
+		// The account's key lookup, started now while the ctx is live; awaiting this promise when
 		// the fetch runs never touches the ctx again.
 		let apiKeyLookup: Promise<string | undefined>;
 
@@ -2134,7 +2294,7 @@ const onProviderResponse = (
 			apiKeyLookup = Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
 
-		const threshold = moveThresholds[routed.account] ?? OPENCODE_GO_MOVE_THRESHOLD;
+		const threshold = moveThresholds[routed.account] ?? defaultMoveAtPercent([], [routed.baseUrl]);
 
 		void openCodeGoFiveHourReading(apiKeyLookup, threshold, now, controller.signal)
 			.then((reading) => {
@@ -2172,7 +2332,7 @@ const onProviderResponse = (
  * route's return value cannot carry a service tier. Only the routed request itself is
  * rewritten — the session must still be on that role, the payload's model must be the model
  * the router chose, and its API must take a tier — so a model picked by hand keeps its
- * payload (and the login add-on's tier) and an unrelated request made between the route and
+ * payload (and the account add-on's tier) and an unrelated request made between the route and
  * the payload is left alone. A fast entry sets service_tier to the priority tier; any other
  * routed entry removes it, even one another add-on already set, so the Chains file decides
  * the tier of every routed request. Returning undefined leaves the payload as it was.
@@ -2372,7 +2532,7 @@ const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel
  * rest of the answering seat's entry, then round the Chain. A seat may take the move when its
  * account has usage, it carries no live planned mark, and it is not cooling down after a
  * failure. Undefined when no other seat or entry may take the request, so the session keeps
- * using the planned login and neither compacts nor moves.
+ * using the planned account and neither compacts nor moves.
  */
 const plannedDestination = (
 	entries: Chain,
@@ -2411,13 +2571,13 @@ const plannedDestination = (
 };
 
 /**
- * The login a hand-picked model runs on: its provider, when pi-chains can map the model to a
- * login — a Claude or Codex API (the logins whose answers carry 5-hour readings), an OpenCode
- * Go base URL (its logins are known by that URL, never by name), or Antigravity, whose usage
+ * The account a hand-picked model runs on: its provider, when pi-chains can map the model to a
+ * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), an OpenCode
+ * Go base URL (its accounts are known by that URL, never by name), or Antigravity, whose usage
  * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
- * other model, so the status clears instead of naming a login pi-chains knows nothing about.
+ * other model, so the status clears instead of naming an account pi-chains knows nothing about.
  */
-const handPickedLoginOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
+const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
 	if (model.provider === "antigravity") {return model.provider;}
 
 	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API) {return model.provider;}
@@ -2434,19 +2594,19 @@ const handPickedLoginOf = (model: { provider: string; api: string; baseUrl?: str
  * send the request — the router still takes its own turn, and stores it on the branch, when
  * it routes. A session that starts between this peek and that route takes the intervening
  * turn instead, so the preview can name the other seat; the text corrects itself when the
- * answer comes back from the login that actually answered.
+ * answer comes back from the account that actually answered.
  */
 const peekSeatTurn = (mode: ExtensionMode | undefined): number => readTurn(readAccountsFile(mode).seatTurns) ?? 0;
 
 /**
- * The login a Chain role's next request from the person would go to, by the same choice the
+ * The account a Chain role's next request from the person would go to, by the same choice the
  * router makes for such a request: climb to a higher entry that may take it, stay on the seat
- * that answered last while its login may take it, then round the Chain in the router's order —
- * a login with usage and no live planned mark first, then a planned login, then a used-up
- * login that is due its retry, then any login with usage — skipping seats cooling after a
+ * that answered last while its account may take it, then round the Chain in the router's order —
+ * an account with usage and no live planned mark first, then a planned account, then a used-up
+ * account that is due its retry, then any account with usage — skipping seats cooling after a
  * failure while another may take the request. `previous` is the seat the branch's latest
  * successful answer came from, when it is a seat of this Chain; `turn` is this session's
- * stored seat turn, when it reached a seat group before. Undefined when no login may take
+ * stored seat turn, when it reached a seat group before. Undefined when no account may take
  * the request, as when the router would throw its used-up error.
  */
 const nextChainAccount = (
@@ -2498,11 +2658,11 @@ const nextChainAccount = (
 
 /**
  * Publish one session's chains-usage status for the model it is using now, at once and before
- * any request: the hand-picked model's login, or for a Chain role the login its next request
+ * any request: the hand-picked model's account, or for a Chain role the account its next request
  * would go to (the seat its latest answer came from, climbed from as the router climbs).
- * Clearing it when the model maps to no login. The publisher is captured from this live ctx
+ * Clearing it when the model maps to no account. The publisher is captured from this live ctx
  * and publishes only in TUI mode, so a reading applied later through the same publisher (an
- * OpenCode Go fetch) still finds the session's current login. It never throws.
+ * OpenCode Go fetch) still finds the session's current account. It never throws.
  */
 const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, selectedModel?: ExtensionContext["model"]): void => {
 	let model = selectedModel;
@@ -2532,7 +2692,7 @@ const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, sele
 			account = nextChainAccount(entries, marksOf(file), plannedMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
 		}
 	} else if (model) {
-		account = handPickedLoginOf(model);
+		account = handPickedAccountOf(model);
 	}
 
 	const sessionKey = captured.session ?? "";
@@ -2559,7 +2719,7 @@ type PendingPlannedMoves = Map<string, PlannedMove>;
  * The planned move this session owes on the person's next message, when the seat that answered
  * last carries a live planned mark (and no used-up mark, which takes precedence) and another
  * seat or entry may take the request. The last successful answer on the branch names that seat,
- * so a session idle on the login when another session's reading set the mark is found the same
+ * so a session idle on the account when another session's reading set the mark is found the same
  * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
  * else to go.
  */
@@ -2702,7 +2862,7 @@ const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> 
 
 /**
  * Prepare a planned move an idle session owes on the person's next message: compact through pi
- * on the login that answered last, then hold the move for the note and routing line that run
+ * on the account that answered last, then hold the move for the note and routing line that run
  * starts with. Undefined when this is not the moment to prepare one — the session is not idle,
  * a move is already prepared, or no seat or entry can take the request.
  */
@@ -2927,6 +3087,51 @@ const scheduleResumeTimer = (
 };
 
 /**
+ * Write this pi folder's registered-model list, registered-models.json in pi's agent folder:
+ * every available model pi has registered there — getAvailable(), the models whose provider
+ * has configured auth in this folder — by provider, model id and API, deduplicated and sorted,
+ * the chain roles excluded because they are pi-chains' own virtual models, never a physical
+ * model a Chain entry can name. Pi's whole built-in catalogue is registered whether or not
+ * anyone is signed in for a provider, so listing getAll() would offer about seventeen hundred
+ * models no pane in this folder can reach; an extension's provider with a configured account
+ * (pi-claude-bridge's, say) stays listed. Only those three fields leave the registry: a model
+ * object can carry provider headers, and a credential is never written. The list is written to a
+ * temporary file beside it and renamed over it in one move, so no reader sees half of it. A failure
+ * to read the registry or write the file is reported once and never stops the session: the
+ * settings program falls back to the folder's models files while no list stands there.
+ */
+const writeRegisteredModels = (ctx: ExtensionContext): void => {
+	const path = join(getAgentDir(), "registered-models.json");
+
+	try {
+		const listed = new Map<string, { provider: string; id: string; api?: string }>();
+
+		for (const model of ctx.modelRegistry.getAvailable()) {
+			if (typeof model.provider !== "string" || model.provider.length === 0 || model.provider === "chain") {continue;}
+
+			if (typeof model.id !== "string" || model.id.length === 0) {continue;}
+
+			const qualified = `${model.provider}/${model.id}`;
+
+			if (!listed.has(qualified)) {
+				listed.set(
+					qualified,
+					typeof model.api === "string" && model.api.length > 0
+						? { provider: model.provider, id: model.id, api: model.api }
+						: { provider: model.provider, id: model.id },
+				);
+			}
+		}
+
+		const models = [...listed.values()].sort((left, right) => `${left.provider}/${left.id}`.localeCompare(`${right.provider}/${right.id}`));
+
+		writeFileInOneMove(path, `${JSON.stringify({ models }, null, 2)}\n`);
+	} catch (error) {
+		reportOnce(`chains: cannot write the registered-model list ${path}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * At session start, arm the timed resume again when this session stopped for usage in an
  * earlier life: its branch's last assistant message is the route's used-up error and its
  * model is still that Chain role. The timer comes from the shared file's marks, as at the
@@ -2943,10 +3148,13 @@ const onSessionStart = (
 	live: LiveChains,
 	resumes: ResumeState,
 ): void => {
+	// Every extension has registered its models by session start, so this folder's
+	// registered-model list is complete now, extension models included.
+	writeRegisteredModels(ctx);
 	// The pane shows its model display from the start: the role alone before its first
 	// answer, or the latest answer's model and level on a resumed branch. The usage text
 	// likewise describes the model in use from the start, before any request: a fresh
-	// Chain pane already names the login its first request will go to.
+	// Chain pane already names the account its first request will go to.
 	publishModelStatus(ctx);
 	publishCurrentUsageStatus(ctx, live);
 
@@ -3004,8 +3212,8 @@ const onModelSelect = (
 	live: LiveChains,
 ): void => {
 	// The displays follow the selection at once: a hand-picked model, or another role.
-	// The usage text switches to the new model's login before any request goes out on
-	// it, and clears when the new model maps to no login.
+	// The usage text switches to the new model's account before any request goes out on
+	// it, and clears when the new model maps to no account.
 	publishModelStatus(ctx);
 	publishCurrentUsageStatus(ctx, live, event.model);
 
@@ -3023,14 +3231,14 @@ const onModelSelect = (
 };
 
 /**
- * At a new message from the person, when the session was idle on a login past its threshold — the
+ * At a new message from the person, when the session was idle on an account past its threshold — the
  * mark set by another session's reading, so no settled moment of this session's followed it —
- * compact through pi first and wait for it, so the add-on's warm-cache compaction on the login that
+ * compact through pi first and wait for it, so the add-on's warm-cache compaction on the account that
  * answered last is done before this message's request goes out. A move already prepared when this
  * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
  * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
  * is streaming is left alone: compacting then would abort the running turn, and the request routes
- * past the planned login by the router's own rules. Anything the person types also cancels
+ * past the planned account by the router's own rules. Anything the person types also cancels
  * a pending resume timer, in onInput below, before any planned move is prepared.
  */
 const onInput = async (
@@ -3051,13 +3259,13 @@ const onInput = async (
 
 /**
  * When the run a new message starts begins, leave the planned move's note in the conversation
- * and write its one planned-move line to the shared routing log, naming the login, its 5-hour
+ * and write its one planned-move line to the shared routing log, naming the account, its 5-hour
  * reading and the seat or entry the session continues on, marked as a notice and not a new task.
  * Runs the move was not prepared for — a custom-message run, or a session with no planned move —
  * are left alone.
  *
  * The pending move is worked out again here, not only trusted from when the last turn settled or
- * the input event prepared it: the person's next message may arrive hours later, after the login's
+ * the input event prepared it: the person's next message may arrive hours later, after the account's
  * reset has passed or another session's reading has cleared the planned mark, after the destination
  * has used up its usage, or after the person has switched the session to a model outside the Chain.
  * In each of those cases there is no move to describe, so no note is left and no line is written;
@@ -3203,20 +3411,57 @@ const onBeforeSettle = (
 export default function chains(pi: ExtensionAPI): void {
 	const path = chainsPath();
 	const read = readChains(path);
-	const chains: Chains = "problem" in read ? {} : read.chains;
-	const errors: Array<string> = "problem" in read ? [`chains: ${read.problem}`] : read.errors;
+	// The session's project comes from its working folder at load, where no handler's ctx is at
+	// hand yet; a re-read recomputes it from the handler's ctx if that folder ever differs.
+	const initialProjectPath = findProjectChainsPath(process.cwd());
+	const normalisedProject = normalisedProjectChains(initialProjectPath);
+
+	const project = normalisedProject.kind === "usable" ? normalisedProject.project : undefined;
+
+	const projectErrors =
+		normalisedProject.kind === "usable"
+			? normalisedProject.project.errors
+			: normalisedProject.kind === "unreadable"
+				? [`chains: ${normalisedProject.problem}`]
+				: [];
+
+	const files: ChainsFiles = { macPath: path, project };
+
+	const chains: Chains = "problem" in read ? {} : mergeProjectChains(read, project).chains;
+
+	const errors: Array<string> = "problem" in read ? [`chains: ${read.problem}`] : [...read.errors, ...projectErrors];
+
 	const moveThresholds: MoveThresholds = "problem" in read ? {} : read.moveThresholds;
 
 	const holders: ChainsHolders = Object.fromEntries(
 		Object.entries(chains).map(([role, entries]): [string, ChainHolder] => [role, { entries }]),
 	);
 
-	const live: LiveChains = { holders, moveThresholds, stamp: stampOfChainsFile(path), fastWarnings: new Set<string>() };
+	const sources: Record<string, string> = Object.fromEntries(
+		Object.keys(chains).map((role): [string, string] => [role, sourceOfRole(role, files)]),
+	);
+
 	const lastRouted: LastRoutedHolder = { current: undefined };
+
+	const live: LiveChains = {
+		pi,
+		lastRouted,
+		holders,
+		sources,
+		moveThresholds,
+		stamp: stampOfChainsFile(path),
+		project: {
+			cwd: process.cwd(),
+			path: initialProjectPath,
+			stamp: initialProjectPath === undefined ? undefined : stampOfChainsFile(initialProjectPath),
+		},
+		fastWarnings: new Set<string>(),
+	};
+
 	const pendingMoves: PendingPlannedMoves = new Map();
 	const resumes: ResumeState = { timers: new Map(), stops: new Map() };
 
-	for (const [role, holder] of Object.entries(holders)) {register(pi, live, role, holder, lastRouted);}
+	for (const [role, holder] of Object.entries(holders)) {register(live, role, holder);}
 
 	for (const error of errors) {console.error(error);}
 
