@@ -3718,13 +3718,19 @@ test("a TUI session writes the routing log and nothing to stderr", async () => {
 /** The reset time a planned test's headers name, two hours out, in epoch seconds as the providers send it. */
 const plannedResetSeconds = (): number => Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
 
-/** A Claude account's 5-hour headers: utilization as a fraction, and its reset time. */
-const claudeFiveHour = (utilization: number, resetSeconds: number) => ({
+/** One Claude unified window's headers, named by its window ("5h" or "7d"): utilization as a fraction, and its reset time. */
+const claudeWindow = (windowName: string, utilization: number, resetSeconds: number) => ({
 	headers: {
-		"anthropic-ratelimit-unified-5h-utilization": String(utilization),
-		"anthropic-ratelimit-unified-5h-reset": String(resetSeconds),
+		[`anthropic-ratelimit-unified-${windowName}-utilization`]: String(utilization),
+		[`anthropic-ratelimit-unified-${windowName}-reset`]: String(resetSeconds),
 	},
 });
+
+/** A Claude account's 5-hour headers: utilization as a fraction, and its reset time. */
+const claudeFiveHour = (utilization: number, resetSeconds: number) => claudeWindow("5h", utilization, resetSeconds);
+
+/** A Claude account's 7-day (weekly) headers: utilization as a fraction, and its reset time. */
+const claudeWeekly = (utilization: number, resetSeconds: number) => claudeWindow("7d", utilization, resetSeconds);
 
 /** A Codex account's headers for one window, in the slot named, as a percent with its length and reset. */
 const codexWindow = (slot: string, usedPercent: number, windowMinutes: number, resetSeconds: number) => ({
@@ -3753,12 +3759,32 @@ const openCodeGoChain = JSON.stringify({
  * An OpenCode Go usage-service payload, as GET /inference/go/v1/usage returns it: a rolling
  * 5-hour meter beside the weekly and monthly ones, each a percent spent with its reset time.
  */
-const openCodeGoUsage = (rollingPercent: number, resetsAt: string, weeklyPercent = 0, monthlyPercent = 0) => ({
+const openCodeGoUsage = (rollingPercent: number, resetsAt: string, weeklyPercent = 0, weeklyResetsAt: string = resetsAt, monthlyPercent = 0) => ({
 	usage: {
 		rolling: { status: "ok", percent: rollingPercent, resetsAt },
-		weekly: { status: "ok", percent: weeklyPercent, resetsAt },
+		weekly: { status: "ok", percent: weeklyPercent, resetsAt: weeklyResetsAt },
 		monthly: { status: "ok", percent: monthlyPercent, resetsAt },
 	},
+});
+
+test("a Claude answer whose 7-day window is at 99 percent but its 5-hour window at 10 percent writes no planned mark, and the session stays on that account", () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.1, fiveHourResetSeconds).headers, ...claudeWeekly(0.99, weeklyResetSeconds).headers },
+			},
+		},
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
 });
 
 test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that account, and the person's next message goes to the next entry", () => {
@@ -3929,7 +3955,7 @@ test("OpenCode Go's weekly and monthly meters at 100 percent write no planned ma
 
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
 		chainsFile: openCodeGoChain,
-		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, 100),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, resetsAt, 100),
 	});
 
 	assertReached(run, [
@@ -4010,7 +4036,7 @@ test("when OpenCode Go's usage service answers after the session's last answer, 
 
 	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello"], {
 		chainsFile: openCodeGoChain,
-		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, 100),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt, 100, resetsAt, 100),
 		openCodeGoUsageDelayMs: 2500,
 	});
 
@@ -4761,6 +4787,12 @@ const resetsHHMM = (resetMs: number): string => {
 	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 };
 
+/** The weekday names a status shows before a reset time more than a day away, by the day's number. */
+const weekdayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** The reset label a status shows for a reset more than a day away: its weekday and its time in local time. */
+const resetsWeekdayHHMM = (resetMs: number): string => `${weekdayNames[new Date(resetMs).getDay()]} ${resetsHHMM(resetMs)}`;
+
 test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -4773,6 +4805,196 @@ test("after a claude-bridge answer carrying 5-hour headers, the footer status sh
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Claude answer whose 7-day window is more used than its 5-hour window, the footer status shows the weekly window in red at 93 percent with its weekday reset", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Claude answer whose 5-hour window is more used than its 7-day window, the footer status shows the five-hour window as before", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, fiveHourResetSeconds).headers, ...claudeWeekly(0.1, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(fiveHourResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Claude answer whose 5-hour and 7-day windows are equally used, the footer status shows the five-hour window", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, fiveHourResetSeconds).headers, ...claudeWeekly(0.42, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(fiveHourResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Codex answer whose secondary (weekly) window is more used than its 5-hour window, the footer status shows the weekly window in red at 93 percent with its weekday reset", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const headers = {
+		headers: {
+			...codexWindow("primary", 12, 300, fiveHourResetSeconds).headers,
+			...codexWindow("secondary", 93, 10_080, weeklyResetSeconds).headers,
+		},
+	};
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "codex-a/terra": headers },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mcodex-a wk 93% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after an OpenCode Go answer whose weekly meter is more used than its rolling meter, the footer status shows the weekly window in red at 93 percent with its weekday reset", async () => {
+	const rollingResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+	const weeklyResetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(12, rollingResetsAt, 93, weeklyResetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 500 });
+		assert.equal(usageStatusOf(run), `\u001b[31mopencode-go wk 93% · resets ${resetsWeekdayHHMM(Date.parse(weeklyResetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Claude answer whose 7-day window is more used and resets within a day, the footer status shows the weekly window with only its reset time", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a later answer's readings make the 5-hour window the more used one, the footer status shows the five-hour window instead of the weekly one it showed before", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": [
+				{ headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers } },
+				{ headers: { ...claudeFiveHour(0.42, fiveHourResetSeconds).headers, ...claudeWeekly(0.1, weeklyResetSeconds).headers } },
+			],
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes("claude-bridge wk 93%")),
+			"no published status showed the weekly window after the first answer",
+		);
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(fiveHourResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the shown weekly window's reset time passes, the footer status falls back to the five-hour window", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	// Six seconds out, so the session has answered and shown the weekly window before its reset passes.
+	const weeklyResetSeconds = Math.floor((Date.now() + 6000) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 9000 });
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes("claude-bridge wk 93%")),
+			"no published status showed the weekly window before its reset passed",
+		);
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 12% · resets ${resetsHHMM(fiveHourResetSeconds * 1000)}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -4839,7 +5061,7 @@ test("after a hand-picked Codex answer whose 300-minute window carries the readi
 
 	const headers = {
 		headers: {
-			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("primary", 20, 10_080, resetSeconds).headers,
 			...codexWindow("secondary", 42, 300, resetSeconds).headers,
 		},
 	};
@@ -4898,7 +5120,7 @@ test("after a Codex answer whose 300-minute window carries the reading, the foot
 
 	const headers = {
 		headers: {
-			...codexWindow("primary", 95, 10_080, resetSeconds).headers,
+			...codexWindow("primary", 20, 10_080, resetSeconds).headers,
 			...codexWindow("secondary", 42, 300, resetSeconds).headers,
 		},
 	};
@@ -5348,17 +5570,27 @@ test("switching to a model pi-chains cannot map to an account clears the chains-
 	}
 });
 
-/** One five-hour meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
-const usageBarFiveHour = (fraction: number, resetsAt: string, color: string) => ({
-	id: "five_hour",
-	name: "5 Hour",
+/** One meter item as usage-bar's snapshot writes it, by its id and name: its fraction used, its reset time and its color word. */
+const usageBarMeter = (id: string, name: string, fraction: number, resetsAt: string, color: string) => ({
+	id,
+	name,
 	fraction,
 	resetsAt,
 	value: { value: Math.round(fraction * 100), unit: "%", text: `${Math.round(fraction * 100)}% used`, color },
 });
 
+/** One five-hour meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
+const usageBarFiveHour = (fraction: number, resetsAt: string, color: string) => usageBarMeter("five_hour", "5 Hour", fraction, resetsAt, color);
+
+/** One weekly meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
+const usageBarWeekly = (fraction: number, resetsAt: string, color: string) => usageBarMeter("weekly", "Weekly", fraction, resetsAt, color);
+
 /** One signed-in account's meters section, listing the pi providers it covers, as usage-bar's snapshot writes it. */
-const usageBarSection = (id: string, piProviders: Array<string>, items: Array<ReturnType<typeof usageBarFiveHour>>) => ({
+const usageBarSection = (
+	id: string,
+	piProviders: Array<string>,
+	items: Array<ReturnType<typeof usageBarMeter>>,
+) => ({
 	id,
 	kind: "meters",
 	title: id,
@@ -5397,6 +5629,83 @@ test("a current usage-bar file shows its five-hour percent, reset time and color
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 67% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a current usage-bar file whose weekly item is more used than its five-hour item shows the weekly window in the footer status, ahead of the answer's headers", async () => {
+	const fiveHourResetsAt = inTwoHoursIso();
+	const weeklyResetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [
+				usageBarFiveHour(0.12, fiveHourResetsAt, "green"),
+				usageBarWeekly(0.93, weeklyResetsAt, "red"),
+			]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(Date.parse(weeklyResetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a usage-bar file older than twice its refreshSeconds leaves a weekly reading to the answer's 7-day headers", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const generatedAt = new Date(Date.now() - 150_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.5, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [
+				usageBarFiveHour(0.67, inThreeHoursIso(), "orange"),
+				usageBarWeekly(0.93, new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString(), "red"),
+			]),
+		], generatedAt),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge wk 50% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a current usage-bar file with a five-hour item but no weekly item leaves a weekly reading to the answer's 7-day headers", async () => {
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, plannedResetSeconds()).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
+			},
+		},
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.12, inTwoHoursIso(), "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
