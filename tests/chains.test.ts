@@ -21,6 +21,7 @@ const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
+const registrationConflictExtension = join(root, "tests", "fixtures", "registration-conflict.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -295,6 +296,8 @@ type Options = {
 	pickModel?: string;
 	/** The thinking level the model-switch fixture's /pickthinking command picks by hand, as a person picking a thinking level would. */
 	pickThinking?: string;
+	/** Load the fixture whose physical chain/extra model makes pi throw when a re-read tries to register role "extra" after start-up, as a stale runtime does. */
+	registrationConflicts?: boolean;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -504,6 +507,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.pickModel || workspace.pickThinking) {
 		extensions.push("-e", modelSwitchExtension);
+	}
+
+	if (options.registrationConflicts) {
+		extensions.push("-e", registrationConflictExtension);
 	}
 
 	if (options.cachedCompaction) {
@@ -2724,6 +2731,61 @@ test("a role removed from the Chains file disappears from the running session's 
 			["test", "alpha", "high"],
 		]);
 		assert.deepEqual(chainRoleIdsIn(run.stdout), ["work"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when pi throws registering an added role after start-up, the same save's edited entries and move-at percents still take effect, a removed role leaves routing, and the failure is reported once naming the added role and /reload", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			accounts: { "claude-bridge": 99 },
+			work: [{ model: "test/alpha", thinking: "high" }],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.96, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = await runPiRpcIn(
+			workspace,
+			[
+				{ setModel: { provider: "chain", modelId: "scout" } },
+				{
+					prompt: "say hello",
+					after: () =>
+						rewriteChainsFile(
+							workspace,
+							JSON.stringify({
+								accounts: { "claude-bridge": 95 },
+								work: [{ model: "claude-bridge/opus", thinking: "high" }],
+								extra: [{ model: "test/beta", thinking: "medium" }],
+							}),
+						),
+				},
+				{ prompt: "say goodbye" },
+				{ setModel: { provider: "chain", modelId: "work" } },
+				{ prompt: "say again" },
+				{ availableModels: true },
+			],
+			{ registrationConflicts: true },
+		);
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.match(failedRequestMessageOf(run), /scout/);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["claude-bridge"]);
+
+		const roleIds = chainRoleIdsIn(run.stdout);
+
+		assert.ok(roleIds.includes("work"), roleIds.join(", "));
+		assert.ok(!roleIds.includes("scout"), roleIds.join(", "));
+
+		const reloadReports = run.stderr.split("\n").filter((line) => line.includes('"extra"') && line.includes("/reload"));
+
+		assert.equal(reloadReports.length, 1, run.stderr);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

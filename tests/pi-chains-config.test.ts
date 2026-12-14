@@ -170,6 +170,7 @@ const makeWorkspace = (): Workspace => {
 		},
 		{
 			"codex-a": { type: "oauth", access: SECRET_A },
+			"codex-b": { type: "api_key", key: SECRET_B },
 			"claude-bridge": { type: "api_key", key: SECRET_CLAUDE },
 		},
 	);
@@ -428,7 +429,7 @@ test("get offers only models every given pi folder knows, and seats are the logi
 
 	assert.deepEqual(
 		modelField?.choices?.map((choice) => choice.id),
-		["claude-bridge/opus-5-5", "codex-a/sol", "codex-a/terra", "codex-b/sol", "deepseek/deepseek-v4"],
+		["claude-bridge/opus-5-5", "codex-a/sol", "codex-a/terra", "codex-b/sol"],
 	);
 	assert.deepEqual(
 		seatsField?.choices?.map((choice) => choice.id),
@@ -1447,6 +1448,37 @@ test("set --project accepts an empty role it inherits unchanged from the Mac whe
 	assert.equal(addingARole.status, 0, addingARole.stdout);
 	assert.deepEqual(readProjectFile(workspace, "example/app"), { scout: [{ model: "codex-a/sol", thinking: "high" }] });
 	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+});
+
+test("with no registered-model list, get offers no model of a provider with no login and set refuses one, while a provider with a login is offered", () => {
+	const workspace = makeWorkspace();
+	const document = getDocument(workspace);
+
+	assert.ok(!modelChoicesOf(document, "pm").includes("deepseek/deepseek-v4"), "deepseek/deepseek-v4 is offered though no folder has a deepseek login");
+	assert.ok(modelChoicesOf(document, "pm").includes("codex-a/sol"), "codex-a/sol is not offered though codex-a has a login");
+	assertNoSecret(JSON.stringify(document));
+
+	expectRefusal(
+		workspace,
+		{ "chain.pm": [{ model: "deepseek/deepseek-v4", thinking: "high", seats: [], fast: false }] },
+		"chain.pm",
+	);
+});
+
+test("an entry with no thinking level is refused naming no thinking level and its chain field, leaving the file unchanged", () => {
+	const workspace = makeWorkspace();
+	const before = readFileSync(workspace.chainsFile, "utf8");
+	const run = runConfig(workspace, ["set"], setInput({ "chain.pm": [{ model: "claude-bridge/opus-5-5", seats: [], fast: false }] }));
+
+	assert.equal(run.status, 1, run.stdout);
+
+	const refusal = asRecord<RefusalDocument>(run.stdout);
+
+	assert.equal(refusal.error.field, "chain.pm");
+	assert.ok(refusal.error.text.includes("names no thinking level"), refusal.error.text);
+	assert.ok(refusal.error.text.includes("chain.pm"), refusal.error.text);
+	assert.ok(!refusal.error.text.includes("undefined"), refusal.error.text);
+	assert.equal(run.fileText, before);
 });
 
 test("set --project still refuses an empty chain on a role the Mac fills, naming its chain field", () => {

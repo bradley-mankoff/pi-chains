@@ -31,7 +31,9 @@
  * extension registers at run time (such as pi-claude-bridge's)
  * becomes a choice there even though no models file names it, and stays one after the last role
  * naming it moves off it. A folder with no list yet — no session has started there since this
- * writing began — is read by pi-chains-config from its models files instead. A failed write is
+ * writing began — is read by pi-chains-config from its models files instead, offering only
+ * the providers that folder can run (a login in its auth.json, or its own apiKey in its
+ * models.json), as a list would. A failed write is
  * reported once and never stops the session.
  *
  * A request goes to the first entry whose account has usage left. On any request but a pi retry, a
@@ -236,8 +238,13 @@
  * role's model and unregisters each removed role's through pi's virtual-model registration,
  * which pi applies at once after start-up: a new role is usable within seconds, a removed role
  * leaves the model list, and a session already on a removed role fails its next request with a
- * message naming the role. A role named with an empty list in the Mac's file registers no model
- * until entries appear, and a role the edit empties leaves the same way as a removed one. A file
+ * message naming the role. Registration after start-up can fail where Archon shares one loaded
+ * extension between a Run's nodes and an earlier node's disposed session has invalidated pi's
+ * runtime, so a re-read updates every holder and the move thresholds first and only then
+ * registers or unregisters each role in its own try: a failure there is reported once naming
+ * the role and saying /reload or a new session makes it usable, and never stops the rest of
+ * the same save from taking effect. A role named with an empty list in the Mac's file registers
+ * no model until entries appear, and a role the edit empties leaves the same way as a removed one. A file
  * that fails validation keeps the last good entries for every role and is reported once per
  * change, as a malformed file is at load, and a validated re-read that changed the role list
  * records that in its chains_reloaded routing line. The session handlers ask pi to compact
@@ -1835,7 +1842,15 @@ const stampOfChainsFile = (path: string): ChainsFileStamp => {
  * added, removed, or emptied in the Mac's file, from either file — each added role is registered
  * and each removed role unregistered through pi's virtual-model registration, which pi applies
  * at once after start-up, so the change reaches running sessions with no /reload; the
- * chains_reloaded line records it in its reason. A file that fails validation as a whole keeps
+ * chains_reloaded line records it in its reason. The holders (an added role's included) and
+ * the move thresholds are replaced before any registration is attempted, and each registration
+ * or unregistration runs in its own try: registration can fail after start-up because Archon
+ * shares one loaded extension between the nodes of a Run, and disposing an earlier node's
+ * session invalidates pi's runtime (AgentSession.dispose calls _extensionRunner.invalidate,
+ * after which assertActive throws on every pi.* call), so one role's failure is reported once
+ * naming the role and saying /reload or a new session makes it usable, while the rest of the
+ * same save — edited entries, new thresholds, other roles' registrations and removals — still
+ * takes effect. A file that fails validation as a whole keeps
  * the last good entries for every role; a role whose own entry is malformed likewise keeps its
  * holder, while the valid roles still replace theirs. Each outcome is reported once per change,
  * not once per request: the stamps are taken before the read, so later requests see no change
@@ -1896,6 +1911,11 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 		const added = Object.keys(effective.chains).filter((name) => !(name in live.holders));
 		const removed = Object.keys(live.holders).filter((name) => !effective.rolesInFile.includes(name) || effective.emptyRoles.includes(name));
 
+		// Every holder and the move thresholds first, registrations second: an added role is
+		// given its holder here, and only the registrations below can fail, so a failure cannot
+		// leave holders after the added role on their old entries, keep the old thresholds, or
+		// keep a removed role routing — the stamps above have already advanced, and no later
+		// request would re-read this save.
 		for (const [name, entries] of Object.entries(effective.chains)) {
 			const holder = live.holders[name];
 
@@ -1904,13 +1924,7 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 			if (holder) {
 				holder.entries = entries;
 			} else {
-				// A role the edit added is registered now, through pi's provider registration, which
-				// pi applies at once after start-up: the model appears in this session's list and
-				// routes through the holder created here, with no /reload.
-				const created: ChainHolder = { entries };
-
-				live.holders[name] = created;
-				register(live, name, created);
+				live.holders[name] = { entries };
 			}
 		}
 
@@ -1924,14 +1938,45 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 			for (const error of projectRead.errors) {reportWarning(error, ctx);}
 		}
 
-		// A role the edit removed leaves the model list at once: its holder goes, so no route
-		// reads its last good entries again, and its model is unregistered. A session already
-		// on it fails its next request naming the role (the router throws when its own role
-		// was removed in this re-read; pi's dispatch names the unregistered model after it).
+		// Each added role is registered now, through pi's virtual-model registration, which pi
+		// applies at once after start-up: the model appears in this session's list and routes
+		// through the holder created above, with no /reload. Registration can fail here even
+		// though it succeeded at load: Archon shares one loaded extension between the nodes of
+		// a Run, and disposing an earlier node's session invalidates pi's runtime
+		// (AgentSession.dispose calls _extensionRunner.invalidate, after which pi's assertActive
+		// throws on every pi.* call), so a later node's re-read throws on registration. Each
+		// role therefore registers in its own try, and a failure is reported once naming the
+		// role; its holder above stands ready for the /reload or new session that registers it
+		// for real, and no other role's registration waits on it.
+		const reportRegistrationFailure = (verb: string, name: string, error: unknown, remedy: string): void => {
+			reportWarning(
+				`chains: cannot ${verb} role "${name}" (${errorMessage(error)}); run /reload or start a new session ${remedy}`,
+				ctx,
+			);
+		};
+
+		for (const name of added) {
+			try {
+				register(live, name, live.holders[name]);
+			} catch (error) {
+				reportRegistrationFailure("register", name, error, `to make role "${name}" usable`);
+			}
+		}
+
+		// A role the edit removed leaves routing at once: its holder goes first, so no route
+		// reads its last good entries again even when unregistration then fails, and its model
+		// is unregistered in its own try, for the same stale-runtime reason as above. A session
+		// already on it fails its next request naming the role (the router throws when its own
+		// role was removed in this re-read; pi's dispatch names the unregistered model after it).
 		for (const name of removed) {
 			delete live.holders[name];
 			delete live.sources[name];
-			live.pi.unregisterVirtualModel("chain", name);
+
+			try {
+				live.pi.unregisterVirtualModel("chain", name);
+			} catch (error) {
+				reportRegistrationFailure("unregister", name, error, `so role "${name}" leaves the model list`);
+			}
 		}
 
 		const changes = [

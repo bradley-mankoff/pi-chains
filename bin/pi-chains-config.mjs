@@ -70,6 +70,9 @@
  * value. A folder with no list yet — no session has started there since the
  * extension began writing lists — falls back to what this program read
  * before: its models.json custom providers and models-store.json catalogues,
+ * but only from providers that folder can run — one with a login in that
+ * folder's auth.json, or one its models.json configures with its own apiKey
+ * — so a catalogue model of a provider nobody signed in for is not offered,
  * and every model the Chains file itself already names counts as a choice.
  * Seat choices and move-at fields are the logins signed in across those
  * folders, read from auth.json by provider name only. A credential is never
@@ -158,7 +161,9 @@ const readJsonObject = (path) => {
 /**
  * One pi folder's part of what this Mac can run: its models by "provider/model"
  * with the API each speaks — its registered-model list where one stands, else
- * the models its models files name — and whether a readable list stands there;
+ * the models its models files name from providers this folder can run (a
+ * login in its auth.json, or its own apiKey in its models.json) — and whether
+ * a readable list stands there;
  * its providers' APIs and base URLs (for move-at defaults),
  * and its signed-in logins by name only. The values inside auth.json and any
  * apiKey inside models.json are credentials; this reads the names and model
@@ -184,6 +189,26 @@ const folderKnowledge = (dir) => {
 		}
 	};
 
+	// Which providers this folder can run, by name only: signed in here, or
+	// carrying its own apiKey in models.json. The fallback below offers no
+	// model of any other provider, as a registered-model list offers none:
+	// pi registers a whole catalogue whether or not anyone signed in for it.
+	// Only the presence of a login or a key is read, never its value.
+	const auth = readJsonObject(join(dir, "auth.json"));
+	const logins = "problem" in auth ? [] : Object.keys(auth.file);
+	const modelsFile = readJsonObject(join(dir, "models.json"));
+
+	const configuredProviders =
+		!("problem" in modelsFile) && isObject(modelsFile.file.providers) ? modelsFile.file.providers : {};
+
+	const providersWithApiKey = new Set(
+		Object.entries(configuredProviders)
+			.filter(([, config]) => isObject(config) && typeof config.apiKey === "string" && config.apiKey.length > 0)
+			.map(([provider]) => provider),
+	);
+
+	const canRunProvider = (provider) => logins.includes(provider) || providersWithApiKey.has(provider);
+
 	const noteModel = (provider, model, providerApi, providerBaseUrl) => {
 		if (!isObject(model)) {
 			return;
@@ -199,26 +224,25 @@ const folderKnowledge = (dir) => {
 		const baseUrl = asString(model.baseUrl) ?? providerBaseUrl;
 
 		noteProvider(provider, api, baseUrl);
-		models.set(`${provider}/${id}`, api);
+
+		if (canRunProvider(provider)) {
+			models.set(`${provider}/${id}`, api);
+		}
 	};
 
-	const modelsFile = readJsonObject(join(dir, "models.json"));
+	for (const [provider, config] of Object.entries(configuredProviders)) {
+		if (!isObject(config)) {
+			continue;
+		}
 
-	if (!("problem" in modelsFile) && isObject(modelsFile.file.providers)) {
-		for (const [provider, config] of Object.entries(modelsFile.file.providers)) {
-			if (!isObject(config)) {
-				continue;
-			}
+		const providerApi = asString(config.api);
+		const providerBaseUrl = asString(config.baseUrl);
 
-			const providerApi = asString(config.api);
-			const providerBaseUrl = asString(config.baseUrl);
+		noteProvider(provider, providerApi, providerBaseUrl);
 
-			noteProvider(provider, providerApi, providerBaseUrl);
-
-			if (Array.isArray(config.models)) {
-				for (const model of config.models) {
-					noteModel(provider, model, providerApi, providerBaseUrl);
-				}
+		if (Array.isArray(config.models)) {
+			for (const model of config.models) {
+				noteModel(provider, model, providerApi, providerBaseUrl);
 			}
 		}
 	}
@@ -271,9 +295,6 @@ const folderKnowledge = (dir) => {
 			registeredModels.set(`${provider}/${id}`, api);
 		}
 	}
-
-	const auth = readJsonObject(join(dir, "auth.json"));
-	const logins = "problem" in auth ? [] : Object.keys(auth.file);
 
 	return { models: registeredModels ?? models, hasRegisteredModelList: registeredModels !== undefined, providerApis, providerBaseUrls, logins };
 };
@@ -775,6 +796,10 @@ const convertEntry = (raw, role, index, discovery, storedShownEntries = []) => {
 	}
 
 	const thinking = asString(raw.thinking);
+
+	if (raw.thinking === undefined) {
+		return { refusal: `The ${where} names no thinking level; a Chain entry needs one of ${THINKING_LEVELS.join(", ")}.` };
+	}
 
 	if (thinking === undefined || !THINKING_LEVELS.includes(thinking)) {
 		return { refusal: `The ${where} names the thinking level ${JSON.stringify(raw.thinking)}, which pi-chains does not offer.` };
