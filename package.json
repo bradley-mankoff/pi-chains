@@ -6,6 +6,9 @@
   "keywords": [
     "pi-package"
   ],
+  "bin": {
+    "pi-chains-config": "./bin/pi-chains-config.mjs"
+  },
   "pi": {
     "extensions": [
       "./extensions"
@@ -15,7 +18,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "lint": "oxlint extensions/ tests/",
+    "lint": "oxlint extensions/ lib/ tests/ bin/",
     "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts"
   },
   "devDependencies": {
