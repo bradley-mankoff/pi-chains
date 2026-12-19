@@ -1849,6 +1849,96 @@ for (const [message, minutes] of relativeResets) {
 	});
 }
 
+const OPENCODE_GO_CHAIN = [
+	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+	{ model: "opencode-go/deepseek-v4.1-flash", thinking: "high" },
+	{ model: "opencode-go/subq-savant-1.4-free", thinking: "high" },
+];
+
+test("a GoUsageLimitError on OpenCode Go's paid models falls to its free model, which answers (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		failures: { "opencode-go/muse-ember-1.1": "GoUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["opencode-go", "muse-ember-1.1", "high"],
+		["opencode-go", "subq-savant-1.4-free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["opencode-go"]);
+});
+
+test("a FreeUsageLimitError holds back the free models, and with the paid ones held back too the Chain stops as used up (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		accounts: { "opencode-go": inAnHour() },
+		failures: { "opencode-go/subq-savant-1.4-free": "FreeUsageLimitError" },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+	assert.notEqual(run.status, 0);
+	assert.deepEqual(Object.keys(run.accounts).sort(), ["opencode-go", "opencode-go:free"]);
+	assert.match(run.stderr, /chain\/work is used up/);
+});
+
+test("a paid-limit mark leaves OpenCode Go's free models available on a new message (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		accounts: { "opencode-go": inAnHour() },
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+});
+
+test("a free-limit mark leaves OpenCode Go's paid models available on a new message (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [...OPENCODE_GO_CHAIN].reverse() }),
+		accounts: { "opencode-go:free": inAnHour() },
+	});
+
+	assertReached(run, [["opencode-go", "deepseek-v4.1-flash", "high"]]);
+});
+
+test("a planned mark from the paid limit's meter holds back only OpenCode Go's paid models (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		plannedAccounts: { "opencode-go": { resetsAt: inAnHour(), utilization: 100 } },
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+});
+
+test("an OpenCode Go login under another name still keeps its free models when its paid limit runs out (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "zen-b/muse-ember-1.1", thinking: "high" },
+				{ model: "zen-b/subq-savant-1.4-free", thinking: "high" },
+			],
+		}),
+		failures: { "zen-b/muse-ember-1.1": "GoUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["zen-b", "muse-ember-1.1", "high"],
+		["zen-b", "subq-savant-1.4-free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["zen-b"]);
+});
+
+test("a login named opencode-go-* that is not on OpenCode Go's base URL keeps one limit for all its models (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "opencode-go-decoy/subq-savant-1.4-free", thinking: "high" }] }),
+		failures: { "opencode-go-decoy/subq-savant-1.4-free": "FreeUsageLimitError" },
+		expectFailure: true,
+	});
+
+	assert.deepEqual(Object.keys(run.accounts), ["opencode-go-decoy"]);
+});
+
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
 	const limit = limitFor("codex-a");
 
