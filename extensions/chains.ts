@@ -58,7 +58,11 @@
  * keeps its turn on its branch, so a retry or a fallback inside it takes no new turn.
  *
  * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
- * its limit. When a request fails because the account has run out, this extension marks that
+ * its limit. The one exception is an OpenCode Go login, which has two limits: the paid Go limit
+ * and the free-model limit, whose models' ids end in "-free". A free model's used-up mark
+ * and retry are kept under "<account>:free", and the paid meter's planned marks never reach it,
+ * so a paid-limit mark leaves the free models available and a free-limit mark leaves the paid
+ * ones. When a request fails because the account has run out, this extension marks that
  * account used up in ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by
  * every pi session on the Mac, with the reset time the provider's message gives or twenty minutes
  * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
@@ -776,6 +780,30 @@ const seatRefOf = (entries: Chain, answered: { provider: string; model: string }
 /** The account a seat is reached through: each seat names one account. */
 const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].seats[at.seat];
 
+/** The suffix of the key an OpenCode Go login's free-model limit is marked under. */
+const FREE_LIMIT_SUFFIX = ":free";
+
+/** What the limit key needs of pi's model registry: the base URL of an account's model. */
+type ModelLookup = { find(provider: string, id: string): { baseUrl?: string } | undefined };
+
+/**
+ * The key a model's usage limit is marked under. Every account has one limit for all its models, so
+ * its key is its name; OpenCode Go has two, the paid Go limit and the free-model limit (models whose
+ * id ends in "-free"), so its free models are marked under "opencode-go:free" and leave the paid key
+ * alone, and the paid models leave the free key alone.
+ */
+const limitKeyOf = (registry: ModelLookup, account: string, model: string): string =>
+	model.endsWith("-free") && (registry.find(account, model)?.baseUrl ?? "").startsWith(OPENCODE_GO_BASE_URL_PREFIX)
+		? `${account}${FREE_LIMIT_SUFFIX}`
+		: account;
+
+/** A limit key in words: an account's name, or "<account>'s free-model limit" for its ":free" key, which is no account. */
+const limitLabel = (key: string): string => (key.endsWith(FREE_LIMIT_SUFFIX) ? `${key.slice(0, -FREE_LIMIT_SUFFIX.length)}'s free-model limit` : key);
+
+/** The usage-limit key of one seat: its account's name, or the account's free-model key for a free model. */
+const limitAt = (registry: ModelLookup, entries: Chain, at: SeatRef): string =>
+	limitKeyOf(registry, accountAt(entries, at), entries[at.entry].model);
+
 /** The reports a shared parse produced, each prefixed with the file it came from: its problems first, then its warnings. */
 const reportsWithPath = (path: string, parsed: ParsedStoredChains): Array<string> => [
 	...parsed.problems.map((problem) => `chains: ${path} ${problem}`),
@@ -1231,8 +1259,40 @@ const zoneOf = (message: string): string => {
 	}
 };
 
-/** When usage comes back: the time the provider's message names, else DEFAULT_RESET from now. */
+/** One letter of a reset length, d, h, m or s, in milliseconds. */
+const unitMs = (unit: string): number => {
+	switch (unit.toLowerCase()) {
+		case "d": return 86_400_000;
+		case "h": return 3_600_000;
+		case "m": return 60_000;
+		default: return 1000;
+	}
+};
+
+/**
+ * The length a message says usage comes back in, "resets in 1d 4h" or "resets in 16h 9m", in
+ * milliseconds: days, hours, minutes and seconds in any combination. Undefined when it names none.
+ */
+const resetLengthOf = (message: string): number | undefined => {
+	const named = /resets?\s+in\s+((?:\d+\s*[dhms]\b\s*)+)/i.exec(message)?.[1];
+
+	if (!named) {return undefined;}
+
+	let total = 0;
+
+	for (const part of named.matchAll(/(\d+)\s*([dhms])\b/gi)) {
+		total += Number(part[1]) * unitMs(part[2]);
+	}
+
+	return total;
+};
+
+/** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
 const resetAfter = (message: string, now: number): number => {
+	const length = resetLengthOf(message);
+
+	if (length !== undefined) {return now + length;}
+
 	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
 
 	if (!clock) {return now + DEFAULT_RESET;}
@@ -2079,9 +2139,9 @@ const claimOf = (state: unknown): Claim | undefined => {
 };
 
 const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
-	const usedUpMessage = (entries: Chain, marks: Marks): string =>
-		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats))]
-			.map((account) => `${account} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
+	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks): string =>
+		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats.map((account) => limitKeyOf(registry, account, entry.model))))]
+			.map((account) => `${limitLabel(account)} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
 			.join("; ")}`;
 
 	live.pi.registerVirtualModel<RouterState>({
@@ -2142,7 +2202,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other
 			// failure does; the mark still carries this session's claim, so no other session has taken it since.
 			const hasUsage = (at: SeatRef): boolean => {
-				const account = accountAt(entries, at);
+				const account = limitAt(ctx.modelRegistry, entries, at);
 				const ownRetry = request.reason === "retry" && claim?.account === account && marks[account]?.triedAt === claim.triedAt;
 
 				return isAvailable(marks, account, now) || ownRetry;
@@ -2153,7 +2213,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// mark on the same account takes precedence, so its retry probe is not held back by the
 			// planned one. When nothing else can take the request the planned account is used below,
 			// rather than failing. Staying inside a running turn is the one exception, below.
-			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, accountAt(entries, at), now);
+			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 
 			/** Whether a seat may take this request without leaning on a planned mark. */
 			const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
@@ -2196,7 +2256,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// stays where it is. Within the entry climbed to, the seat is the session's turn, as for
 			// a fresh entry.
 			const mayClimb = (at: SeatRef): boolean =>
-				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, accountAt(entries, at), now) && !plannedBlocked(at);
+				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at);
 
 			let chosen: SeatRef | undefined;
 			let climbFrom: SeatRef | undefined;
@@ -2236,7 +2296,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 				chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
 			}
 
-			if (chosen === undefined) {throw new Error(usedUpMessage(entries, marks));}
+			if (chosen === undefined) {throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks));}
 
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
@@ -2300,7 +2360,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 							serviceTier,
 						};
 
-						const leftAccount = accountAt(entries, left);
+						const leftAccount = limitAt(ctx.modelRegistry, entries, left);
 
 						if (usageLimit && marks[leftAccount]) {details.resetsAt = marks[leftAccount].resetsAt;}
 
@@ -2311,7 +2371,8 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 			// A due account is claimed before the request goes out, so the sessions that read the file next skip
 			// it for RETRY_AFTER.
-			const claimed = isDue(marks, account, now) ? claimRetry(account, now, ctx.mode) : undefined;
+			const limitKey = limitAt(ctx.modelRegistry, entries, chosen);
+			const claimed = isDue(marks, limitKey, now) ? claimRetry(limitKey, now, ctx.mode) : undefined;
 
 			if (claimed !== undefined) {
 				logRoutingEvent({
@@ -2369,7 +2430,7 @@ const fallFromError = (
 
 	const fresh = entries.some((item, entry) =>
 		item.seats.some(
-			(account, index) => isAvailable(marks, account, now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
+			(account, index) => isAvailable(marks, limitKeyOf(ctx.modelRegistry, account, item.model), now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
 		),
 	);
 
@@ -2750,14 +2811,14 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	if (!seat) {return;}
 
 	try {
-		const cleared = clearMark(accountAt(entries, seat), ctx.mode);
+		const cleared = clearMark(limitAt(ctx.modelRegistry, entries, seat), ctx.mode);
 
 		if (cleared) {
 			const answeredSeat = routingSeatOf(entries, seat);
 			logRoutingEvent({ event: "mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
 		}
 	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${accountAt(entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+		reportOnce(`chains: cannot clear the mark on ${limitAt(ctx.modelRegistry, entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
 	}
 };
 
@@ -2884,6 +2945,7 @@ const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel
  * using the planned account and neither compacts nor moves.
  */
 const plannedDestination = (
+	registry: ModelLookup,
 	entries: Chain,
 	seat: SeatRef,
 	marks: Marks,
@@ -2892,7 +2954,7 @@ const plannedDestination = (
 	now: number,
 ): SeatRef | undefined => {
 	const mayTake = (at: SeatRef): boolean => {
-		const account = accountAt(entries, at);
+		const account = limitAt(registry, entries, at);
 
 		if (!isAvailable(marks, account, now)) {return false;}
 
@@ -2959,6 +3021,7 @@ const peekSeatTurn = (mode: ExtensionMode | undefined): number => readTurn(readA
  * the request, as when the router would throw its used-up error.
  */
 const nextChainAccount = (
+	registry: ModelLookup,
 	entries: Chain,
 	marks: Marks,
 	planned: PlannedMarks,
@@ -2968,9 +3031,9 @@ const nextChainAccount = (
 ): string | undefined => {
 	const now = Date.now();
 
-	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, accountAt(entries, at), now);
+	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
 
-	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, accountAt(entries, at), now);
+	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(registry, entries, at), now);
 
 	const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
 
@@ -3042,7 +3105,7 @@ const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, sele
 			const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
 			const previous = answered ? seatRefOf(entries, answered) : undefined;
 
-			account = nextChainAccount(entries, marksOf(file), plannedMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
+			account = nextChainAccount(ctx.modelRegistry, entries, marksOf(file), plannedMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
 		}
 	} else if (model) {
 		account = handPickedAccountOf(model);
@@ -3101,7 +3164,7 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	const now = Date.now();
 	const file = readAccountsFile(ctx.mode);
 	const planned = plannedMarksOf(file);
-	const account = accountAt(entries, seat);
+	const account = limitAt(ctx.modelRegistry, entries, seat);
 	const mark = planned[account];
 
 	if (!mark || mark.resetsAt <= now) {return undefined;}
@@ -3113,7 +3176,7 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
 	const turn = sessionSeatTurnOf(ctx, model.id) ?? readTurn(file.seatTurns) ?? 0;
-	const destination = plannedDestination(entries, seat, marks, planned, turn, now);
+	const destination = plannedDestination(ctx.modelRegistry, entries, seat, marks, planned, turn, now);
 
 	if (!destination) {return undefined;}
 
@@ -3420,7 +3483,8 @@ const scheduleResumeTimer = (
 	let earliest: { account: string; resetsAt: number; seat: RoutingSeat } | undefined;
 
 	for (const [entry, item] of entries.entries()) {
-		for (const [seat, account] of item.seats.entries()) {
+		for (const [seat, seatAccount] of item.seats.entries()) {
+			const account = limitKeyOf(ctx.modelRegistry, seatAccount, item.model);
 			const resetsAt = marks[account]?.resetsAt ?? (missingMark === "due now" ? now : undefined);
 
 			if (resetsAt !== undefined && (earliest === undefined || resetsAt < earliest.resetsAt)) {
@@ -3732,7 +3796,7 @@ const onBeforeSettle = (
 
 	if (!isUsageLimit(last.errorMessage)) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
 
-	const account = accountAt(entries, seat);
+	const account = limitAt(ctx.modelRegistry, entries, seat);
 	const mark = resetAfter(last.errorMessage, Date.now());
 
 	try {
@@ -3751,7 +3815,7 @@ const onBeforeSettle = (
 	const resetsAt = new Date(mark).toISOString();
 
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${account} is used up until ${resetsAt}; continuing on chain/${model.id}, on the next seat or the next entry`);
+		console.error(`chains: ${limitLabel(account)} is used up until ${resetsAt}; continuing on chain/${model.id}, on the next seat or the next entry`);
 	}
 
 	return {
@@ -3759,7 +3823,7 @@ const onBeforeSettle = (
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${model.id}: the account ${account} is used up until ${resetsAt}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				content: `chain/${model.id}: ${account.endsWith(FREE_LIMIT_SUFFIX) ? "" : "the account "}${limitLabel(account)} is used up until ${resetsAt}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
 				display: true,
 			},
 		],

@@ -453,12 +453,18 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"opencode-go": [
 			model("flash"),
 			model("deepseek-v4.1-flash"),
+			model("muse-ember-1.1"),
+			model("subq-savant-1.4-free"),
 			model("muse-spark-1.3-contributor", { xhigh: "xhigh", max: null }),
 		],
 		// A second OpenCode Go login under another name, its models speaking the Anthropic API:
 		// recognised by its base URL, never by its name, and read through the usage service,
 		// never through Claude's headers.
 		"opencode-go-b": [model("flash")],
+		// An OpenCode Go login whose name does not start with "opencode-go", and a login that does
+		// but points at a dead address: the base URL decides which one has two limits.
+		"zen-b": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
+		"opencode-go-decoy": [model("subq-savant-1.4-free")],
 		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
 		antigravity: [model("pro")],
 	};
@@ -474,6 +480,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 	const baseUrlFor: Record<string, string> = {
 		"opencode-go": "https://opencode.ai/inference/go/openai/v1",
 		"opencode-go-b": "https://opencode.ai/inference/go/anthropic",
+		"zen-b": "https://opencode.ai/inference/go/openai/v1",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
