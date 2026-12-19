@@ -1231,8 +1231,40 @@ const zoneOf = (message: string): string => {
 	}
 };
 
-/** When usage comes back: the time the provider's message names, else DEFAULT_RESET from now. */
+/** One letter of a reset length, d, h, m or s, in milliseconds. */
+const unitMs = (unit: string): number => {
+	switch (unit.toLowerCase()) {
+		case "d": return 86_400_000;
+		case "h": return 3_600_000;
+		case "m": return 60_000;
+		default: return 1000;
+	}
+};
+
+/**
+ * The length a message says usage comes back in, "resets in 1d 4h" or "resets in 16h 9m", in
+ * milliseconds: days, hours, minutes and seconds in any combination. Undefined when it names none.
+ */
+const resetLengthOf = (message: string): number | undefined => {
+	const named = /resets?\s+in\s+((?:\d+\s*[dhms]\b\s*)+)/i.exec(message)?.[1];
+
+	if (!named) {return undefined;}
+
+	let total = 0;
+
+	for (const part of named.matchAll(/(\d+)\s*([dhms])\b/gi)) {
+		total += Number(part[1]) * unitMs(part[2]);
+	}
+
+	return total;
+};
+
+/** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
 const resetAfter = (message: string, now: number): number => {
+	const length = resetLengthOf(message);
+
+	if (length !== undefined) {return now + length;}
+
 	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
 
 	if (!clock) {return now + DEFAULT_RESET;}

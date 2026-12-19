@@ -1828,6 +1828,27 @@ test("a usage-limit message that names no reset time marks the account for 20 mi
 	assertReset(run.accounts[limit.account], { kind: "minutes", minutes: 20 });
 });
 
+const relativeResets: Array<[string, number]> = [
+	["OpenCode Go usage limit reached (weekly, resets in 1d 4h) Upgrade or wait.", 28 * 60],
+	["OpenCode Go usage limit reached (monthly, resets in 16h 9m) Upgrade or wait.", 16 * 60 + 9],
+	["OpenCode Go usage limit reached (rolling, resets in 45m)", 45],
+	["OpenCode Go usage limit reached (rolling, resets in 30s)", 0.5],
+];
+
+for (const [message, minutes] of relativeResets) {
+	test(`a usage-limit message saying "${message}" marks the account used up for that length (pi-chains-okq.12.1)`, () => {
+		const limit = limitFor("opencode-go GoUsageLimitError");
+
+		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+			chainsFile: JSON.stringify({ work: chainFor(limit) }),
+			failures: { [`${limit.account}/${limit.model}`]: message },
+		});
+
+		const away = (Date.parse(run.accounts[limit.account]) - Date.now()) / 60_000;
+		assert.ok(Math.abs(away - minutes) < 2, `the mark is ${away.toFixed(2)} minutes away, not about ${minutes}`);
+	});
+}
+
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
 	const limit = limitFor("codex-a");
 
