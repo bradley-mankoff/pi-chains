@@ -2535,6 +2535,94 @@ test("a Chain with one entry that fails with a non-usage error stops after pi's 
 	assert.deepEqual(run.accounts, {});
 });
 
+test("a signed-out seat whose Chain's other seats carry planned blocks fails once and ends the turn with one line saying why each seat is unavailable", () => {
+	const resetsAt = inAnHour();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				seatsEntry("terra", SEATS),
+			],
+		}),
+		plannedAccounts: Object.fromEntries(SEATS.map((seat) => [seat, { resetsAt, utilization: 97 }])),
+		failures: { "claude-bridge/opus": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["claude-bridge", "opus", "high"]]);
+	assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0);
+	const lines = run.stderr.split("\n").filter((text) => text.includes("is unavailable right now"));
+	assert.equal(lines.length, 1, run.stderr);
+	const line = lines[0];
+	assert.match(line, /every model of the Chain is unavailable right now/);
+	assert.match(line, /codex-a .*near its five-hour limit/);
+	assert.match(line, /codex-b .*near its five-hour limit/);
+	assert.match(line, /claude-bridge failed with: OAuth session expired/);
+});
+
+test("a second prompt whose only untried seat is cooling from the first makes one failed request and ends with the plain line, not a retry of the seat that failed", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({ work: chains.work }),
+		failures: {
+			"test/alpha": "OAuth session expired",
+			"test/beta": { message: "OAuth session expired", after: 1 },
+		},
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+		["test", "beta", "max"],
+	]);
+	const lines = run.stderr.split("\n").filter((text) => text.includes("is unavailable right now"));
+	assert.equal(lines.length, 1, run.stderr);
+	assert.match(lines[0], /test failed recently and is skipped until about \d\d:\d\d UTC/);
+	assert.match(lines[0], /test failed with: OAuth session expired/);
+});
+
+test("a failure that is not a usage limit continues once on the untried seat the router would take, and the notice names that seat", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chains.work }),
+		failures: { "test/alpha": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	const notices = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].content ?? "", /continues on test\/beta/);
+	assert.doesNotMatch(notices[0].content ?? "", /next seat or entry/);
+});
+
+test("a failure that is not a usage limit continues on the seat of a two-seat entry the session's turn gives, and the notice names that seat", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				seatsEntry("terra", SEATS),
+			],
+		}),
+		seatTurns: 1,
+		failures: { "claude-bridge/opus": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["codex-b", "terra", "high"],
+	]);
+	const notices = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].content ?? "", /continues on codex-b\/terra/);
+});
+
 test("a Claude rate-limit warning moves the session to the fallback, and marks no account", () => {
 	const limit = limitFor("claude-bridge");
 
