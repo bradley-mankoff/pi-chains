@@ -1828,6 +1828,199 @@ test("a usage-limit message that names no reset time marks the account for 20 mi
 	assertReset(run.accounts[limit.account], { kind: "minutes", minutes: 20 });
 });
 
+const relativeResets: Array<[string, number]> = [
+	["OpenCode Go usage limit reached (weekly, resets in 1d 4h) Upgrade or wait.", 28 * 60],
+	["OpenCode Go usage limit reached (monthly, resets in 16h 9m) Upgrade or wait.", 16 * 60 + 9],
+	["OpenCode Go usage limit reached (rolling, resets in 45m)", 45],
+	["OpenCode Go usage limit reached (rolling, resets in 30s)", 0.5],
+];
+
+for (const [message, minutes] of relativeResets) {
+	test(`a usage-limit message saying "${message}" marks the account used up for that length (pi-chains-okq.12.1)`, () => {
+		const limit = limitFor("opencode-go GoUsageLimitError");
+
+		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+			chainsFile: JSON.stringify({ work: chainFor(limit) }),
+			failures: { [`${limit.account}/${limit.model}`]: message },
+		});
+
+		const away = (Date.parse(run.accounts[limit.account]) - Date.now()) / 60_000;
+		assert.ok(Math.abs(away - minutes) < 2, `the mark is ${away.toFixed(2)} minutes away, not about ${minutes}`);
+	});
+}
+
+/** The Antigravity bridge's exact refusal when Gemini's weekly quota runs out (its src/quota-notice.ts), and the length it names in milliseconds. */
+const ANTIGRAVITY_QUOTA_REFUSAL = "agy rate limit (ResourceExhausted): Antigravity quota exhausted; resets in 153h38m14s";
+const ANTIGRAVITY_QUOTA_LENGTH_MS = ((153 * 60 + 38) * 60 + 14) * 1000;
+
+const antigravityChain = (model: string) => [
+	{ model: `antigravity/${model}`, thinking: "high" },
+	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+];
+
+test("the Antigravity bridge's quota refusal marks the login used up until the reset it names, and the same request is answered by Muse Ember (pi-chains-okq.13.1)", () => {
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		failures: { "antigravity/gemini-helium-xhigh": ANTIGRAVITY_QUOTA_REFUSAL },
+		// pi does not know this wording as non-retryable, so the test turns its own retry off and
+		// reads the one attempt the Chain falls from.
+		settings: { retry: { enabled: false } },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.match(run.stdout, /answered by muse-ember-1.1/);
+
+	const marked = Date.parse(run.accounts.antigravity ?? "");
+	assert.ok(Number.isFinite(marked), `the antigravity login carries no mark: ${JSON.stringify(run.accounts)}`);
+	assert.ok(
+		marked >= before + ANTIGRAVITY_QUOTA_LENGTH_MS && marked <= after + ANTIGRAVITY_QUOTA_LENGTH_MS,
+		`the mark is ${marked - Date.now()} ms away, not 153h38m14s (${ANTIGRAVITY_QUOTA_LENGTH_MS} ms)`,
+	);
+});
+
+test("after the Antigravity quota refusal, a Chain naming Gemini Helium at medium skips it too, since both models share the login's one limit (pi-chains-okq.13.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		settings: { retry: { enabled: false } },
+		failures: { "antigravity/gemini-helium-xhigh": ANTIGRAVITY_QUOTA_REFUSAL },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.ok(first.accounts.antigravity, `the antigravity login carries no mark: ${JSON.stringify(first.accounts)}`);
+
+		// The second message must not be able to fall back on the same refusal: the mark alone
+		// decides whether Gemini Helium at medium is tried.
+		rmSync(join(workspace.dir, "failures.json"), { force: true });
+		rewriteChainsFile(workspace, JSON.stringify({ work: antigravityChain("gemini-helium-medium") }));
+
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say goodbye"]);
+
+		assertReached(second, [["opencode-go", "muse-ember-1.1", "high"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a bare RESOURCE_EXHAUSTED (code 429) from the Antigravity login stays an ordinary failure and marks nothing used up (pi-chains-okq.13.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		failures: { "antigravity/gemini-helium-xhigh": "RESOURCE_EXHAUSTED (code 429)" },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	// pi retries the ordinary failure on the same model, then the session moves to the next entry.
+	assertReached(run, [
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.match(run.stdout, /answered by muse-ember-1.1/);
+	assert.deepEqual(run.accounts, {});
+});
+
+const OPENCODE_GO_CHAIN = [
+	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+	{ model: "opencode-go/deepseek-v4.1-flash", thinking: "high" },
+	{ model: "opencode-go/subq-savant-1.4-free", thinking: "high" },
+];
+
+test("a GoUsageLimitError on OpenCode Go's paid models falls to its free model, which answers (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		failures: { "opencode-go/muse-ember-1.1": "GoUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["opencode-go", "muse-ember-1.1", "high"],
+		["opencode-go", "subq-savant-1.4-free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["opencode-go"]);
+});
+
+test("a FreeUsageLimitError holds back the free models, and with the paid ones held back too the Chain stops as used up (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		accounts: { "opencode-go": inAnHour() },
+		failures: { "opencode-go/subq-savant-1.4-free": "FreeUsageLimitError" },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+	assert.notEqual(run.status, 0);
+	assert.deepEqual(Object.keys(run.accounts).sort(), ["opencode-go", "opencode-go:free"]);
+	assert.match(run.stderr, /chain\/work is used up/);
+});
+
+test("a paid-limit mark leaves OpenCode Go's free models available on a new message (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		accounts: { "opencode-go": inAnHour() },
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+});
+
+test("a free-limit mark leaves OpenCode Go's paid models available on a new message (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [...OPENCODE_GO_CHAIN].reverse() }),
+		accounts: { "opencode-go:free": inAnHour() },
+	});
+
+	assertReached(run, [["opencode-go", "deepseek-v4.1-flash", "high"]]);
+});
+
+test("a planned mark from the paid limit's meter holds back only OpenCode Go's paid models (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: OPENCODE_GO_CHAIN }),
+		plannedAccounts: { "opencode-go": { resetsAt: inAnHour(), utilization: 100 } },
+	});
+
+	assertReached(run, [["opencode-go", "subq-savant-1.4-free", "high"]]);
+});
+
+test("an OpenCode Go login under another name still keeps its free models when its paid limit runs out (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "zen-b/muse-ember-1.1", thinking: "high" },
+				{ model: "zen-b/subq-savant-1.4-free", thinking: "high" },
+			],
+		}),
+		failures: { "zen-b/muse-ember-1.1": "GoUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["zen-b", "muse-ember-1.1", "high"],
+		["zen-b", "subq-savant-1.4-free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["zen-b"]);
+});
+
+test("a login named opencode-go-* that is not on OpenCode Go's base URL keeps one limit for all its models (pi-chains-okq.12.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "opencode-go-decoy/subq-savant-1.4-free", thinking: "high" }] }),
+		failures: { "opencode-go-decoy/subq-savant-1.4-free": "FreeUsageLimitError" },
+		expectFailure: true,
+	});
+
+	assert.deepEqual(Object.keys(run.accounts), ["opencode-go-decoy"]);
+});
+
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
 	const limit = limitFor("codex-a");
 
