@@ -1768,7 +1768,7 @@ test("a malformed role is reported with the cause it has: not a list, or an entr
 	}
 });
 
-test("a Chain entry naming a model this Mac does not have is reported, and no request is sent", () => {
+test("a Chain whose only entry names a model this Mac does not have still fails with that message, and no request is sent", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: [{ model: "test/nope", thinking: "high" }] }),
 		expectFailure: true,
@@ -1776,6 +1776,34 @@ test("a Chain entry naming a model this Mac does not have is reported, and no re
 
 	assert.deepEqual(run.requests, []);
 	assert.match(run.stderr, /chains: .*chains\.json gives "work" the model test\/nope, which this Mac does not have/);
+});
+
+test("a Chain whose first entry names a model this Mac lacks answers on the next entry, warns once over two requests, and marks no account used up", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+	});
+
+	assertReached(run, [
+		["test", "alpha", "max"],
+		["test", "alpha", "max"],
+	]);
+	const warnings = run.stderr.split("\n").filter((line) => line.includes("which this Mac does not have"));
+	assert.equal(warnings.length, 1, run.stderr);
+	assert.match(warnings[0], /chains: .*chains\.json gives "work" the model test\/nope, which this Mac does not have/);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("a seat group skips a seat whose provider exists but has no model of that id, as it skips a seat whose provider is missing", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", ["ghost", "claude-bridge", "codex-a"])] }),
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
 });
 
 test("a session that loads the extension from its agent folder's extensions/ folder, as an AI node of a Run does, runs on chain/work", () => {
@@ -2878,6 +2906,28 @@ test("a failure that is not a usage limit continues once on the untried seat the
 	assert.doesNotMatch(notices[0].content ?? "", /next seat or entry/);
 });
 
+test("a fall after a non-usage error never chooses a seat whose model this Mac lacks", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	const notices = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].content ?? "", /continues on test\/beta/);
+});
+
 test("a failure that is not a usage limit continues on the seat of a two-seat entry the session's turn gives, and the notice names that seat", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({
@@ -2977,6 +3027,59 @@ test("a Chains file reordered between two prompts of one session sends the secon
 			["test", "alpha", "high"],
 			["test", "beta", "max"],
 		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after the Chains file changes, a missing-model warning shows again at the next read, and a fixed entry is taken up with no restart", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/nope", thinking: "high" },
+								{ model: "test/beta", thinking: "max" },
+							],
+						}),
+					),
+			},
+			{
+				prompt: "say again",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/alpha", thinking: "high" },
+								{ model: "test/beta", thinking: "max" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "max"],
+			["test", "beta", "max"],
+			["test", "alpha", "high"],
+		]);
+		const warnings = run.stderr.split("\n").filter((line) => line.includes("which this Mac does not have"));
+		assert.equal(warnings.length, 2, run.stderr);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -5922,6 +6025,27 @@ test("a fresh pane on a Chain role shows, before its first request, the account 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane's next-account preview never names a seat whose model this Mac lacks", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "antigravity/gemini-helium", thinking: "high" },
+				{ model: "codex-a/terra", thinking: "max" },
+			],
+		}),
+		recordStatus: true,
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
 		assert.deepEqual(run.requests, []);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
