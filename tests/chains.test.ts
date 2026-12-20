@@ -4715,6 +4715,31 @@ test("a planned move leaves one note naming the account, its 5-hour reading and 
 	}
 });
 
+test("a planned move with no seat free of a planned mark leaves no planned-move note or log line", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", SEATS)] }),
+		// Only codex-a's first answer reports 95 percent, so its planned mark stands from that
+		// reading alone; codex-b already carries one before the session starts. Neither seat
+		// is free of a planned mark, so there is nowhere for a planned move to go.
+		headers: { "codex-a/terra": [codexWindow("primary", 95, 300, plannedResetSeconds())] },
+		plannedAccounts: { "codex-b": { resetsAt: inAnHour(), utilization: 97 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0);
+		assert.equal(run.session.filter((entry) => entry.type === "custom_message").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "planned_move").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("when the planned mark is cleared between the settled turn and the person's next message, the session stays on that account and leaves no planned-move note or log line", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,

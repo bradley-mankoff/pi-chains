@@ -3086,7 +3086,9 @@ const plannedDestination = (
 	// The router's own choice for a new message, with the answering seat as the seat it climbs from
 	// and cooling folded into the seat test, so the destination cannot drift from the route. The
 	// answering seat itself is never the destination: a planned move leaves it, so a choice that
-	// lands back on it means no other seat may take the move.
+	// lands back on it means no other seat may take the move. A planned move also never lands on a
+	// seat that already carries a planned mark, so the choice's usage-only fallback tiers do not
+	// count here: only a seat that passes mayTake is a destination.
 	const { chosen } = chooseSeat({
 		entries,
 		reason: "user",
@@ -3098,7 +3100,7 @@ const plannedDestination = (
 		seatToStart: (entry) => startingSeatOf(entries, entry, turn),
 	});
 
-	return chosen && (chosen.entry !== seat.entry || chosen.seat !== seat.seat) ? chosen : undefined;
+	return chosen && mayTake(chosen) && (chosen.entry !== seat.entry || chosen.seat !== seat.seat) ? chosen : undefined;
 };
 
 /**
