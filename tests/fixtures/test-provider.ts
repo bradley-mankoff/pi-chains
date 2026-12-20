@@ -201,15 +201,18 @@ const attempts = new Map<string, number>();
  */
 const realFetch = globalThis.fetch;
 
-/** The usage service's answer from CHAINS_TEST_OPENCODE_GO_USAGE, or 404 as it gives a key it does not cover. */
-const usageResponse = (): Response => {
-	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE;
+/**
+ * A faked service's JSON answer: the file a test names in `envName`, or 404 as a service gives a key
+ * it does not cover or a check the extension cannot read.
+ */
+const standInResponse = (envName: string): Response => {
+	const path = process.env[envName];
 
 	if (path) {
 		try {
 			return new Response(readFileSync(path, "utf8"), { status: 200, headers: { "content-type": "application/json" } });
 		} catch {
-			// An unreadable usage file answers as the service does for a key it does not cover.
+			// An unreadable file answers as a failed service call does.
 		}
 	}
 
@@ -234,9 +237,9 @@ const delayedUsageResponse = (delayMs: number, init: unknown, respond: () => Res
 	});
 };
 
-/** Append one line to the file a test names for the usage-service requests, when it names one. */
-const logUsageRequest = (): void => {
-	const path = process.env.CHAINS_TEST_OPENCODE_GO_USAGE_LOG;
+/** Append one line to the file a test names in `envName` for a faked service's requests, when it names one. */
+const logRequest = (envName: string): void => {
+	const path = process.env[envName];
 
 	if (path) {appendFileSync(path, "{}\n");}
 };
@@ -244,11 +247,17 @@ const logUsageRequest = (): void => {
 globalThis.fetch = (input: unknown, init?: unknown) => {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
 
+	if (url.includes("tokenharbor.ai") && url.includes("/api/cli/free-tier")) {
+		logRequest("CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE_LOG");
+
+		return Promise.resolve(standInResponse("CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE"));
+	}
+
 	if (!url.includes("opencode.ai") || !url.includes("/inference/go/v1/usage")) {
 		return realFetch(input as never, init as never);
 	}
 
-	logUsageRequest();
+	logRequest("CHAINS_TEST_OPENCODE_GO_USAGE_LOG");
 
 	if (process.env.CHAINS_TEST_OPENCODE_GO_USAGE_HANG === "1") {
 		return delayedUsageResponse(8000, init, () => new Response("{}", { status: 503 }));
@@ -256,9 +265,9 @@ globalThis.fetch = (input: unknown, init?: unknown) => {
 
 	const delayMs = Number(process.env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS ?? 0) || 0;
 
-	if (delayMs > 0) {return delayedUsageResponse(delayMs, init, usageResponse);}
+	if (delayMs > 0) {return delayedUsageResponse(delayMs, init, () => standInResponse("CHAINS_TEST_OPENCODE_GO_USAGE"));}
 
-	return Promise.resolve(usageResponse());
+	return Promise.resolve(standInResponse("CHAINS_TEST_OPENCODE_GO_USAGE"));
 };
 
 const model = (id: string, thinkingLevelMap: Record<string, string | null> = { max: "max" }) => ({
@@ -459,6 +468,12 @@ export default function testProvider(pi: ExtensionAPI): void {
 			model("subq-savant-1.4-free"),
 			model("muse-spark-1.3-contributor", { xhigh: "xhigh", max: null }),
 		],
+		// Token Harbor's Agent Pass: its Pass models and its separate free allowance for models
+		// whose id ends in ":free", plus a second login under another name on the same URL and a
+		// login named after it that is not on the URL, so the base URL decides which one it is.
+		tokenharbor: [model("muse-ember-1.1"), model("deepseek-v4.1-flash"), model("subq-savant-1.4:free")],
+		"harbor-b": [model("muse-ember-1.1")],
+		"tokenharbor-decoy": [model("muse-ember-1.1"), model("subq-savant-1.4:free")],
 		// A second OpenCode Go login under another name, its models speaking the Anthropic API:
 		// recognised by its base URL, never by its name, and read through the usage service,
 		// never through Claude's headers.
@@ -478,12 +493,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		anthropic: "anthropic-messages",
 		"opencode-go-b": "anthropic-messages",
 	};
-	// OpenCode Go logins point at its inference service, under the paths its models use there;
-	// every other provider here points at a dead local address.
+	// OpenCode Go and Token Harbor logins point at their services' URLs, under the paths their
+	// models use there; every other provider here points at a dead local address.
 	const baseUrlFor: Record<string, string> = {
 		"opencode-go": "https://opencode.ai/inference/go/openai/v1",
 		"opencode-go-b": "https://opencode.ai/inference/go/anthropic",
 		"zen-b": "https://opencode.ai/inference/go/openai/v1",
+		tokenharbor: "https://tokenharbor.ai/v1",
+		"harbor-b": "https://tokenharbor.ai/v1",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {

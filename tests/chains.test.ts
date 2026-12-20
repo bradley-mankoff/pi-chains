@@ -290,6 +290,8 @@ type Options = {
 	openCodeGoUsageDelayMs?: number;
 	/** The contents of usage-bar's snapshot file, written under the state folder as bars/usage-bar.json, for a test that gives pi-chains a usage-bar reading. */
 	usageBar?: JsonValue;
+	/** The payload Token Harbor's allowance check returns, written for the test provider to answer with: plan_exhausted, exhausted, reset_at. */
+	tokenHarborAllowance?: JsonValue;
 	/** Record every footer status the session publishes, through the recording interface stub. */
 	recordStatus?: boolean;
 	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
@@ -338,6 +340,8 @@ type Workspace = {
 	openCodeGoUsageDelayMs?: number;
 	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
 	openCodeGoUsageLog: string;
+	/** The file each request to Token Harbor's allowance check is logged to, one line each, so a test can count them. */
+	tokenHarborAllowanceLog: string;
 	/** The model the /pickmodel command picks, when a test sets one. */
 	pickModel?: string;
 	/** The thinking level the /pickthinking command picks, when a test sets one. */
@@ -443,6 +447,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const workspace: Workspace = {
 		dir, home, agentDir, chainsFile, stateHome, runs: 0,
 		openCodeGoUsageLog: join(dir, "opencode-go-usage-requests.jsonl"),
+		tokenHarborAllowanceLog: join(dir, "token-harbor-allowance-requests.jsonl"),
 		probeClearsAccount: options.probeClearsAccount,
 		probeAgesAccount: options.probeAgesAccount,
 		failureClearsAccount: options.failureClearsAccount,
@@ -489,6 +494,10 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	if (options.openCodeGoUsage !== undefined) {
 		workspace.openCodeGoUsage = join(dir, "opencode-go-usage.json");
 		writeFileSync(workspace.openCodeGoUsage, JSON.stringify(options.openCodeGoUsage));
+	}
+
+	if (options.tokenHarborAllowance !== undefined) {
+		writeFileSync(join(dir, "token-harbor-allowance.json"), JSON.stringify(options.tokenHarborAllowance));
 	}
 
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
@@ -594,6 +603,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	else {delete env.CHAINS_TEST_OPENCODE_GO_USAGE_DELAY_MS;}
 
 	env.CHAINS_TEST_OPENCODE_GO_USAGE_LOG = workspace.openCodeGoUsageLog;
+
+	env.CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE = join(workspace.dir, "token-harbor-allowance.json");
+	env.CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE_LOG = workspace.tokenHarborAllowanceLog;
 
 	if (workspace.pickModel !== undefined) {env.CHAINS_TEST_PICK_MODEL = workspace.pickModel;}
 	else {delete env.CHAINS_TEST_PICK_MODEL;}
@@ -2019,6 +2031,216 @@ test("a login named opencode-go-* that is not on OpenCode Go's base URL keeps on
 	});
 
 	assert.deepEqual(Object.keys(run.accounts), ["opencode-go-decoy"]);
+});
+
+/** The refusal Token Harbor sent on 2026-12-20 when the Pass's weekly allowance was spent: it names no "usage limit" wording pi-chains could rely on. */
+const TOKEN_HARBOR_PASS_REFUSAL =
+	`402: {"message":"Your Pass allowance for this period is used up, and your account is set not to spend wallet balance beyond it. Turn on "Keep working after my pass allowance runs out" to continue at."}`;
+
+/** A future reset time for Token Harbor's two allowances, three days out. */
+const tokenHarborResetAt = (): string => new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+/**
+ * Token Harbor's free allowance check, as GET https://tokenharbor.ai/api/cli/free-tier answers it:
+ * the Pass's percent used, whether each allowance is spent, and when both reset. A field the
+ * caller names replaces the default; the defaults read both allowances as having room.
+ */
+const tokenHarborAllowance = (fields: { plan_exhausted?: boolean; exhausted?: boolean; reset_at?: string }) => ({
+	plan_used_pct: 0,
+	plan_exhausted: false,
+	exhausted: false,
+	reset_at: tokenHarborResetAt(),
+	...fields,
+});
+
+test("a failed request on Token Harbor whose allowance check says the Pass is spent marks the login until reset_at and the request is answered on the next seat (pi-chains-okq.14.1)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("muse-ember-1.1", ["tokenharbor", "opencode-go"])] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true, reset_at: resetAt }),
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["tokenharbor", "muse-ember-1.1", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.equal(run.accounts.tokenharbor, resetAt);
+	assert.equal(run.accounts["tokenharbor:free"], undefined);
+});
+
+test("a spent free allowance holds back only Token Harbor's :free models, and a Pass model on the same login is still taken (pi-chains-okq.14.1)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/subq-savant-1.4:free", thinking: "high" },
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/subq-savant-1.4:free": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ exhausted: true, plan_exhausted: false, reset_at: resetAt }),
+	});
+
+	assertReached(run, [
+		["tokenharbor", "subq-savant-1.4:free", "high"],
+		["tokenharbor", "muse-ember-1.1", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["tokenharbor:free"]);
+	assert.equal(run.accounts["tokenharbor:free"], resetAt);
+});
+
+test("a spent Pass allowance holds back only Token Harbor's Pass models, and a :free model on the same login is still taken (pi-chains-okq.14.1)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "tokenharbor/subq-savant-1.4:free", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true, exhausted: false, reset_at: resetAt }),
+	});
+
+	assertReached(run, [
+		["tokenharbor", "muse-ember-1.1", "high"],
+		["tokenharbor", "subq-savant-1.4:free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["tokenharbor"]);
+	assert.equal(run.accounts.tokenharbor, resetAt);
+});
+
+test("a failed Token Harbor request while the allowance check says neither allowance is spent is an ordinary failure, marking nothing (pi-chains-okq.14.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.accounts, {});
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed Token Harbor request whose allowance check cannot be read is an ordinary failure, marking nothing (pi-chains-okq.14.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.accounts, {});
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Token Harbor login's resume timer sends no allowance check when its request answers (pi-chains-okq.14.1)", async () => {
+	const resetAt = new Date(Date.now() + 4000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "tokenharbor/muse-ember-1.1", thinking: "high" }] }),
+		failures: { "tokenharbor/muse-ember-1.1": { message: TOKEN_HARBOR_PASS_REFUSAL, times: 1 } },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true, reset_at: resetAt }),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitForSettled: 2, timeoutMs: 20_000 }]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["tokenharbor", "muse-ember-1.1", "high"],
+		]);
+		// Only the failed request read the check; the timer's request answered, so it read none.
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a login named tokenharbor-* that is not on Token Harbor's base URL reads no allowance and keeps one limit for all its models (pi-chains-okq.14.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor-decoy/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor-decoy/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor-decoy", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.accounts, {});
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Token Harbor login under another name is known by its base URL and waits out its Pass (pi-chains-okq.14.1)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "harbor-b/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "harbor-b/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true, reset_at: resetAt }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["harbor-b", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.equal(run.accounts["harbor-b"], resetAt);
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
@@ -5956,6 +6178,9 @@ const usageBarSnapshot = (sections: Array<ReturnType<typeof usageBarSection>>, g
 /** How many requests the extension sent OpenCode Go's usage service, as the test provider logged them. */
 const usageRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.openCodeGoUsageLog).length;
 
+/** How many requests the extension sent Token Harbor's allowance check, as the test provider logged them. */
+const tokenHarborAllowanceRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.tokenHarborAllowanceLog).length;
+
 const inTwoHoursIso = (): string => new Date(Date.now() + 2 * HOUR_MS).toISOString();
 const inThreeHoursIso = (): string => new Date(Date.now() + 3 * HOUR_MS).toISOString();
 
@@ -6177,6 +6402,36 @@ test("an Antigravity login that usage-bar's file does not cover shows its usage 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), "\u001b[90mantigravity 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked Token Harbor model maps to its login, and the footer shows usage-bar's weekly reading for it (pi-chains-okq.14.1)", async () => {
+	const resetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		recordStatus: true,
+		usageBar: usageBarSnapshot([
+			usageBarSection("tokenharbor", ["tokenharbor"], [usageBarWeekly(0.42, resetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mtokenharbor wk 42% \u00b7 resets ${resetsWeekdayHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked Token Harbor model with no usage-bar section shows usage unknown in gray, and the footer sends no allowance check (pi-chains-okq.14.1)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mtokenharbor 5h usage unknown\u001b[0m");
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 0);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

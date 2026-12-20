@@ -58,14 +58,16 @@
  * keeps its turn on its branch, so a retry or a fallback inside it takes no new turn.
  *
  * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
- * its limit. The one exception is an OpenCode Go login, which has two limits: the paid Go limit
- * and the free-model limit, whose models' ids end in "-free". A free model's used-up mark
- * and retry are kept under "<account>:free", and the paid meter's planned marks never reach it,
- * so a paid-limit mark leaves the free models available and a free-limit mark leaves the paid
- * ones. When a request fails because the account has run out, this extension marks that
- * account used up in ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by
- * every pi session on the Mac, with the reset time the provider's message gives or twenty minutes
- * when it gives none (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
+ * its limit. The exceptions are OpenCode Go and Token Harbor logins, which each have two limits:
+ * OpenCode Go's paid Go limit and the free-model limit, whose models' ids end in "-free", and
+ * Token Harbor's Pass allowance and the free allowance for models whose ids end in ":free".
+ * A free model's used-up mark and retry are kept under "<account>:free", and the paid meter's
+ * planned marks never reach it, so a paid-limit mark leaves the free models available and a
+ * free-limit mark leaves the paid ones. When a request fails because the account has run out,
+ * this extension marks that account used up in
+ * ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by every pi session on the
+ * Mac, with the reset time the provider's message gives or twenty minutes when it gives none
+ * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
  * It then continues the session from agent_before_settle, so the next request goes to the next
  * seat or the next entry of the Chain. An expired mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
@@ -140,6 +142,19 @@
  * failed fetch, no rolling or weekly meter — changes nothing
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
  * exception is the footer status below, which says the account's usage is unknown.
+ *
+ * A Token Harbor login is known the same way, by its models' base URL starting with
+ * https://tokenharbor.ai/, never by its name. Token Harbor does not document the wording of
+ * its refusal when a Pass's allowance is spent, so when a request on one of its logins fails
+ * this extension reads Token Harbor's free allowance check (GET
+ * https://tokenharbor.ai/api/cli/free-tier with the login's key): plan_exhausted says the Pass
+ * allowance is spent, exhausted the separate free allowance for models whose id ends in
+ * ":free", and reset_at when both come back. If the allowance the failed model draws on is
+ * spent, that allowance alone is marked used up until reset_at and the Chain falls to its next
+ * seat or entry as for any usage limit; otherwise, or when the check cannot be read, the
+ * failure stays an ordinary one. The check is made only after a failed request, never for the
+ * footer or on a timer: the footer reads Token Harbor's weekly use from usage-bar's file, as it
+ * does for every login usage-bar covers.
  *
  * The pane publishes one footer status under the key chains-usage, describing whatever model
  * the pane is using at that moment: the account's name, how much of one of its windows is spent
@@ -657,6 +672,15 @@ const abortPendingOpenCodeGoUsageFetches = (sessionKey: string): void => {
  */
 const OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 
+/** Token Harbor's base URL prefix: a Token Harbor login is known by its models' base URL, never by its name. */
+const TOKEN_HARBOR_BASE_URL_PREFIX = "https://tokenharbor.ai/";
+
+/** Token Harbor's free allowance check: read-only and free, called only after a failed request on one of its logins. */
+const TOKEN_HARBOR_ALLOWANCE_URL = "https://tokenharbor.ai/api/cli/free-tier";
+
+/** How long Token Harbor's allowance check may take before it is dropped: a slow check never holds a turn past this. */
+const TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS = 5000;
+
 /** The reported length of the 5-hour window, in minutes, by which Codex names it. */
 const FIVE_HOUR_WINDOW_MINUTES = 300;
 
@@ -787,29 +811,42 @@ const seatRefOf = (entries: Chain, answered: { provider: string; model: string }
 /** The account a seat is reached through: each seat names one account. */
 const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].seats[at.seat];
 
-/** The suffix of the key an OpenCode Go login's free-model limit is marked under. */
+/** The suffix of the key a login's free-model limit is marked under, for OpenCode Go and Token Harbor alike. */
 const FREE_LIMIT_SUFFIX = ":free";
+
+/** Whether a limit key is a login's free-model limit, the ":free" key, rather than the login's own. */
+const isFreeLimitKey = (key: string): boolean => key.endsWith(FREE_LIMIT_SUFFIX);
 
 /** What the limit key needs of pi's model registry: the base URL of an account's model. */
 type ModelLookup = { find(provider: string, id: string): { baseUrl?: string } | undefined };
 
 /**
  * The key a model's usage limit is marked under. Every account has one limit for all its models, so
- * its key is its name; OpenCode Go has two, the paid Go limit and the free-model limit (models whose
- * id ends in "-free"), so its free models are marked under "opencode-go:free" and leave the paid key
- * alone, and the paid models leave the free key alone.
+ * its key is its name; OpenCode Go and Token Harbor each have two, the paid (or Pass) limit and the
+ * free-model limit, so their free models are marked under "<account>:free" and leave the paid key
+ * alone, and the paid models leave the free key alone. A login's kind is its models' base URL,
+ * never its name: OpenCode Go's free models' ids end in "-free", Token Harbor's in ":free".
  */
-const limitKeyOf = (registry: ModelLookup, account: string, model: string): string =>
-	model.endsWith("-free") && (registry.find(account, model)?.baseUrl ?? "").startsWith(OPENCODE_GO_BASE_URL_PREFIX)
-		? `${account}${FREE_LIMIT_SUFFIX}`
-		: account;
+const limitKeyOf = (registry: ModelLookup, account: string, model: string): string => {
+	const baseUrl = registry.find(account, model)?.baseUrl ?? "";
+
+	const freeModel =
+		(baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX) && model.endsWith("-free")) ||
+		(baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX) && model.endsWith(FREE_LIMIT_SUFFIX));
+
+	return freeModel ? `${account}${FREE_LIMIT_SUFFIX}` : account;
+};
 
 /** A limit key in words: an account's name, or "<account>'s free-model limit" for its ":free" key, which is no account. */
-const limitLabel = (key: string): string => (key.endsWith(FREE_LIMIT_SUFFIX) ? `${key.slice(0, -FREE_LIMIT_SUFFIX.length)}'s free-model limit` : key);
+const limitLabel = (key: string): string => (isFreeLimitKey(key) ? `${key.slice(0, -FREE_LIMIT_SUFFIX.length)}'s free-model limit` : key);
 
 /** The usage-limit key of one seat: its account's name, or the account's free-model key for a free model. */
 const limitAt = (registry: ModelLookup, entries: Chain, at: SeatRef): string =>
 	limitKeyOf(registry, accountAt(entries, at), entries[at.entry].model);
+
+/** The base URL of one seat's model, the way its login's kind is known: OpenCode Go, Token Harbor or another. */
+const baseUrlAt = (registry: ModelLookup, entries: Chain, at: SeatRef): string =>
+	registry.find(accountAt(entries, at), entries[at.entry].model)?.baseUrl ?? "";
 
 /** The reports a shared parse produced, each prefixed with the file it came from: its problems first, then its warnings. */
 const reportsWithPath = (path: string, parsed: ParsedStoredChains): Array<string> => [
@@ -2648,6 +2685,60 @@ const openCodeGoReadings = async (
 	}
 };
 
+/** Token Harbor's allowance check as read: whether the Pass allowance and the free allowance are spent, and when both reset. */
+type TokenHarborAllowance = { planExhausted: boolean; freeExhausted: boolean; resetAt: number | undefined };
+
+/**
+ * One answer of Token Harbor's allowance check: its two spent flags and reset time, each read only
+ * when it has the documented shape (a true flag is spent, an unreadable reset time is undefined).
+ * Undefined when the answer is not a JSON object at all.
+ */
+const readTokenHarborAllowance = (payload: unknown): TokenHarborAllowance | undefined => {
+	if (!isObject(payload)) {return undefined;}
+
+	const resetAt = typeof payload.reset_at === "string" ? Date.parse(payload.reset_at) : Number.NaN;
+
+	return {
+		planExhausted: payload.plan_exhausted === true,
+		freeExhausted: payload.exhausted === true,
+		resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
+	};
+};
+
+/**
+ * Token Harbor's free allowance check, fetched with the login's own key: GET
+ * https://tokenharbor.ai/api/cli/free-tier answers with plan_exhausted (the Pass allowance is
+ * spent), exhausted (the free allowance, for models whose id ends in ":free", is spent) and
+ * reset_at, when both come back. Undefined when the key cannot be had, the fetch fails or times
+ * out, or the answer cannot be read: the caller then treats the failure as an ordinary one,
+ * exactly as it does when both allowances have room. It bounds itself with
+ * TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS, so a caller just awaits it. It reads no ctx: the key lookup
+ * is the caller's, started while its ctx is live.
+ */
+const fetchTokenHarborAllowance = async (apiKeyLookup: Promise<string | undefined>): Promise<TokenHarborAllowance | undefined> => {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS);
+
+	try {
+		const apiKey = await apiKeyLookup;
+
+		if (!apiKey) {return undefined;}
+
+		const response = await fetch(TOKEN_HARBOR_ALLOWANCE_URL, {
+			headers: { Authorization: `Bearer ${apiKey}` },
+			signal: controller.signal,
+		});
+
+		if (!response.ok) {return undefined;}
+
+		return readTokenHarborAllowance(await response.json());
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timeout);
+	}
+};
+
 /**
  * Apply one five-hour reading to the planned mark of the account it is attributed to, judged
  * against the reading's own threshold: at or above the threshold it writes the account's
@@ -3106,16 +3197,21 @@ const plannedDestination = (
 /**
  * The account a hand-picked model runs on: its provider, when pi-chains can map the model to a
  * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), an OpenCode
- * Go base URL (its accounts are known by that URL, never by name), or Antigravity, whose usage
- * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
- * other model, so the status clears instead of naming an account pi-chains knows nothing about.
+ * Go or Token Harbor base URL (their accounts are known by that URL, never by name), or
+ * Antigravity, whose usage comes from outside pi-chains and is unknown until a reading covers it.
+ * Undefined for any other model, so the status clears instead of naming an account pi-chains
+ * knows nothing about.
  */
 const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
 	if (model.provider === "antigravity") {return model.provider;}
 
 	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API) {return model.provider;}
 
-	if ((model.baseUrl ?? "").startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
+	const baseUrl = model.baseUrl ?? "";
+
+	if (baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
+
+	if (baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {return model.provider;}
 
 	return undefined;
 };
@@ -3850,23 +3946,66 @@ const onBeforeAgentStart = (
 };
 
 /**
+ * Mark one seat's usage limit used up until `resetsAt`, log the mark, and ask pi for one more
+ * request so the next seat or entry answers. Undefined when the mark cannot be written:
+ * without it the next request would reach the same used-up account again, so the turn stops.
+ */
+const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, resetsAt: number): AgentBeforeSettleEventResult | undefined => {
+	const account = limitAt(ctx.modelRegistry, entries, seat);
+
+	try {
+		markUsedUp(account, resetsAt, ctx.mode);
+	} catch (error) {
+		// Without the mark the next request would reach the same used-up account again.
+		if (ctx.mode !== "tui") {
+			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${errorMessage(error)}; stopping`);
+		}
+
+		return undefined;
+	}
+
+	logRoutingEvent({ event: "mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt });
+
+	const resetsAtText = new Date(resetsAt).toISOString();
+
+	if (ctx.mode !== "tui") {
+		console.error(`chains: ${limitLabel(account)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
+	}
+
+	return {
+		entries: [
+			{
+				type: "custom_message",
+				customType: "chains",
+				content: `chain/${role}: ${isFreeLimitKey(account) ? "" : "the account "}${limitLabel(account)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				display: true,
+			},
+		],
+		continue: true,
+	};
+};
+
+/**
  * Mark an account whose final error says it ran out, then ask pi for one more request so
  * the next seat or the next entry answers. When the final error is the route's own used-up
  * error, every entry was used up, so the handler only records the stop for the timed resume
- * its settle arms. The models are already registered; this handler
- * only reads ctx and files, never pi.*. Its notice reaches a TUI session as the
- * display:true chat message below, so it stays off stderr there: in the alternate
- * screen a mid-session stderr write lands where the cursor is, over the input box,
+ * its settle arms. A Token Harbor login is known by its models' base URL, and its refusal
+ * wording is not documented: for it, the free allowance check decides whether an allowance is
+ * spent, whatever the error said, and a check with room (or one that cannot be read) leaves the
+ * failure ordinary. The models are already registered; this handler only reads ctx, files
+ * and, for a Token Harbor login, the allowance check, never pi.*. Its notice reaches a TUI
+ * session as the display:true chat message below, so it stays off stderr there: in the
+ * alternate screen a mid-session stderr write lands where the cursor is, over the input box,
  * until the next render wipes it. Other modes keep stderr, their only channel. The
  * file helpers take the session's mode for the same reason, so a broken shared file
  * or a failed write is also silent mid-session in the TUI.
  */
-const onBeforeSettle = (
+const onBeforeSettle = async (
 	event: AgentBeforeSettleEvent,
 	ctx: ExtensionContext,
 	holders: ChainsHolders,
 	resumes: ResumeState,
-): AgentBeforeSettleEventResult | undefined => {
+): Promise<AgentBeforeSettleEventResult | undefined> => {
 	if (event.outcome !== "error") {return undefined;}
 
 	const model = ctx.model;
@@ -3894,41 +4033,29 @@ const onBeforeSettle = (
 
 	if (!seat) {return undefined;}
 
-	if (!isUsageLimit(last.errorMessage)) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
+	// Token Harbor's refusal wording is not documented, so its allowance check decides, not the
+	// message: the check is read only here, after a failed request, never for the footer or a timer.
+	if (baseUrlAt(ctx.modelRegistry, entries, seat).startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {
+		let apiKeyLookup: Promise<string | undefined>;
 
-	const account = limitAt(ctx.modelRegistry, entries, seat);
-	const mark = resetAfter(last.errorMessage, Date.now());
-
-	try {
-		markUsedUp(account, mark, ctx.mode);
-	} catch (error) {
-		// Without the mark the next request would reach the same used-up account again.
-		if (ctx.mode !== "tui") {
-			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${errorMessage(error)}; stopping`);
+		try {
+			apiKeyLookup = ctx.modelRegistry.getApiKeyForProvider(accountAt(entries, seat));
+		} catch (error) {
+			apiKeyLookup = Promise.reject(error instanceof Error ? error : new Error(String(error)));
 		}
 
-		return undefined;
+		const allowance = await fetchTokenHarborAllowance(apiKeyLookup);
+		const limitKey = limitAt(ctx.modelRegistry, entries, seat);
+		const spent = allowance !== undefined && (isFreeLimitKey(limitKey) ? allowance.freeExhausted : allowance.planExhausted);
+
+		if (!spent) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
+
+		return markSeatUsedUp(ctx, model.id, entries, seat, allowance?.resetAt ?? Date.now() + DEFAULT_RESET);
 	}
 
-	logRoutingEvent({ event: "mark_set", role: model.id, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt: mark });
+	if (!isUsageLimit(last.errorMessage)) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
 
-	const resetsAt = new Date(mark).toISOString();
-
-	if (ctx.mode !== "tui") {
-		console.error(`chains: ${limitLabel(account)} is used up until ${resetsAt}; continuing on chain/${model.id}, on the next seat or the next entry`);
-	}
-
-	return {
-		entries: [
-			{
-				type: "custom_message",
-				customType: "chains",
-				content: `chain/${model.id}: ${account.endsWith(FREE_LIMIT_SUFFIX) ? "" : "the account "}${limitLabel(account)} is used up until ${resetsAt}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
-				display: true,
-			},
-		],
-		continue: true,
-	};
+	return markSeatUsedUp(ctx, model.id, entries, seat, resetAfter(last.errorMessage, Date.now()));
 };
 
 export default function chains(pi: ExtensionAPI): void {
