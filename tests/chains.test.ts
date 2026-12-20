@@ -1849,6 +1849,88 @@ for (const [message, minutes] of relativeResets) {
 	});
 }
 
+/** The Antigravity bridge's exact refusal when Gemini's weekly quota runs out (its src/quota-notice.ts), and the length it names in milliseconds. */
+const ANTIGRAVITY_QUOTA_REFUSAL = "agy rate limit (ResourceExhausted): Antigravity quota exhausted; resets in 153h38m14s";
+const ANTIGRAVITY_QUOTA_LENGTH_MS = ((153 * 60 + 38) * 60 + 14) * 1000;
+
+const antigravityChain = (model: string) => [
+	{ model: `antigravity/${model}`, thinking: "high" },
+	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+];
+
+test("the Antigravity bridge's quota refusal marks the login used up until the reset it names, and the same request is answered by Muse Ember (pi-chains-okq.13.1)", () => {
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		failures: { "antigravity/gemini-helium-xhigh": ANTIGRAVITY_QUOTA_REFUSAL },
+		// pi does not know this wording as non-retryable, so the test turns its own retry off and
+		// reads the one attempt the Chain falls from.
+		settings: { retry: { enabled: false } },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.match(run.stdout, /answered by muse-ember-1.1/);
+
+	const marked = Date.parse(run.accounts.antigravity ?? "");
+	assert.ok(Number.isFinite(marked), `the antigravity login carries no mark: ${JSON.stringify(run.accounts)}`);
+	assert.ok(
+		marked >= before + ANTIGRAVITY_QUOTA_LENGTH_MS && marked <= after + ANTIGRAVITY_QUOTA_LENGTH_MS,
+		`the mark is ${marked - Date.now()} ms away, not 153h38m14s (${ANTIGRAVITY_QUOTA_LENGTH_MS} ms)`,
+	);
+});
+
+test("after the Antigravity quota refusal, a Chain naming Gemini Helium at medium skips it too, since both models share the login's one limit (pi-chains-okq.13.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		settings: { retry: { enabled: false } },
+		failures: { "antigravity/gemini-helium-xhigh": ANTIGRAVITY_QUOTA_REFUSAL },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.ok(first.accounts.antigravity, `the antigravity login carries no mark: ${JSON.stringify(first.accounts)}`);
+
+		// The second message must not be able to fall back on the same refusal: the mark alone
+		// decides whether Gemini Helium at medium is tried.
+		rmSync(join(workspace.dir, "failures.json"), { force: true });
+		rewriteChainsFile(workspace, JSON.stringify({ work: antigravityChain("gemini-helium-medium") }));
+
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say goodbye"]);
+
+		assertReached(second, [["opencode-go", "muse-ember-1.1", "high"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a bare RESOURCE_EXHAUSTED (code 429) from the Antigravity login stays an ordinary failure and marks nothing used up (pi-chains-okq.13.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: antigravityChain("gemini-helium-xhigh") }),
+		failures: { "antigravity/gemini-helium-xhigh": "RESOURCE_EXHAUSTED (code 429)" },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	// pi retries the ordinary failure on the same model, then the session moves to the next entry.
+	assertReached(run, [
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["antigravity", "gemini-helium-xhigh", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.match(run.stdout, /answered by muse-ember-1.1/);
+	assert.deepEqual(run.accounts, {});
+});
+
 const OPENCODE_GO_CHAIN = [
 	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
 	{ model: "opencode-go/deepseek-v4.1-flash", thinking: "high" },

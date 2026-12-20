@@ -747,8 +747,8 @@ const findProjectChainsPath = (cwd: string): string | undefined => {
 };
 
 /**
- * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has
- * each one and where it came from). A rate-limit warning such as Claude's
+ * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has the
+ * recorded ones and where they came from). A rate-limit warning such as Claude's
  * "Claude subscription rate limit reached (five_hour) — resets at 7:30:00 PM" is not here:
  * the bridge sends it before the account is used up, and pi retries it normally.
  */
@@ -758,6 +758,10 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	// claude-bridge's final message.
 	/quota exceeded/i,
 	/spend limit/i,
+	// The Antigravity bridge's final message when the Gemini plan's weekly quota runs out. agy
+	// also sends a bare RESOURCE_EXHAUSTED for problems that are not the person's quota, which
+	// stays an ordinary failure: only this wording names a quota that ran out.
+	/Antigravity quota exhausted/i,
 	// The error types in pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN, and the
 	// available-balance text its comment names for OpenCode Go's rolling and weekly limits.
 	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
@@ -1270,17 +1274,18 @@ const unitMs = (unit: string): number => {
 };
 
 /**
- * The length a message says usage comes back in, "resets in 1d 4h" or "resets in 16h 9m", in
- * milliseconds: days, hours, minutes and seconds in any combination. Undefined when it names none.
+ * The length a message says usage comes back in, "resets in 1d 4h", "resets in 16h 9m" or
+ * Antigravity's run-together "resets in 153h38m14s", in milliseconds: days, hours, minutes and
+ * seconds in any combination. Undefined when it names none.
  */
 const resetLengthOf = (message: string): number | undefined => {
-	const named = /resets?\s+in\s+((?:\d+\s*[dhms]\b\s*)+)/i.exec(message)?.[1];
+	const named = /resets?\s+in\s+((?:\d+\s*[dhms](?![a-z])\s*)+)/i.exec(message)?.[1];
 
 	if (!named) {return undefined;}
 
 	let total = 0;
 
-	for (const part of named.matchAll(/(\d+)\s*([dhms])\b/gi)) {
+	for (const part of named.matchAll(/(\d+)\s*([dhms])(?![a-z])/gi)) {
 		total += Number(part[1]) * unitMs(part[2]);
 	}
 
