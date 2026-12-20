@@ -57,6 +57,12 @@
  * counted in the shared file, so sessions in different processes alternate, and the session
  * keeps its turn on its branch, so a retry or a fallback inside it takes no new turn.
  *
+ * A seat whose model this pi folder does not have can take no request, whatever its account's
+ * usage: the same choice passes it over as it passes a used-up seat, and nothing is marked used
+ * up. One warning per read of the Chains file names the file, the role and the entry, so the
+ * mistake is visible without stopping the session. When no entry of the role names a model the
+ * folder has, the request fails with that message.
+ *
  * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
  * its limit. The exceptions are OpenCode Go and Token Harbor logins, which each have two limits:
  * OpenCode Go's paid Go limit and the free-model limit, whose models' ids end in "-free", and
@@ -182,8 +188,10 @@
  * message from the person, skipping used-up and planned accounts. It is set at session start
  * and on a model switch, before any request goes out. For a model picked by hand the account
  * is the model's provider, when pi-chains can map the model to an account: a Claude or Codex
- * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
- * reading covers it. An answer on such a hand-picked model records its reading exactly as a
+ * API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
+ * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
+ * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such
+ * a hand-picked model records its reading exactly as a
  * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
  * same per-account readings, so it shows its percent after it answers and its five-hour
  * reading feeds the planned marks below. A model pi-chains cannot map to an account, no
@@ -342,6 +350,7 @@ import {
 	CLAUDE_APIS,
 	CLAUDE_BRIDGE_API,
 	CODEX_API,
+	MUSE_CODE_API,
 	OPENCODE_GO_BASE_URL_PREFIX,
 	TIER_APIS,
 	defaultMoveAtPercent,
@@ -474,6 +483,7 @@ type LiveChains = {
 	stamp: ChainsFileStamp;
 	project: ProjectLocation;
 	fastWarnings: Set<string>;
+	missingModelWarnings: Set<string>;
 };
 
 /** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
@@ -815,6 +825,11 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	// also sends a bare RESOURCE_EXHAUSTED for problems that are not the person's quota, which
 	// stays an ordinary failure: only this wording names a quota that ran out.
 	/Antigravity quota exhausted/i,
+	// Meta's Muse Code plan, reached through pi-muse-subscription: its 5-hour and weekly
+	// allowances are one account-wide quota. The bridge passes Meta's text on as the request's
+	// error message, with the reset as an ISO time in the text when it names one; a plain
+	// "Rate limit exceeded." and the bridge's "Muse Code is not signed in" stay ordinary failures.
+	/Subscription quota exhausted/i,
 	// The error types in pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN, and the
 	// available-balance text its comment names for OpenCode Go's rolling and weekly limits.
 	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
@@ -836,6 +851,13 @@ const seatRefOf = (entries: Chain, answered: { provider: string; model: string }
 
 /** The account a seat is reached through: each seat names one account. */
 const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].seats[at.seat];
+
+/**
+ * Whether this pi folder has the seat's model: its provider is installed and offers that model id.
+ * A seat without its model can take no request, whatever its account's usage.
+ */
+const hasModel = (registry: ModelLookup, entries: Chain, at: SeatRef): boolean =>
+	Boolean(registry.find(accountAt(entries, at), entries[at.entry].model));
 
 /** The suffix of the key a login's free-model limit is marked under, for OpenCode Go and Token Harbor alike. */
 const FREE_LIMIT_SUFFIX = ":free";
@@ -1360,6 +1382,17 @@ const resetLengthOf = (message: string): number | undefined => {
 
 /** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
 const resetAfter = (message: string, now: number): number => {
+	// An ISO time in the text is exact, so it wins: Muse Code's refusal names its reset this way
+	// ("Your usage window resets at 2026-12-20T19:36:00.000Z."), since its structured reset field
+	// never reaches pi through the bridge.
+	const iso = /resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/i.exec(message)?.[1];
+
+	if (iso !== undefined) {
+		const at = Date.parse(iso);
+
+		if (Number.isFinite(at)) {return at;}
+	}
+
 	const length = resetLengthOf(message);
 
 	if (length !== undefined) {return now + length;}
@@ -1884,9 +1917,11 @@ const firstSeatInOrder = (
 ): SeatRef | undefined =>
 	order.find((at) => mayTake(at) && !cooling(at)) ?? order.find(mayTake) ?? order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
 
-/** What the router's choice of seat reads: the Chain, the reason for the request, and the tests it applies to each seat. */
+/** What the router's choice of seat reads: the Chain, the folder's models, the reason for the request, and the tests it applies to each seat. */
 type SeatChoice = {
 	entries: Chain;
+	/** This pi folder's models: a seat whose model the folder lacks can take no request. */
+	registry: ModelLookup;
 	reason: ModelRouteReason;
 	/** The seat the latest successful answer came from, or the one a retry failed on. */
 	previous: SeatRef | undefined;
@@ -1903,14 +1938,24 @@ type SeatChosen = { chosen: SeatRef | undefined; climbFrom: SeatRef | undefined 
 /**
  * The seat the router sends a request to, and the seat it climbed from when it climbed. On any
  * request but a pi retry it climbs back to the highest entry above `previous` with a seat that
- * mayClimb and is not cooling (within that entry, from the session's turn); otherwise it stays on
- * `previous` while its seat may take the request (a person's message) or has usage (any other
- * request, so a turn finishes where it runs); otherwise it tries the rest of the previous entry,
- * then the later entries, then round the Chain, in firstSeatInOrder's tiers. The route and the
- * check after a failed request both call this, so the notice names the seat the request reaches.
+ * mayClimb, is runnable and is not cooling (within that entry, from the session's turn);
+ * otherwise it stays on `previous` while its seat is runnable and may take the request (a
+ * person's message) or has usage (any other request, so a turn finishes where it runs);
+ * otherwise it tries the rest of the previous entry, then the later entries, then round the
+ * Chain, in firstSeatInOrder's tiers. A seat whose model this pi folder lacks is never chosen:
+ * it can take no request. The route and the check after a failed request both call this, so the
+ * notice names the seat the request reaches.
  */
 const chooseSeat = (choice: SeatChoice): SeatChosen => {
-	const { entries, reason, previous, mayTake, mayClimb, hasUsage, cooling, seatToStart } = choice;
+	const { entries, registry, reason, previous, mayTake, mayClimb, hasUsage, cooling, seatToStart } = choice;
+
+	/** Whether this pi folder has the seat's model, whichever tier of the order names it. */
+	const runnable = (at: SeatRef): boolean => hasModel(registry, entries, at);
+
+	// A seat can be taken only when this folder has its model, whichever tier of the order names it.
+	const takeable = (at: SeatRef): boolean => runnable(at) && mayTake(at);
+	const climbable = (at: SeatRef): boolean => runnable(at) && mayClimb(at);
+	const usable = (at: SeatRef): boolean => runnable(at) && hasUsage(at);
 
 	let chosen: SeatRef | undefined;
 	let climbFrom: SeatRef | undefined;
@@ -1918,15 +1963,15 @@ const chooseSeat = (choice: SeatChoice): SeatChosen => {
 	if (reason !== "retry" && previous) {
 		for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
 			// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
-			if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+			if (!entries[entry].seats.some((_, seat) => climbable({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
 
-			chosen = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
+			chosen = seatsFrom(entries, entry, seatToStart(entry)).find((at) => climbable(at) && !cooling(at));
 		}
 
 		if (chosen !== undefined) {climbFrom = previous;}
 	}
 
-	chosen ??= previous && !cooling(previous) && (reason === "user" ? mayTake(previous) : hasUsage(previous)) ? previous : undefined;
+	chosen ??= previous && !cooling(previous) && (reason === "user" ? takeable(previous) : usable(previous)) ? previous : undefined;
 
 	if (chosen === undefined) {
 		const order: Array<SeatRef> = [];
@@ -1939,7 +1984,7 @@ const chooseSeat = (choice: SeatChoice): SeatChosen => {
 			order.push(...seatsFrom(entries, entry, from));
 		}
 
-		chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
+		chosen = firstSeatInOrder(order, takeable, usable, cooling);
 	}
 
 	return { chosen, climbFrom };
@@ -2193,6 +2238,7 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 		// non-boolean "fast" needs no clearing here, because it travels through read.errors and
 		// is reported with every re-read.
 		live.fastWarnings.clear();
+		live.missingModelWarnings.clear();
 
 		// Added comes from the valid Chains, so a malformed new role is reported as malformed and
 		// nothing else; removed comes from every role the effective files name, so a role still
@@ -2302,7 +2348,8 @@ const claimOf = (state: unknown): Claim | undefined => {
 
 const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
 	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks, planned: PlannedMarks, now: number): string => {
-		const seats = entries.flatMap((item, entry) => item.seats.map((_, index): SeatRef => ({ entry, seat: index })));
+		// A seat whose model this folder lacks is never named as used up: it can take no request.
+		const seats = entries.flatMap((item, entry) => item.seats.map((_, index): SeatRef => ({ entry, seat: index })).filter((at) => hasModel(registry, entries, at)));
 
 		const reasons = [
 			...new Set(
@@ -2346,6 +2393,32 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			}
 
 			const entries = holder.entries;
+			// The file this role's entries came from, so a warning about an entry names the file
+			// holding it — the project's file for a role it overrides, the Mac's otherwise.
+			const sourcePath = live.sources[role] ?? chainsPath();
+			const runnable = (at: SeatRef): boolean => hasModel(ctx.modelRegistry, entries, at);
+
+			const missingModelMessage = (at: SeatRef): string =>
+				`chains: ${sourcePath} gives "${role}" the model ${accountAt(entries, at)}/${entries[at.entry].model}, which this Mac does not have; add that provider's login or name another model`;
+
+			// A seat whose model this folder lacks is one no request can take, so the choice below skips
+			// it and the request moves on to the next seat or entry. The mistake is still shown, once per
+			// read of the Chains file rather than on every request, so fixing the file is enough.
+			for (const [entry, item] of entries.entries()) {
+				for (const [seat, account] of item.seats.entries()) {
+					const at = { entry, seat };
+
+					if (runnable(at)) {continue;}
+
+					const key = `${role}\u0000${entry}\u0000${seat}\u0000${account}\u0000${item.model}`;
+
+					if (live.missingModelWarnings.has(key)) {continue;}
+
+					live.missingModelWarnings.add(key);
+					reportWarning(missingModelMessage(at), ctx);
+				}
+			}
+
 			const now = Date.now();
 			const file = readAccountsFile(ctx.mode);
 			const marks = marksOf(file);
@@ -2445,6 +2518,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 			const { chosen, climbFrom } = chooseSeat({
 				entries,
+				registry: ctx.modelRegistry,
 				reason: request.reason,
 				previous,
 				mayTake,
@@ -2454,20 +2528,22 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 				seatToStart,
 			});
 
-			if (chosen === undefined) {throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks, planned, now));}
+			if (chosen === undefined) {
+				const seats = entries.flatMap((entry, index) => entry.seats.map((_, seat): SeatRef => ({ entry: index, seat })));
+				const firstMissing = seats.find((at) => !runnable(at));
+
+				// A Chain with nothing this folder can run is reported plainly, as before; one whose
+				// runnable entries are all used up keeps the used-up message.
+				if (firstMissing !== undefined && !seats.some((at) => runnable(at))) {throw new Error(missingModelMessage(firstMissing));}
+
+				throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks, planned, now));
+			}
 
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
 			const model = ctx.modelRegistry.find(account, entry.model);
-			// The file this role's entries came from, so a warning about an entry names the file
-			// holding it — the project's file for a role it overrides, the Mac's otherwise.
-			const sourcePath = live.sources[role] ?? chainsPath();
 
-			if (!model) {
-				throw new Error(
-					`chains: ${sourcePath} gives "${role}" the model ${account}/${entry.model}, which this Mac does not have; add that provider's login or name another model`,
-				);
-			}
+			if (!model) {throw new Error(missingModelMessage(chosen));}
 
 			// The entry's tier, decided here where the model's API is known from the registry: a
 			// fast entry on an API with no tier warns once per Chains file read, at its first route
@@ -2663,6 +2739,7 @@ const fallFromError = (
 			? undefined
 			: chooseSeat({
 					entries,
+					registry: ctx.modelRegistry,
 					reason: "continuation",
 					previous: answered ? seatRefOf(entries, answered) : undefined,
 					mayTake: (at) => !isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
@@ -3335,6 +3412,7 @@ const plannedDestination = (
 	// count here: only a seat that passes mayTake is a destination.
 	const { chosen } = chooseSeat({
 		entries,
+		registry,
 		reason: "user",
 		previous: seat,
 		mayTake,
@@ -3348,17 +3426,17 @@ const plannedDestination = (
 };
 
 /**
- * The account a hand-picked model runs on: its provider, when pi-chains can map the model to a
- * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), an OpenCode
- * Go or Token Harbor base URL (their accounts are known by that URL, never by name), or
- * Antigravity, whose usage comes from outside pi-chains and is unknown until a reading covers it.
- * Undefined for any other model, so the status clears instead of naming an account pi-chains
- * knows nothing about.
+ * The account a hand-picked model runs on: its provider, when pi-chains can map the model to an
+ * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), a Muse
+ * Code API (whose plan offers no usage endpoint, so its usage stays unknown), an OpenCode Go or
+ * Token Harbor base URL (their accounts are known by that URL, never by name), or Antigravity, whose usage
+ * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
+ * other model, so the status clears instead of naming an account pi-chains knows nothing about.
  */
 const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
 	if (model.provider === "antigravity") {return model.provider;}
 
-	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API) {return model.provider;}
+	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API || model.api === MUSE_CODE_API) {return model.provider;}
 
 	const baseUrl = model.baseUrl ?? "";
 
@@ -3412,7 +3490,7 @@ const nextChainAccount = (
 
 	const seatToStart = (entry: number): number => startingSeatOf(entries, entry, resolvedTurn);
 
-	const { chosen } = chooseSeat({ entries, reason: "user", previous, mayTake, mayClimb: mayTake, hasUsage, cooling, seatToStart });
+	const { chosen } = chooseSeat({ entries, registry, reason: "user", previous, mayTake, mayClimb: mayTake, hasUsage, cooling, seatToStart });
 
 	return chosen === undefined ? undefined : accountAt(entries, chosen);
 };
@@ -4261,6 +4339,7 @@ export default function chains(pi: ExtensionAPI): void {
 			stamp: initialProjectPath === undefined ? undefined : stampOfChainsFile(initialProjectPath),
 		},
 		fastWarnings: new Set<string>(),
+		missingModelWarnings: new Set<string>(),
 	};
 
 	const pendingMoves: PendingPlannedMoves = new Map();

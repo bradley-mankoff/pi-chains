@@ -1780,7 +1780,7 @@ test("a malformed role is reported with the cause it has: not a list, or an entr
 	}
 });
 
-test("a Chain entry naming a model this Mac does not have is reported, and no request is sent", () => {
+test("a Chain whose only entry names a model this Mac does not have still fails with that message, and no request is sent", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({ work: [{ model: "test/nope", thinking: "high" }] }),
 		expectFailure: true,
@@ -1788,6 +1788,34 @@ test("a Chain entry naming a model this Mac does not have is reported, and no re
 
 	assert.deepEqual(run.requests, []);
 	assert.match(run.stderr, /chains: .*chains\.json gives "work" the model test\/nope, which this Mac does not have/);
+});
+
+test("a Chain whose first entry names a model this Mac lacks answers on the next entry, warns once over two requests, and marks no account used up", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+	});
+
+	assertReached(run, [
+		["test", "alpha", "max"],
+		["test", "alpha", "max"],
+	]);
+	const warnings = run.stderr.split("\n").filter((line) => line.includes("which this Mac does not have"));
+	assert.equal(warnings.length, 1, run.stderr);
+	assert.match(warnings[0], /chains: .*chains\.json gives "work" the model test\/nope, which this Mac does not have/);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("a seat group skips a seat whose provider exists but has no model of that id, as it skips a seat whose provider is missing", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("terra", ["ghost", "claude-bridge", "codex-a"])] }),
+	});
+
+	assertReached(run, [["codex-a", "terra", "high"]]);
 });
 
 test("a session that loads the extension from its agent folder's extensions/ folder, as an AI node of a Run does, runs on chain/work", () => {
@@ -1942,6 +1970,85 @@ test("a bare RESOURCE_EXHAUSTED (code 429) from the Antigravity login stays an o
 	assert.match(run.stdout, /answered by muse-ember-1.1/);
 	assert.deepEqual(run.accounts, {});
 });
+
+/**
+ * The Muse Code login the bridge pi-muse-subscription registers: one login, two models, one
+ * account-wide allowance. Its name is not muse, since the API its models speak decides which
+ * login is Muse Code.
+ */
+const MUSE_LOGIN = "meta-muse";
+
+/**
+ * Meta's refusal when the Muse Code plan's allowance runs out, as the bridge passes its text to
+ * pi: the ISO reset time in the text when it names one, never the structured field.
+ */
+const museQuotaRefusal = (resetsAt?: number): string =>
+	`Subscription quota exhausted.${resetsAt === undefined ? "" : ` Your usage window resets at ${new Date(resetsAt).toISOString()}.`}`;
+
+/** A Chain whose first two entries are the Muse Code login's two models, then another login. */
+const museChain = JSON.stringify({
+	work: [
+		{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "high" },
+		{ model: `${MUSE_LOGIN}/muse-spark-1.3`, thinking: "high" },
+		{ model: "test-a/alpha", thinking: "max" },
+	],
+});
+
+test("a Muse Code quota refusal marks the login used up until the ISO time it names, holds back every model on it, and the next entry answers (pi-chains-okq.15.1)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: museChain,
+		failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal(resetsAt) },
+		// pi does not know this wording as non-retryable, so the test turns its own retry off and
+		// reads the one attempt the Chain falls from.
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		[MUSE_LOGIN, "muse-ember-1.1", "high"],
+		["test-a", "alpha", "max"],
+	]);
+	assert.match(run.stdout, /answered by alpha/);
+	assert.deepEqual(run.accounts, { [MUSE_LOGIN]: new Date(resetsAt).toISOString() });
+});
+
+test("a Muse Code quota refusal that names no reset time marks the login used up for the twenty-minute fallback (pi-chains-okq.15.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: museChain,
+		failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal() },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		[MUSE_LOGIN, "muse-ember-1.1", "high"],
+		["test-a", "alpha", "max"],
+	]);
+	assertReset(run.accounts[MUSE_LOGIN], { kind: "minutes", minutes: 20 });
+});
+
+/** Refusals that are not usage limits: Muse Code's own rate limit, and the bridge's not-signed-in error. */
+const museOrdinaryFailures: Array<[string, string]> = [
+	["a plain rate-limit refusal", "Rate limit exceeded."],
+	["the bridge's not-signed-in refusal", "Muse Code is not signed in. Run muse in a terminal and sign in with /login, then try again."],
+];
+
+for (const [name, message] of museOrdinaryFailures) {
+	test(`a Muse Code refusal that is not a usage limit marks nothing used up and moves to the next entry: ${name} (pi-chains-okq.15.1)`, () => {
+		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+			chainsFile: museChain,
+			failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: message },
+			settings: { retry: { enabled: false } },
+		});
+
+		assertReached(run, [
+			[MUSE_LOGIN, "muse-ember-1.1", "high"],
+			[MUSE_LOGIN, "muse-spark-1.3", "high"],
+		]);
+		assert.match(run.stdout, /answered by muse-spark-1.3/);
+		assert.deepEqual(run.accounts, {});
+	});
+}
 
 const OPENCODE_GO_CHAIN = [
 	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
@@ -3212,6 +3319,28 @@ test("a failure that is not a usage limit continues once on the untried seat the
 	assert.doesNotMatch(notices[0].content ?? "", /next seat or entry/);
 });
 
+test("a fall after a non-usage error never chooses a seat whose model this Mac lacks", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	const notices = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].content ?? "", /continues on test\/beta/);
+});
+
 test("a failure that is not a usage limit continues on the seat of a two-seat entry the session's turn gives, and the notice names that seat", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
 		chainsFile: JSON.stringify({
@@ -3311,6 +3440,59 @@ test("a Chains file reordered between two prompts of one session sends the secon
 			["test", "alpha", "high"],
 			["test", "beta", "max"],
 		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after the Chains file changes, a missing-model warning shows again at the next read, and a fixed entry is taken up with no restart", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/nope", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/nope", thinking: "high" },
+								{ model: "test/beta", thinking: "max" },
+							],
+						}),
+					),
+			},
+			{
+				prompt: "say again",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/alpha", thinking: "high" },
+								{ model: "test/beta", thinking: "max" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "max"],
+			["test", "beta", "max"],
+			["test", "alpha", "high"],
+		]);
+		const warnings = run.stderr.split("\n").filter((line) => line.includes("which this Mac does not have"));
+		assert.equal(warnings.length, 2, run.stderr);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -6023,6 +6205,31 @@ test("a Codex answer with no usage headers shows the account's usage as unknown 
 	}
 });
 
+test("a Muse Code login is mapped by its models' API, not its name, so its footer shows usage unknown in gray (pi-chains-okq.15.1)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", `${MUSE_LOGIN}/muse-ember-1.1`], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a login named muse that does not speak the Muse Code API maps to no account, so its footer usage status is cleared (pi-chains-okq.15.1)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "muse/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		// At least one publish, and every one a clear (null): mapping to no account must never show the muse login.
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("when the shown reset time passes, the footer status turns to unknown until a new reading arrives", async () => {
 	const resetSeconds = Math.floor((Date.now() + 2000) / 1000);
 
@@ -6231,6 +6438,27 @@ test("a fresh pane on a Chain role shows, before its first request, the account 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane's next-account preview never names a seat whose model this Mac lacks", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "antigravity/gemini-helium", thinking: "high" },
+				{ model: "codex-a/terra", thinking: "max" },
+			],
+		}),
+		recordStatus: true,
+		pickModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "/pickmodel", "picked chain/work", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(statusRecordsOf(run, "chains-usage")[0]?.text, "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
 		assert.deepEqual(run.requests, []);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });

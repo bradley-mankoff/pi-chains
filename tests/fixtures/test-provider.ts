@@ -493,6 +493,13 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
 		// Both Helium models share the login's one weekly limit, as agy has one meter for all its models.
 		antigravity: [model("pro"), model("gemini-helium-xhigh"), model("gemini-helium-medium")],
+		// Meta's Muse Code plan, reached through pi-muse-subscription: the bridge registers its
+		// models with the muse-code-sdk API, whatever the login is called. Two models share the
+		// login's one account-wide allowance, as the 5-hour and weekly windows do on Muse Code.
+		"meta-muse": [model("muse-ember-1.1"), model("muse-spark-1.3")],
+		// A login named muse that does not speak the Muse Code API: pi-chains must map it to no
+		// account, since the API decides, never the name.
+		muse: [model("muse-ember-1.1")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
@@ -500,6 +507,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"claude-bridge": "claude-bridge",
 		anthropic: "anthropic-messages",
 		"opencode-go-b": "anthropic-messages",
+		"meta-muse": "muse-code-sdk",
 	};
 	// OpenCode Go and Token Harbor logins point at their services' URLs, under the paths their
 	// models use there; every other provider here points at a dead local address.
@@ -509,6 +517,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"zen-b": "https://opencode.ai/inference/go/openai/v1",
 		tokenharbor: "https://tokenharbor.ai/v1",
 		"harbor-b": "https://tokenharbor.ai/v1",
+		"meta-muse": "muse-code-sdk://local",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
