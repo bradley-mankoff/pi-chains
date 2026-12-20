@@ -2757,24 +2757,29 @@ test("a signed-out seat whose Chain's other seats carry planned blocks fails onc
 
 test("a second prompt whose only untried seat is cooling from the first makes one failed request and ends with the plain line, not a retry of the seat that failed", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
-		chainsFile: JSON.stringify({ work: chains.work }),
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
 		failures: {
-			"test/alpha": "OAuth session expired",
-			"test/beta": { message: "OAuth session expired", after: 1 },
+			"test-a/alpha": "OAuth session expired",
+			"test-b/beta": { message: "OAuth session expired", after: 1 },
 		},
 		settings: { retry: { enabled: false } },
 		expectFailure: true,
 	});
 
 	assertReached(run, [
-		["test", "alpha", "high"],
-		["test", "beta", "max"],
-		["test", "beta", "max"],
+		["test-a", "alpha", "high"],
+		["test-b", "beta", "max"],
+		["test-b", "beta", "max"],
 	]);
 	const lines = run.stderr.split("\n").filter((text) => text.includes("is unavailable right now"));
 	assert.equal(lines.length, 1, run.stderr);
-	assert.match(lines[0], /test failed recently and is skipped until about \d\d:\d\d UTC/);
-	assert.match(lines[0], /test failed with: OAuth session expired/);
+	assert.match(lines[0], /test-a failed recently and is skipped until about \d\d:\d\d UTC/);
+	assert.match(lines[0], /test-b failed with: OAuth session expired/);
 });
 
 test("a failure that is not a usage limit continues once on the untried seat the router would take, and the notice names that seat", () => {

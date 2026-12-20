@@ -240,10 +240,10 @@
  *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
- * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process and continues on the next
- * seat or entry, named in its notice. The session continues only when an untried seat the router
- * would take for a new message (usage left, no planned block) remains in the turn; otherwise the
- * turn ends after that failed request with one line saying why each seat is unavailable, so a
+ * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process. When an untried seat the
+ * router would take for a new message (usage left, no planned block) remains in the turn, the
+ * session continues on the next seat or entry, named in its notice. When no such seat remains,
+ * the turn ends after that failed request with one line saying why each seat is unavailable, so a
  * Chain that fails or is held back everywhere ends instead of looping.
  *
  * Every role's model is registered when pi loads this extension, and the entries behind a
@@ -349,6 +349,7 @@ import type {
 	InputEvent,
 	InputEventResult,
 	ModelSelectEvent,
+	ModelRouteReason,
 	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -1820,7 +1821,7 @@ const firstSeatInOrder = (
 /** What the router's choice of seat reads: the Chain, the reason for the request, and the tests it applies to each seat. */
 type SeatChoice = {
 	entries: Chain;
-	reason: string;
+	reason: ModelRouteReason;
 	/** The seat the latest successful answer came from, or the one a retry failed on. */
 	previous: SeatRef | undefined;
 	mayTake: (at: SeatRef) => boolean;
@@ -2449,14 +2450,18 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 /** The "until about HH:MM UTC" phrase for a reset time. */
 const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
 
-/** Why a seat that did not fail this turn cannot take the next request, in plain words, as of one clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason names the limit that holds the seat back, not the bare account. */
+/**
+ * Why a seat that did not fail this turn cannot take the next request, in plain words, as of one
+ * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
+ * names the limit that holds the seat back, not the bare account.
+ */
 const unavailableReason = (registry: ModelLookup, marks: Marks, planned: PlannedMarks, entries: Chain, at: SeatRef, now: number): string => {
 	const account = accountAt(entries, at);
-	const key = limitAt(registry, entries, at);
+	const limitKey = limitAt(registry, entries, at);
 
-	if (isUsedUp(marks, key, now) && !isAvailable(marks, key, now)) {return `${limitLabel(key)} is used up ${untilAbout(marks[key].resetsAt)}`;}
+	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
 
-	if (isPlanned(planned, key, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[key].resetsAt)}`;}
+	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
 	return `${account} is unavailable`;
 };
@@ -2499,7 +2504,7 @@ const fallFromError = (
 	const marks = marksOf(file);
 	const planned = plannedMarksOf(file);
 	const now = Date.now();
-	const reason = error.split("\n")[0].slice(0, 200);
+	const errorText = error.split("\n")[0].slice(0, 200);
 
 	const untried = entries.flatMap((item, entry) =>
 		item.seats
@@ -2509,8 +2514,8 @@ const fallFromError = (
 
 	// The seat the next request goes to is the router's own choice for a continuation, made by the same
 	// code with the failed seat cooling: the session's turn, the router's order and its climb rules decide it.
-	const failedKey = seatKey(entries, seat);
-	const cooling = (at: SeatRef): boolean => seatKey(entries, at) === failedKey || isCoolingSeat(entries, at, now);
+	const failedSeatKey = seatKey(entries, seat);
+	const cooling = (at: SeatRef): boolean => seatKey(entries, at) === failedSeatKey || isCoolingSeat(entries, at, now);
 	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
 	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 	const branch = branchOf(ctx);
@@ -2534,20 +2539,20 @@ const fallFromError = (
 					seatToStart: (entry) => startingSeatOf(entries, entry, turn),
 				}).chosen;
 
-	const next = chosenNext && !failedThisTurn.has(seatKey(entries, chosenNext)) && seatKey(entries, chosenNext) !== failedKey ? chosenNext : undefined;
+	const next = chosenNext && !failedThisTurn.has(seatKey(entries, chosenNext)) && seatKey(entries, chosenNext) !== failedSeatKey ? chosenNext : undefined;
 
 	if (next === undefined) {
-		const failedWith = (account: string, key: string): string | undefined =>
-			failedThisTurn.has(key) ? `${account} failed with: ${key === failedKey ? reason : failedThisTurn.get(key)}` : undefined;
+		const failedWith = (account: string, thisSeatKey: string): string | undefined =>
+			failedThisTurn.has(thisSeatKey) ? `${account} failed with: ${thisSeatKey === failedSeatKey ? errorText : failedThisTurn.get(thisSeatKey)}` : undefined;
 
 		const why = [...new Set(entries.flatMap((item, entry) => item.seats.map((account, index) => {
-			const key = seatKey(entries, { entry, seat: index });
+			const thisSeatKey = seatKey(entries, { entry, seat: index });
 
-			const coolingUntil = failedUntil.get(key) ?? 0;
+			const coolingUntil = failedUntil.get(thisSeatKey) ?? 0;
 
-			if (coolingUntil > now && !failedThisTurn.has(key)) {return `${account} failed recently and is skipped ${untilAbout(coolingUntil)}`;}
+			if (coolingUntil > now && !failedThisTurn.has(thisSeatKey)) {return `${account} failed recently and is skipped ${untilAbout(coolingUntil)}`;}
 
-			return failedWith(account, key) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, { entry, seat: index }, now);
+			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, { entry, seat: index }, now);
 		})))].join("; ");
 
 		// The line is shown without a session entry: a message appended after the failed one would
@@ -2559,10 +2564,10 @@ const fallFromError = (
 		return undefined;
 	}
 
-	failedUntil.set(failedKey, Date.now() + FAILED_SEAT_COOLDOWN);
+	failedUntil.set(failedSeatKey, Date.now() + FAILED_SEAT_COOLDOWN);
 
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${failedKey} failed (${reason}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id} at ${seatKey(entries, next)}`);
+		console.error(`chains: ${failedSeatKey} failed (${errorText}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id} at ${seatKey(entries, next)}`);
 	}
 
 	return {
@@ -2570,7 +2575,7 @@ const fallFromError = (
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${model.id}: the request to ${failedKey} failed with: ${reason}. This is a notice, not a new task: the session continues on ${seatKey(entries, next)} and answers the message the user sent.`,
+				content: `chain/${model.id}: the request to ${failedSeatKey} failed with: ${errorText}. This is a notice, not a new task: the session continues on ${seatKey(entries, next)} and answers the message the user sent.`,
 				display: true,
 			},
 		],
@@ -3074,32 +3079,26 @@ const plannedDestination = (
 	turn: number | undefined,
 	now: number,
 ): SeatRef | undefined => {
-	const mayTake = (at: SeatRef): boolean => {
-		const account = limitAt(registry, entries, at);
+	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) && !isCoolingSeat(entries, at, now);
+	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
+	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
-		if (!isAvailable(marks, account, now)) {return false;}
+	// The router's own choice for a new message, with the answering seat as the seat it climbs from
+	// and cooling folded into the seat test, so the destination cannot drift from the route. The
+	// answering seat itself is never the destination: a planned move leaves it, so a choice that
+	// lands back on it means no other seat may take the move.
+	const { chosen } = chooseSeat({
+		entries,
+		reason: "user",
+		previous: seat,
+		mayTake,
+		mayClimb: mayTake,
+		hasUsage,
+		cooling,
+		seatToStart: (entry) => startingSeatOf(entries, entry, turn),
+	});
 
-		if (isPlannedBlocked(planned, marks, account, now)) {return false;}
-
-		return !isCoolingSeat(entries, at, now);
-	};
-
-	for (let entry = 0; entry < seat.entry; entry++) {
-		const climbed = seatsFrom(entries, entry, startingSeatOf(entries, entry, turn)).find(mayTake);
-
-		if (climbed !== undefined) {return climbed;}
-	}
-
-	const order: Array<SeatRef> = [];
-
-	for (let offset = 0; offset < entries.length; offset++) {
-		const entry = (seat.entry + offset) % entries.length;
-		const from = entry === seat.entry ? seat.seat + 1 : startingSeatOf(entries, entry, turn);
-
-		order.push(...seatsFrom(entries, entry, from));
-	}
-
-	return order.find(mayTake);
+	return chosen && (chosen.entry !== seat.entry || chosen.seat !== seat.seat) ? chosen : undefined;
 };
 
 /**
@@ -3154,9 +3153,7 @@ const nextChainAccount = (
 
 	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
 
-	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(registry, entries, at), now);
-
-	const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
+	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
 
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
@@ -3164,27 +3161,7 @@ const nextChainAccount = (
 
 	const seatToStart = (entry: number): number => startingSeatOf(entries, entry, resolvedTurn);
 
-	if (previous) {
-		for (let entry = 0; entry < previous.entry; entry++) {
-			const climbed = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
-
-			if (climbed !== undefined) {return accountAt(entries, climbed);}
-		}
-
-		if (!cooling(previous) && mayTake(previous)) {return accountAt(entries, previous);}
-	}
-
-	const order: Array<SeatRef> = [];
-	const first = previous ? previous.entry : 0;
-
-	for (let i = 0; i < entries.length; i++) {
-		const entry = (first + i) % entries.length;
-		const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
-
-		order.push(...seatsFrom(entries, entry, from));
-	}
-
-	const chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
+	const { chosen } = chooseSeat({ entries, reason: "user", previous, mayTake, mayClimb: mayTake, hasUsage, cooling, seatToStart });
 
 	return chosen === undefined ? undefined : accountAt(entries, chosen);
 };
