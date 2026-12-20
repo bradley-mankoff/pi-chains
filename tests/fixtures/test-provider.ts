@@ -69,6 +69,13 @@
  * the fetch's abort signal still cuts it short, as a real fetch's does.
  * CHAINS_TEST_OPENCODE_GO_USAGE_LOG names a file each request to the usage service is appended to, one
  * line each, so a test can count the requests the extension sent it, whatever the service answered.
+ * CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE names a JSON file holding the payload Token Harbor's allowance
+ * check (GET https://tokenharbor.ai/api/cli/free-tier) returns, so a test can make a failed Token
+ * Harbor request look like a spent Pass or free allowance without asking the real service: this
+ * file stands in for that check at the edge, answering only that URL. Without the file the check
+ * answers 404, as it does for a key it cannot read, so the failure stays an ordinary one.
+ * CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE_LOG names a file each request to the check is appended to, one
+ * line each, so a test can count them.
  *
  * Each request also builds the payload a real provider would send — its model and its
  * messages, its reasoning effort when the request carries one (as a real provider encodes
@@ -195,9 +202,10 @@ const asksForProbe = (context: RequestContext): boolean => {
 const attempts = new Map<string, number>();
 
 /**
- * Stand in for OpenCode Go's usage service: the one URL the extension fetches beside a response,
- * answered from CHAINS_TEST_OPENCODE_GO_USAGE when a test names one and 404 otherwise. Every other
- * fetch goes to the real one untouched.
+ * Stand in for the outside services the extension fetches beside a request: OpenCode Go's usage
+ * service, answered from CHAINS_TEST_OPENCODE_GO_USAGE, and Token Harbor's allowance check,
+ * answered from CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE. Every other fetch goes to the real one
+ * untouched.
  */
 const realFetch = globalThis.fetch;
 

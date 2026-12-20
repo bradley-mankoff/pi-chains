@@ -154,7 +154,12 @@
  * seat or entry as for any usage limit; otherwise, or when the check cannot be read, the
  * failure stays an ordinary one. The check is made only after a failed request, never for the
  * footer or on a timer: the footer reads Token Harbor's weekly use from usage-bar's file, as it
- * does for every login usage-bar covers.
+ * does for every login usage-bar covers. A refusal whose code is model_not_in_plan marks
+ * nothing, because the Pass is fine: the Chain falls to its next seat or entry, one plain line
+ * says the model is not included in the person's Token Harbor plan (once per model per
+ * process), and that model on that login is skipped for the rest of the process, until the
+ * Chains file changes or pi restarts. Token Harbor's two 402 refusals are told apart by their
+ * code, never by their shared status.
  *
  * The pane publishes one footer status under the key chains-usage, describing whatever model
  * the pane is using at that moment: the account's name, how much of one of its windows is spent
@@ -612,6 +617,17 @@ const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
 
+/**
+ * The seats whose model their Token Harbor login's plan does not include, keyed by seatKey
+ * ("account/model"), in this pi process: such a request can never succeed until the person
+ * changes the Chain or the plan, so the seat is skipped until the Chains file changes or pi
+ * restarts, and no usage is marked.
+ */
+const notInPlanSeats = new Set<string>();
+
+/** The not-in-plan seats already announced in this process, so the plain line shows once per model, not once per request or per Chains file change. */
+const notInPlanAnnounced = new Set<string>();
+
 /** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
 const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 
@@ -680,6 +696,16 @@ const TOKEN_HARBOR_ALLOWANCE_URL = "https://tokenharbor.ai/api/cli/free-tier";
 
 /** How long Token Harbor's allowance check may take before it is dropped: a slow check never holds a turn past this. */
 const TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS = 5000;
+
+/** Token Harbor's refusal code for a model the person's Pass does not include. Its other 402 refusal, a spent Pass, is told apart by its own code, never by the shared status. */
+const TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE = "model_not_in_plan";
+
+/**
+ * The code Token Harbor's refusal names in its JSON body, read by pattern so the body's nesting
+ * does not matter. Undefined when the body names none. The HTTP status is never read: both of
+ * Token Harbor's refusals are 402.
+ */
+const tokenHarborErrorCode = (message: string): string | undefined => /"code"\s*:\s*"([^"]+)"/.exec(message)?.[1];
 
 /** The reported length of the 5-hour window, in minutes, by which Codex names it. */
 const FIVE_HOUR_WINDOW_MINUTES = 300;
@@ -1816,6 +1842,9 @@ const usageStatusPublisherOf = (ctx: ExtensionContext, captured: CapturedContext
 /** Whether a seat is cooling after a failure with a non-usage error, until its cooldown ends. */
 const isCoolingSeat = (entries: Chain, at: SeatRef, now: number): boolean => (failedUntil.get(seatKey(entries, at)) ?? 0) > now;
 
+/** Whether a seat is skipped because its model is not in its Token Harbor login's plan, until the Chains file changes or pi restarts. Unlike a cooling seat, it is never taken as a last resort. */
+const isNotInPlanSeat = (entries: Chain, at: SeatRef): boolean => notInPlanSeats.has(seatKey(entries, at));
+
 /** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
 	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
@@ -1940,6 +1969,19 @@ const modeOf = (ctx: ExtensionContext): ExtensionContext["mode"] | undefined => 
 
 /** The mode and session id a handler's ctx names, read while it is live, as plain values that stay readable after the ctx goes stale. */
 const capturedOf = (ctx: ExtensionContext): CapturedContext => ({ mode: modeOf(ctx), session: sessionIdOf(ctx) });
+
+/**
+ * An account's key lookup, started now while its ctx is live and returned as a promise that
+ * rejects rather than throws: a caller that may run after the session is disposed awaits this
+ * promise and never touches the ctx again.
+ */
+const apiKeyLookupOf = (ctx: ExtensionContext, account: string): Promise<string | undefined> => {
+	try {
+		return ctx.modelRegistry.getApiKeyForProvider(account);
+	} catch (error) {
+		return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+	}
+};
 
 /** Whether one routing line is older than the log keeps, by the time the line itself names. A line with no readable time is kept. */
 const isAgedOutOfRoutingLog = (line: string, now: number): boolean => {
@@ -2118,6 +2160,10 @@ const refreshChainsIfChanged = (live: LiveChains, ctx: ExtensionContext, role: s
 	live.stamp = stamp;
 	live.project = { ...live.project, stamp: projectStamp };
 
+	// A changed Chains file may have fixed the model or the seat list, so every not-in-plan
+	// seat is eligible again. The line already shown for one is not repeated (notInPlanAnnounced).
+	notInPlanSeats.clear();
+
 	// Once per change, the way a malformed file is reported at load.
 
 	try {
@@ -2255,10 +2301,30 @@ const claimOf = (state: unknown): Claim | undefined => {
 };
 
 const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
-	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks): string =>
-		`chain/${role} is used up: ${[...new Set(entries.flatMap((entry) => entry.seats.map((account) => limitKeyOf(registry, account, entry.model))))]
-			.map((account) => `${limitLabel(account)} resets at ${new Date(marks[account].resetsAt).toISOString()}`)
-			.join("; ")}`;
+	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks, planned: PlannedMarks, now: number): string => {
+		const seats = entries.flatMap((item, entry) => item.seats.map((_, index): SeatRef => ({ entry, seat: index })));
+
+		const reasons = [
+			...new Set(
+				seats.map((at) => {
+					if (isNotInPlanSeat(entries, at)) {return unavailableReason(registry, marks, planned, entries, at, now);}
+
+					const limitKey = limitAt(registry, entries, at);
+					const mark = marks[limitKey];
+
+					return mark === undefined
+						? `${limitLabel(limitKey)} is unavailable`
+						: `${limitLabel(limitKey)} resets at ${new Date(mark.resetsAt).toISOString()}`;
+				}),
+			),
+		];
+
+		// A Chain held back only by models outside its Token Harbor plan is not "used up": the
+		// Pass is fine, and the person can fix it by changing the Chain, so the line says that.
+		const lead = seats.length > 0 && seats.every((at) => isNotInPlanSeat(entries, at)) ? `chain/${role} cannot run` : `chain/${role} is used up`;
+
+		return `${lead}: ${reasons.join("; ")}`;
+	};
 
 	live.pi.registerVirtualModel<RouterState>({
 		provider: "chain",
@@ -2318,6 +2384,8 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other
 			// failure does; the mark still carries this session's claim, so no other session has taken it since.
 			const hasUsage = (at: SeatRef): boolean => {
+				if (isNotInPlanSeat(entries, at)) {return false;}
+
 				const account = limitAt(ctx.modelRegistry, entries, at);
 				const ownRetry = request.reason === "retry" && claim?.account === account && marks[account]?.triedAt === claim.triedAt;
 
@@ -2372,7 +2440,8 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// stays where it is. Within the entry climbed to, the seat is the session's turn, as for
 			// a fresh entry.
 			const mayClimb = (at: SeatRef): boolean =>
-				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at);
+				!isNotInPlanSeat(entries, at) &&
+				(request.reason === "user" ? mayTake(at) : !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at));
 
 			const { chosen, climbFrom } = chooseSeat({
 				entries,
@@ -2385,7 +2454,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 				seatToStart,
 			});
 
-			if (chosen === undefined) {throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks));}
+			if (chosen === undefined) {throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks, planned, now));}
 
 			const entry = entries[chosen.entry];
 			const account = accountAt(entries, chosen);
@@ -2494,6 +2563,9 @@ const untilAbout = (at: number): string => `until about ${new Date(at).toISOStri
  */
 const unavailableReason = (registry: ModelLookup, marks: Marks, planned: PlannedMarks, entries: Chain, at: SeatRef, now: number): string => {
 	const account = accountAt(entries, at);
+
+	if (isNotInPlanSeat(entries, at)) {return `${account}/${entries[at.entry].model} is not included in the person's Token Harbor plan`;}
+
 	const limitKey = limitAt(registry, entries, at);
 
 	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
@@ -2503,11 +2575,29 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 	return `${account} is unavailable`;
 };
 
+/** The lines a fall shows in place of the ordinary failure notice: one for the session, one for stderr, each given the seat the session continues on. */
+type FallNotice = {
+	session: (next: string) => string;
+	stderr: (next: string) => string;
+};
+
+/** What a fall changes when the failure has its own record: the notice to show, and whether the seat takes the five-minute cooldown. */
+type FallOptions = {
+	notice?: FallNotice;
+	/**
+	 * False for a seat skipped by its own record (not in its Token Harbor login's plan), which a
+	 * Chains file change clears: a cooldown would outlive that change and keep it skipped.
+	 */
+	cool?: boolean;
+};
+
 /**
  * An error that is not a usage limit, such as a reset connection or an overloaded server. The
  * account may still have usage, so it gets no mark. The seat that failed is skipped for
  * FAILED_SEAT_COOLDOWN, and pi is asked for one more request only when an untried seat the router
  * would take is left; otherwise the turn ends with one line saying why each seat is unavailable.
+ * `options` replaces the ordinary wording and cooldown for a failure with its own record, such
+ * as a model outside Token Harbor's plan.
  */
 const fallFromError = (
 	event: AgentBeforeSettleEvent,
@@ -2515,6 +2605,7 @@ const fallFromError = (
 	entries: Chain,
 	seat: SeatRef,
 	error: string,
+	options: FallOptions = {},
 ): AgentBeforeSettleEventResult | undefined => {
 	const model = ctx.model;
 
@@ -2546,14 +2637,19 @@ const fallFromError = (
 	const untried = entries.flatMap((item, entry) =>
 		item.seats
 			.map((account, index): SeatRef => ({ entry, seat: index }))
-			.filter((at) => !failedThisTurn.has(seatKey(entries, at)) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now)),
+			.filter(
+				(at) =>
+					!isNotInPlanSeat(entries, at) &&
+					!failedThisTurn.has(seatKey(entries, at)) &&
+					mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
+			),
 	);
 
 	// The seat the next request goes to is the router's own choice for a continuation, made by the same
 	// code with the failed seat cooling: the session's turn, the router's order and its climb rules decide it.
 	const failedSeatKey = seatKey(entries, seat);
 	const cooling = (at: SeatRef): boolean => seatKey(entries, at) === failedSeatKey || isCoolingSeat(entries, at, now);
-	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
+	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
 	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 	const branch = branchOf(ctx);
 	const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
@@ -2569,8 +2665,8 @@ const fallFromError = (
 					entries,
 					reason: "continuation",
 					previous: answered ? seatRefOf(entries, answered) : undefined,
-					mayTake: (at) => mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
-					mayClimb: (at) => !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at),
+					mayTake: (at) => !isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
+					mayClimb: (at) => !isNotInPlanSeat(entries, at) && !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at),
 					hasUsage,
 					cooling,
 					seatToStart: (entry) => startingSeatOf(entries, entry, turn),
@@ -2583,13 +2679,18 @@ const fallFromError = (
 			failedThisTurn.has(thisSeatKey) ? `${account} failed with: ${thisSeatKey === failedSeatKey ? errorText : failedThisTurn.get(thisSeatKey)}` : undefined;
 
 		const why = [...new Set(entries.flatMap((item, entry) => item.seats.map((account, index) => {
-			const thisSeatKey = seatKey(entries, { entry, seat: index });
+			const at: SeatRef = { entry, seat: index };
+			const thisSeatKey = seatKey(entries, at);
+
+			// A model outside its Token Harbor plan is named as such even on the turn it failed:
+			// the raw refusal hides the one thing the person can change.
+			if (isNotInPlanSeat(entries, at)) {return unavailableReason(ctx.modelRegistry, marks, planned, entries, at, now);}
 
 			const coolingUntil = failedUntil.get(thisSeatKey) ?? 0;
 
 			if (coolingUntil > now && !failedThisTurn.has(thisSeatKey)) {return `${account} failed recently and is skipped ${untilAbout(coolingUntil)}`;}
 
-			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, { entry, seat: index }, now);
+			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, at, now);
 		})))].join("; ");
 
 		// The line is shown without a session entry: a message appended after the failed one would
@@ -2601,10 +2702,15 @@ const fallFromError = (
 		return undefined;
 	}
 
-	failedUntil.set(failedSeatKey, Date.now() + FAILED_SEAT_COOLDOWN);
+	if (options.cool !== false) {failedUntil.set(failedSeatKey, Date.now() + FAILED_SEAT_COOLDOWN);}
+
+	const nextKey = seatKey(entries, next);
 
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${failedSeatKey} failed (${errorText}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id} at ${seatKey(entries, next)}`);
+		console.error(
+			options.notice?.stderr(nextKey) ??
+				`chains: ${failedSeatKey} failed (${errorText}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id} at ${nextKey}`,
+		);
 	}
 
 	return {
@@ -2612,12 +2718,62 @@ const fallFromError = (
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${model.id}: the request to ${failedSeatKey} failed with: ${errorText}. This is a notice, not a new task: the session continues on ${seatKey(entries, next)} and answers the message the user sent.`,
+				content:
+					options.notice?.session(nextKey) ??
+					`chain/${model.id}: the request to ${failedSeatKey} failed with: ${errorText}. This is a notice, not a new task: the session continues on ${nextKey} and answers the message the user sent.`,
 				display: true,
 			},
 		],
 		continue: true,
 	};
+};
+
+/**
+ * The lines for a fall from a model outside its Token Harbor plan. The first refusal of a model
+ * explains the plan once; a later one is short, because the skip lasts until the Chains file
+ * changes or pi restarts, not the ordinary five-minute cooldown.
+ */
+const notInPlanNotice = (key: string, role: string, first: boolean): FallNotice =>
+	first
+		? {
+				session: (next) =>
+					`chain/${role}: ${key} is not included in the person's Token Harbor plan, so it is skipped until the Chains file changes or pi restarts. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
+				stderr: (next) =>
+					`chains: ${key} is not included in the person's Token Harbor plan; skipping it until the Chains file changes or pi restarts, continuing on chain/${role} at ${next}`,
+			}
+		: {
+				session: (next) =>
+					`chain/${role}: ${key} is still skipped, because the Token Harbor plan does not include it. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
+				stderr: (next) =>
+					`chains: ${key} is not in the Token Harbor plan; still skipping it until the Chains file changes or pi restarts, continuing on chain/${role} at ${next}`,
+			};
+
+/**
+ * Record that one model is not included in its Token Harbor login's plan, and fall to the next
+ * seat or entry. Nothing is marked used up: the Pass is fine, and the login's other models still
+ * work. The seat is skipped until the Chains file changes or pi restarts, and the plain line
+ * saying so is shown once per model per process.
+ */
+const skipNotInPlanSeat = (
+	event: AgentBeforeSettleEvent,
+	ctx: ExtensionContext,
+	role: string,
+	entries: Chain,
+	seat: SeatRef,
+	error: string,
+): AgentBeforeSettleEventResult | undefined => {
+	const key = seatKey(entries, seat);
+	const announced = notInPlanAnnounced.has(key);
+
+	notInPlanSeats.add(key);
+
+	const result = fallFromError(event, ctx, entries, seat, error, { cool: false, notice: notInPlanNotice(key, role, !announced) });
+
+	// Both the fall notice and the turn-ending summary name the plan, so a later refusal of this
+	// model is a repeat, whichever path this one took.
+	notInPlanAnnounced.add(key);
+
+	return result;
 };
 
 /** One OpenCode Go usage meter (its rolling or its weekly one): its percent spent and its reset time. Undefined when the meter holds no percent. */
@@ -2903,13 +3059,7 @@ const onProviderResponse = (
 
 		// The account's key lookup, started now while the ctx is live; awaiting this promise when
 		// the fetch runs never touches the ctx again.
-		let apiKeyLookup: Promise<string | undefined>;
-
-		try {
-			apiKeyLookup = ctx.modelRegistry.getApiKeyForProvider(routed.provider);
-		} catch (error) {
-			apiKeyLookup = Promise.reject(error instanceof Error ? error : new Error(String(error)));
-		}
+		const apiKeyLookup = apiKeyLookupOf(ctx, routed.provider);
 
 		const threshold = moveThresholds[routed.account] ?? defaultMoveAtPercent([], [routed.baseUrl]);
 
@@ -3170,8 +3320,11 @@ const plannedDestination = (
 	turn: number | undefined,
 	now: number,
 ): SeatRef | undefined => {
-	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) && !isCoolingSeat(entries, at, now);
-	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
+	const mayTake = (at: SeatRef): boolean =>
+		!isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) && !isCoolingSeat(entries, at, now);
+
+	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
+
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
 	// The router's own choice for a new message, with the answering seat as the seat it climbs from
@@ -3249,9 +3402,9 @@ const nextChainAccount = (
 ): string | undefined => {
 	const now = Date.now();
 
-	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
+	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
 
-	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
+	const mayTake = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
 
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
@@ -3538,7 +3691,11 @@ type ResumeState = { timers: ResumeTimers; stops: PendingUsageStops };
 /** The key a pane's per-session state is filed under: its session id, or none. */
 const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
 
-/** Whether an assistant error message is the route's used-up stop for this role: every entry used up, so the run ended there. */
+/**
+ * Whether an assistant error message is the route's used-up stop for this role: every entry used up, so the run ended there.
+ * The route's other stop error, "cannot run" for a Chain held back only by models outside a Token Harbor plan, is deliberately
+ * not one: no mark will bring those seats back, so no resume timer is armed for it.
+ */
 const isUsedUpStop = (errorMessage: string | undefined, role: string): boolean => errorMessage?.startsWith(`chain/${role} is used up`) ?? false;
 
 /**
@@ -3951,14 +4108,14 @@ const onBeforeAgentStart = (
  * without it the next request would reach the same used-up account again, so the turn stops.
  */
 const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, resetsAt: number): AgentBeforeSettleEventResult | undefined => {
-	const account = limitAt(ctx.modelRegistry, entries, seat);
+	const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 
 	try {
-		markUsedUp(account, resetsAt, ctx.mode);
+		markUsedUp(limitKey, resetsAt, ctx.mode);
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
-			console.error(`chains: cannot mark ${account} used up in ${accountsPath()}: ${errorMessage(error)}; stopping`);
+			console.error(`chains: cannot mark ${limitKey} used up in ${accountsPath()}: ${errorMessage(error)}; stopping`);
 		}
 
 		return undefined;
@@ -3969,7 +4126,7 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
 	const resetsAtText = new Date(resetsAt).toISOString();
 
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${limitLabel(account)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
+		console.error(`chains: ${limitLabel(limitKey)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
 	}
 
 	return {
@@ -3977,7 +4134,7 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${role}: ${isFreeLimitKey(account) ? "" : "the account "}${limitLabel(account)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				content: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${limitLabel(limitKey)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
 				display: true,
 			},
 		],
@@ -4036,15 +4193,13 @@ const onBeforeSettle = async (
 	// Token Harbor's refusal wording is not documented, so its allowance check decides, not the
 	// message: the check is read only here, after a failed request, never for the footer or a timer.
 	if (baseUrlAt(ctx.modelRegistry, entries, seat).startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {
-		let apiKeyLookup: Promise<string | undefined>;
-
-		try {
-			apiKeyLookup = ctx.modelRegistry.getApiKeyForProvider(accountAt(entries, seat));
-		} catch (error) {
-			apiKeyLookup = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+		// Its two refusals share HTTP 402, so the code decides between them: a model outside
+		// the plan marks nothing and is skipped, while any other refusal is settled by the check.
+		if (tokenHarborErrorCode(last.errorMessage) === TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE) {
+			return skipNotInPlanSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		const allowance = await fetchTokenHarborAllowance(apiKeyLookup);
+		const allowance = await fetchTokenHarborAllowance(apiKeyLookupOf(ctx, accountAt(entries, seat)));
 		const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 		const spent = allowance !== undefined && (isFreeLimitKey(limitKey) ? allowance.freeExhausted : allowance.planExhausted);
 

@@ -2033,9 +2033,13 @@ test("a login named opencode-go-* that is not on OpenCode Go's base URL keeps on
 	assert.deepEqual(Object.keys(run.accounts), ["opencode-go-decoy"]);
 });
 
-/** The refusal Token Harbor sent on 2026-12-20 when the Pass's weekly allowance was spent: it names no "usage limit" wording pi-chains could rely on. */
+/** The refusal Token Harbor sent on 2026-12-20 when the Pass's weekly allowance was spent: it names no "usage limit" wording pi-chains could rely on, and its code, not its 402 status, is what tells it apart from an uncovered model. */
 const TOKEN_HARBOR_PASS_REFUSAL =
-	`402: {"message":"Your Pass allowance for this period is used up, and your account is set not to spend wallet balance beyond it. Turn on "Keep working after my pass allowance runs out" to continue at."}`;
+	`402: {"message":"Your Pass allowance for this period is used up, and your account is set not to spend wallet balance beyond it. Turn on "Keep working after my pass allowance runs out" to continue at.","type":"invalid_request_error","code":"plan_allowance_exhausted"}`;
+
+/** The refusal Token Harbor sends for a model the person's Pass does not include, measured 2026-12-19: the same 402 status as a spent Pass, with code model_not_in_plan. */
+const TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL =
+	`402: {"message":"'muse-ember-1.1' isn't included in your current subscription (Agent Pass). Your Pass itself is fine and nothing was charged.","type":"invalid_request_error","code":"model_not_in_plan"}`;
 
 /** A future reset time for Token Harbor's two allowances, three days out. */
 const tokenHarborResetAt = (): string => new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
@@ -2238,6 +2242,193 @@ test("a Token Harbor login under another name is known by its base URL and waits
 		]);
 		assert.equal(run.accounts["harbor-b"], resetAt);
 		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Token Harbor refusal for a model outside the plan falls to the next entry and marks nothing used up (pi-chains-okq.14.2)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		// A spent Pass allowance would mark the login used up, but the refusal's code says the model is the problem.
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.accounts, {});
+		// The code decides, never the status: no allowance check is made for this refusal.
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a model outside Token Harbor's plan falls to the next seat of the same entry (pi-chains-okq.14.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("muse-ember-1.1", ["tokenharbor", "opencode-go"])] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		// A spent Pass allowance would mark the login used up, but the refusal's code says the model is the problem.
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true }),
+	});
+
+	assertReached(run, [
+		["tokenharbor", "muse-ember-1.1", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("a model outside Token Harbor's plan leaves the login's other models usable (pi-chains-okq.14.2)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "tokenharbor/deepseek-v4.1-flash", thinking: "high" },
+			],
+		}),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		// A spent Pass allowance would mark the whole login used up, but the refusal's code says the model is the problem.
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true }),
+	});
+
+	assertReached(run, [
+		["tokenharbor", "muse-ember-1.1", "high"],
+		["tokenharbor", "deepseek-v4.1-flash", "high"],
+	]);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("a model outside Token Harbor's plan is not tried again in the same process, and a Chains file change makes it eligible again (pi-chains-okq.14.2)", async () => {
+	const chainsFile = JSON.stringify({
+		work: [
+			{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+			{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+		],
+	});
+
+	const workspace = makeWorkspace({
+		chainsFile,
+		// Only the first Token Harbor request is refused, so a second one would answer and show it was tried.
+		failures: { "tokenharbor/muse-ember-1.1": { message: TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL, times: 1 } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say again", after: () => rewriteChainsFile(workspace, chainsFile) },
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+			["tokenharbor", "muse-ember-1.1", "high"],
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a model outside Token Harbor's plan with no seat left ends the turn with the plan line, and the next request is not called used up (pi-chains-okq.14.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "tokenharbor/muse-ember-1.1", thinking: "high" }] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }]);
+
+		// With no seat left, the turn's own line names the plan rather than only the raw refusal.
+		assert.match(run.stderr, /every model of the Chain is unavailable right now, so the turn ends: .*not included in the person's Token Harbor plan/);
+
+		const errors = run.session.flatMap((entry) => (entry.message?.stopReason === "error" ? [entry.message.errorMessage ?? ""] : []));
+		const routeError = errors.at(-1) ?? "";
+
+		// The next request names the model outside the plan, never claiming the login is used up.
+		assert.match(routeError, /not included in the person's Token Harbor plan/);
+		assert.doesNotMatch(routeError, /is used up/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("the line that a model is not in Token Harbor's plan shows once per model per process, not once per request (pi-chains-okq.14.2)", async () => {
+	const chainsFile = JSON.stringify({
+		work: [
+			{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+			{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+		],
+	});
+
+	const workspace = makeWorkspace({
+		chainsFile,
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		// The second message reaches the model again only because the Chains file changed,
+		// which clears the skip; the line it already showed is not repeated.
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say again", after: () => rewriteChainsFile(workspace, chainsFile) },
+			{ prompt: "say once more" },
+		]);
+
+		const planLines = run.session.filter(
+			(entry) => entry.type === "custom_message" && (entry.content ?? "").includes("not included in the person's Token Harbor plan"),
+		);
+
+		assert.equal(planLines.length, 1, JSON.stringify(run.session));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a repeated not-in-plan refusal after a Chains file change is not reported as a five-minute skip (pi-chains-okq.14.2)", async () => {
+	const chainsFile = JSON.stringify({
+		work: [
+			{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+			{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+		],
+	});
+
+	const workspace = makeWorkspace({
+		chainsFile,
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say again", after: () => rewriteChainsFile(workspace, chainsFile) },
+			{ prompt: "say once more" },
+		]);
+
+		// The skip lasts until the Chains file changes or pi restarts: no five-minute cooldown is set,
+		// so the repeated refusal says what really happens instead of the ordinary line.
+		assert.doesNotMatch(run.stderr, /skipping it for 5 minutes/);
+		assert.equal(
+			run.stderr.split("\n").filter((line) => line.includes("is not in the Token Harbor plan; still skipping it")).length,
+			1,
+			run.stderr,
+		);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
