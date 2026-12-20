@@ -466,7 +466,8 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"zen-b": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
 		"opencode-go-decoy": [model("subq-savant-1.4-free")],
 		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
-		antigravity: [model("pro")],
+		// Both Helium models share the login's one weekly limit, as agy has one meter for all its models.
+		antigravity: [model("pro"), model("gemini-helium-xhigh"), model("gemini-helium-medium")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
