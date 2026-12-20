@@ -446,6 +446,8 @@ export default function testProvider(pi: ExtensionAPI): void {
 	// the login is called.
 	const accounts: Record<string, ReturnType<typeof model>[]> = {
 		test: [model("alpha"), model("beta")],
+		"test-a": [model("alpha")],
+		"test-b": [model("beta")],
 		"codex-a": [model("terra"), model("luna")],
 		"codex-b": [model("terra"), model("sol")],
 		"claude-bridge": [model("opus"), model("claude-opus-5-5")],

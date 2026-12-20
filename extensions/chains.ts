@@ -240,9 +240,11 @@
  *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
- * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process and continues on the next
- * seat or entry. A turn stops once every distinct seat of the Chain has failed in it, so a Chain
- * that fails everywhere ends with the last error instead of looping.
+ * extension skips that seat for FAILED_SEAT_COOLDOWN in this pi process. When an untried seat the
+ * router would take for a new message (usage left, no planned block) remains in the turn, the
+ * session continues on the next seat or entry, named in its notice. When no such seat remains,
+ * the turn ends after that failed request with one line saying why each seat is unavailable, so a
+ * Chain that fails or is held back everywhere ends instead of looping.
  *
  * Every role's model is registered when pi loads this extension, and the entries behind a
  * registered role live in a holder the router reads at each request: before routing, the
@@ -347,6 +349,7 @@ import type {
 	InputEvent,
 	InputEventResult,
 	ModelSelectEvent,
+	ModelRouteReason,
 	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -1759,10 +1762,6 @@ const clearUsageStatus = (sessionKey: string): void => {
 /** The "provider/model" a seat sends requests to, the key a failed seat is recorded under. */
 const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, at)}/${entries[at.entry].model}`;
 
-/** How many distinct seats a Chain has: the same model on two accounts is two seats. */
-const distinctSeats = (entries: Chain): number =>
-	new Set(entries.flatMap((entry, index) => entry.seats.map((_, seat) => seatKey(entries, { entry: index, seat })))).size;
-
 /** The seat a SeatRef names, in the words a routing line uses: its account and its model. */
 const routingSeatOf = (entries: Chain, at: SeatRef): RoutingSeat => ({ account: accountAt(entries, at), model: entries[at.entry].model });
 
@@ -1784,6 +1783,20 @@ const isCoolingSeat = (entries: Chain, at: SeatRef, now: number): boolean => (fa
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
 	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
 
+/**
+ * Whether an account may take a request without leaning on a planned mark: it has usage and carries no
+ * live planned block. The router's choice of seat and the check after a failed request both ask this,
+ * so they cannot disagree. `hasUsage` defaults to the account's marks and is given when the caller knows
+ * of one more way in, such as the session's own claimed retry.
+ */
+const mayTakeAccount = (
+	marks: Marks,
+	planned: PlannedMarks,
+	account: string,
+	now: number,
+	hasUsage: boolean = isAvailable(marks, account, now),
+): boolean => hasUsage && !isPlannedBlocked(planned, marks, account, now);
+
 /** One entry's seats in the order a session tries them from a starting seat: that seat first, then round the entry. */
 const seatsFrom = (entries: Chain, entry: number, from: number): Array<SeatRef> =>
 	entries[entry].seats.map((_, offset) => ({ entry, seat: (from + offset) % entries[entry].seats.length }));
@@ -1804,6 +1817,67 @@ const firstSeatInOrder = (
 	cooling: (at: SeatRef) => boolean,
 ): SeatRef | undefined =>
 	order.find((at) => mayTake(at) && !cooling(at)) ?? order.find(mayTake) ?? order.find((at) => hasUsage(at) && !cooling(at)) ?? order.find(hasUsage);
+
+/** What the router's choice of seat reads: the Chain, the reason for the request, and the tests it applies to each seat. */
+type SeatChoice = {
+	entries: Chain;
+	reason: ModelRouteReason;
+	/** The seat the latest successful answer came from, or the one a retry failed on. */
+	previous: SeatRef | undefined;
+	mayTake: (at: SeatRef) => boolean;
+	mayClimb: (at: SeatRef) => boolean;
+	hasUsage: (at: SeatRef) => boolean;
+	cooling: (at: SeatRef) => boolean;
+	seatToStart: (entry: number) => number;
+};
+
+/** The seat the router chose, and the seat it climbed from when it climbed. */
+type SeatChosen = { chosen: SeatRef | undefined; climbFrom: SeatRef | undefined };
+
+/**
+ * The seat the router sends a request to, and the seat it climbed from when it climbed. On any
+ * request but a pi retry it climbs back to the highest entry above `previous` with a seat that
+ * mayClimb and is not cooling (within that entry, from the session's turn); otherwise it stays on
+ * `previous` while its seat may take the request (a person's message) or has usage (any other
+ * request, so a turn finishes where it runs); otherwise it tries the rest of the previous entry,
+ * then the later entries, then round the Chain, in firstSeatInOrder's tiers. The route and the
+ * check after a failed request both call this, so the notice names the seat the request reaches.
+ */
+const chooseSeat = (choice: SeatChoice): SeatChosen => {
+	const { entries, reason, previous, mayTake, mayClimb, hasUsage, cooling, seatToStart } = choice;
+
+	let chosen: SeatRef | undefined;
+	let climbFrom: SeatRef | undefined;
+
+	if (reason !== "retry" && previous) {
+		for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
+			// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
+			if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
+
+			chosen = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
+		}
+
+		if (chosen !== undefined) {climbFrom = previous;}
+	}
+
+	chosen ??= previous && !cooling(previous) && (reason === "user" ? mayTake(previous) : hasUsage(previous)) ? previous : undefined;
+
+	if (chosen === undefined) {
+		const order: Array<SeatRef> = [];
+		const first = previous ? previous.entry : 0;
+
+		for (let i = 0; i < entries.length; i++) {
+			const entry = (first + i) % entries.length;
+			const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
+
+			order.push(...seatsFrom(entries, entry, from));
+		}
+
+		chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
+	}
+
+	return { chosen, climbFrom };
+};
 
 /** The session a log line names, when the context names one. */
 const sessionIdOf = (ctx: ExtensionContext): string | null => {
@@ -2221,7 +2295,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 
 			/** Whether a seat may take this request without leaning on a planned mark. */
-			const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
+			const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now, hasUsage(at));
 
 			// A seat that failed with a non-usage error is skipped until its cooldown ends, unless no other seat is left.
 			const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
@@ -2263,43 +2337,16 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			const mayClimb = (at: SeatRef): boolean =>
 				request.reason === "user" ? mayTake(at) : !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at);
 
-			let chosen: SeatRef | undefined;
-			let climbFrom: SeatRef | undefined;
-
-			if (request.reason !== "retry" && previous) {
-				for (let entry = 0; entry < previous.entry && chosen === undefined; entry++) {
-					// A seat is taken only from an entry with a usable seat, so an unusable entry costs this session no turn.
-					if (!entries[entry].seats.some((_, seat) => mayClimb({ entry, seat }) && !cooling({ entry, seat }))) {continue;}
-
-					chosen = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayClimb(at) && !cooling(at));
-				}
-
-				if (chosen !== undefined) {climbFrom = previous;}
-			}
-
-			// Stay on the seat that answered last while its account has usage: switching costs the
-			// prompt cache. A planned mark does not move a session partway through its turn: a
-			// continuation, a retry and a direct request stay on that seat even when its account is
-			// past its threshold, so the turn finishes there, and the move happens on the person's
-			// next message, whose route skips a planned account by mayTake. Once it runs out, try the
-			// entry's other seats, which keep the same model, then the Chain's later entries, then
-			// round the Chain again in case a mark expired.
-			chosen ??=
-				previous && !cooling(previous) && (request.reason === "user" ? mayTake(previous) : hasUsage(previous)) ? previous : undefined;
-
-			if (chosen === undefined) {
-				const order: Array<SeatRef> = [];
-				const first = previous ? previous.entry : 0;
-
-				for (let i = 0; i < entries.length; i++) {
-					const entry = (first + i) % entries.length;
-					const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
-
-					order.push(...seatsFrom(entries, entry, from));
-				}
-
-				chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
-			}
+			const { chosen, climbFrom } = chooseSeat({
+				entries,
+				reason: request.reason,
+				previous,
+				mayTake,
+				mayClimb,
+				hasUsage,
+				cooling,
+				seatToStart,
+			});
 
 			if (chosen === undefined) {throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks));}
 
@@ -2400,10 +2447,30 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 	});
 };
 
+/** The "until about HH:MM UTC" phrase for a reset time. */
+const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
+
+/**
+ * Why a seat that did not fail this turn cannot take the next request, in plain words, as of one
+ * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
+ * names the limit that holds the seat back, not the bare account.
+ */
+const unavailableReason = (registry: ModelLookup, marks: Marks, planned: PlannedMarks, entries: Chain, at: SeatRef, now: number): string => {
+	const account = accountAt(entries, at);
+	const limitKey = limitAt(registry, entries, at);
+
+	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
+
+	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
+
+	return `${account} is unavailable`;
+};
+
 /**
  * An error that is not a usage limit, such as a reset connection or an overloaded server. The
  * account may still have usage, so it gets no mark. The seat that failed is skipped for
- * FAILED_SEAT_COOLDOWN, and pi is asked for one more request that goes to the next seat or entry.
+ * FAILED_SEAT_COOLDOWN, and pi is asked for one more request only when an untried seat the router
+ * would take is left; otherwise the turn ends with one line saying why each seat is unavailable.
  */
 const fallFromError = (
 	event: AgentBeforeSettleEvent,
@@ -2417,36 +2484,90 @@ const fallFromError = (
 	if (!model) {return undefined;}
 
 	// Every failure of this turn, back to the user's message: a retry of one seat counts once.
-	const failedThisTurn = new Set<string>();
+	const failedThisTurn = new Map<string, string>();
 
 	for (const message of [...event.context.contextMessages].reverse()) {
 		if (message.role === "user") {break;}
 
-		if (message.role === "assistant" && message.stopReason === "error") {failedThisTurn.add(`${message.provider}/${message.model}`);}
+		if (message.role === "assistant" && message.stopReason === "error") {
+			const seenKey = `${message.provider}/${message.model}`;
+
+			if (!failedThisTurn.has(seenKey)) {failedThisTurn.set(seenKey, (message.errorMessage ?? "").split("\n")[0].slice(0, 200));}
+		}
 	}
 
-	if (failedThisTurn.size >= distinctSeats(entries)) {return undefined;}
-
-	// When every seat whose account has usage already failed in this turn, the router could only
-	// send the next request back to a failed seat, so the turn ends here. Without this a Chain
-	// whose other accounts were used up retried its one live seat without end (2026-11-18).
-	const marks = marksOf(readAccountsFile(ctx.mode));
+	// When no seat the router would take for the next request is left untried in this turn, the router
+	// could only send the next request back to a failed seat, so the turn ends here. Without this a Chain
+	// whose other accounts were used up retried its one live seat without end (2026-11-18), and one whose
+	// other accounts were planned-blocked did the same, about 70 requests in ten minutes (2026-12-18).
+	const file = readAccountsFile(ctx.mode);
+	const marks = marksOf(file);
+	const planned = plannedMarksOf(file);
 	const now = Date.now();
+	const errorText = error.split("\n")[0].slice(0, 200);
 
-	const fresh = entries.some((item, entry) =>
-		item.seats.some(
-			(account, index) => isAvailable(marks, limitKeyOf(ctx.modelRegistry, account, item.model), now) && !failedThisTurn.has(seatKey(entries, { entry, seat: index })),
-		),
+	const untried = entries.flatMap((item, entry) =>
+		item.seats
+			.map((account, index): SeatRef => ({ entry, seat: index }))
+			.filter((at) => !failedThisTurn.has(seatKey(entries, at)) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now)),
 	);
 
-	if (!fresh) {return undefined;}
+	// The seat the next request goes to is the router's own choice for a continuation, made by the same
+	// code with the failed seat cooling: the session's turn, the router's order and its climb rules decide it.
+	const failedSeatKey = seatKey(entries, seat);
+	const cooling = (at: SeatRef): boolean => seatKey(entries, at) === failedSeatKey || isCoolingSeat(entries, at, now);
+	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
+	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
+	const branch = branchOf(ctx);
+	const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
+	const turn = sessionSeatTurnOf(ctx, model.id) ?? peekSeatTurn(ctx.mode);
 
-	const key = seatKey(entries, seat);
-	failedUntil.set(key, Date.now() + FAILED_SEAT_COOLDOWN);
-	const reason = error.split("\n")[0].slice(0, 200);
+	// A seat that failed in this turn is never the next one: when every untried seat is cooling from an
+	// earlier turn, the router's second tier can hand back the seat that just failed, and the session
+	// would ask for it again until another seat's cooldown ended.
+	const chosenNext =
+		untried.length === 0
+			? undefined
+			: chooseSeat({
+					entries,
+					reason: "continuation",
+					previous: answered ? seatRefOf(entries, answered) : undefined,
+					mayTake: (at) => mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
+					mayClimb: (at) => !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at),
+					hasUsage,
+					cooling,
+					seatToStart: (entry) => startingSeatOf(entries, entry, turn),
+				}).chosen;
+
+	const next = chosenNext && !failedThisTurn.has(seatKey(entries, chosenNext)) && seatKey(entries, chosenNext) !== failedSeatKey ? chosenNext : undefined;
+
+	if (next === undefined) {
+		const failedWith = (account: string, thisSeatKey: string): string | undefined =>
+			failedThisTurn.has(thisSeatKey) ? `${account} failed with: ${thisSeatKey === failedSeatKey ? errorText : failedThisTurn.get(thisSeatKey)}` : undefined;
+
+		const why = [...new Set(entries.flatMap((item, entry) => item.seats.map((account, index) => {
+			const thisSeatKey = seatKey(entries, { entry, seat: index });
+
+			const coolingUntil = failedUntil.get(thisSeatKey) ?? 0;
+
+			if (coolingUntil > now && !failedThisTurn.has(thisSeatKey)) {return `${account} failed recently and is skipped ${untilAbout(coolingUntil)}`;}
+
+			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, { entry, seat: index }, now);
+		})))].join("; ");
+
+		// The line is shown without a session entry: a message appended after the failed one would
+		// turn a failed run into one that ends well, and pi's exit status would hide the failure.
+		const line = `chain/${model.id}: every model of the Chain is unavailable right now, so the turn ends: ${why}.`;
+
+		if (ctx.mode === "tui") {ctx.ui.notify(line, "warning");} else {console.error(line);}
+
+		return undefined;
+	}
+
+	failedUntil.set(failedSeatKey, Date.now() + FAILED_SEAT_COOLDOWN);
 
 	if (ctx.mode !== "tui") {
-		console.error(`chains: ${key} failed (${reason}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id}`);
+		console.error(`chains: ${failedSeatKey} failed (${errorText}); skipping it for ${FAILED_SEAT_COOLDOWN / 60_000} minutes, continuing on chain/${model.id} at ${seatKey(entries, next)}`);
 	}
 
 	return {
@@ -2454,7 +2575,7 @@ const fallFromError = (
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${model.id}: the request to ${key} failed with: ${reason}. This is a notice, not a new task: the session continues on the next seat or entry of the Chain and answers the message the user sent.`,
+				content: `chain/${model.id}: the request to ${failedSeatKey} failed with: ${errorText}. This is a notice, not a new task: the session continues on ${seatKey(entries, next)} and answers the message the user sent.`,
 				display: true,
 			},
 		],
@@ -2958,32 +3079,28 @@ const plannedDestination = (
 	turn: number | undefined,
 	now: number,
 ): SeatRef | undefined => {
-	const mayTake = (at: SeatRef): boolean => {
-		const account = limitAt(registry, entries, at);
+	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) && !isCoolingSeat(entries, at, now);
+	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
+	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
-		if (!isAvailable(marks, account, now)) {return false;}
+	// The router's own choice for a new message, with the answering seat as the seat it climbs from
+	// and cooling folded into the seat test, so the destination cannot drift from the route. The
+	// answering seat itself is never the destination: a planned move leaves it, so a choice that
+	// lands back on it means no other seat may take the move. A planned move also never lands on a
+	// seat that already carries a planned mark, so the choice's usage-only fallback tiers do not
+	// count here: only a seat that passes mayTake is a destination.
+	const { chosen } = chooseSeat({
+		entries,
+		reason: "user",
+		previous: seat,
+		mayTake,
+		mayClimb: mayTake,
+		hasUsage,
+		cooling,
+		seatToStart: (entry) => startingSeatOf(entries, entry, turn),
+	});
 
-		if (isPlannedBlocked(planned, marks, account, now)) {return false;}
-
-		return !isCoolingSeat(entries, at, now);
-	};
-
-	for (let entry = 0; entry < seat.entry; entry++) {
-		const climbed = seatsFrom(entries, entry, startingSeatOf(entries, entry, turn)).find(mayTake);
-
-		if (climbed !== undefined) {return climbed;}
-	}
-
-	const order: Array<SeatRef> = [];
-
-	for (let offset = 0; offset < entries.length; offset++) {
-		const entry = (seat.entry + offset) % entries.length;
-		const from = entry === seat.entry ? seat.seat + 1 : startingSeatOf(entries, entry, turn);
-
-		order.push(...seatsFrom(entries, entry, from));
-	}
-
-	return order.find(mayTake);
+	return chosen && mayTake(chosen) && (chosen.entry !== seat.entry || chosen.seat !== seat.seat) ? chosen : undefined;
 };
 
 /**
@@ -3038,9 +3155,7 @@ const nextChainAccount = (
 
 	const hasUsage = (at: SeatRef): boolean => isAvailable(marks, limitAt(registry, entries, at), now);
 
-	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(registry, entries, at), now);
-
-	const mayTake = (at: SeatRef): boolean => hasUsage(at) && !plannedBlocked(at);
+	const mayTake = (at: SeatRef): boolean => mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
 
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
@@ -3048,27 +3163,7 @@ const nextChainAccount = (
 
 	const seatToStart = (entry: number): number => startingSeatOf(entries, entry, resolvedTurn);
 
-	if (previous) {
-		for (let entry = 0; entry < previous.entry; entry++) {
-			const climbed = seatsFrom(entries, entry, seatToStart(entry)).find((at) => mayTake(at) && !cooling(at));
-
-			if (climbed !== undefined) {return accountAt(entries, climbed);}
-		}
-
-		if (!cooling(previous) && mayTake(previous)) {return accountAt(entries, previous);}
-	}
-
-	const order: Array<SeatRef> = [];
-	const first = previous ? previous.entry : 0;
-
-	for (let i = 0; i < entries.length; i++) {
-		const entry = (first + i) % entries.length;
-		const from = previous && entry === previous.entry ? previous.seat + 1 : seatToStart(entry);
-
-		order.push(...seatsFrom(entries, entry, from));
-	}
-
-	const chosen = firstSeatInOrder(order, mayTake, hasUsage, cooling);
+	const { chosen } = chooseSeat({ entries, reason: "user", previous, mayTake, mayClimb: mayTake, hasUsage, cooling, seatToStart });
 
 	return chosen === undefined ? undefined : accountAt(entries, chosen);
 };
