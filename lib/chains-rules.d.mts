@@ -23,6 +23,9 @@ export declare const CLAUDE_APIS: ReadonlySet<string>;
 /** The API a Codex account's models use. */
 export declare const CODEX_API: string;
 
+/** The API a Muse Code login's models use. */
+export declare const MUSE_CODE_API: string;
+
 /** The other API that takes a service tier. */
 export declare const OPENAI_RESPONSES_API: string;
 

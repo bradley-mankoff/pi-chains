@@ -1931,6 +1931,85 @@ test("a bare RESOURCE_EXHAUSTED (code 429) from the Antigravity login stays an o
 	assert.deepEqual(run.accounts, {});
 });
 
+/**
+ * The Muse Code login the bridge pi-muse-subscription registers: one login, two models, one
+ * account-wide allowance. Its name is not muse, since the API its models speak decides which
+ * login is Muse Code.
+ */
+const MUSE_LOGIN = "meta-muse";
+
+/**
+ * Meta's refusal when the Muse Code plan's allowance runs out, as the bridge passes its text to
+ * pi: the ISO reset time in the text when it names one, never the structured field.
+ */
+const museQuotaRefusal = (resetsAt?: number): string =>
+	`Subscription quota exhausted.${resetsAt === undefined ? "" : ` Your usage window resets at ${new Date(resetsAt).toISOString()}.`}`;
+
+/** A Chain whose first two entries are the Muse Code login's two models, then another login. */
+const museChain = JSON.stringify({
+	work: [
+		{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "high" },
+		{ model: `${MUSE_LOGIN}/muse-spark-1.3`, thinking: "high" },
+		{ model: "test-a/alpha", thinking: "max" },
+	],
+});
+
+test("a Muse Code quota refusal marks the login used up until the ISO time it names, holds back every model on it, and the next entry answers (pi-chains-okq.15.1)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: museChain,
+		failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal(resetsAt) },
+		// pi does not know this wording as non-retryable, so the test turns its own retry off and
+		// reads the one attempt the Chain falls from.
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		[MUSE_LOGIN, "muse-ember-1.1", "high"],
+		["test-a", "alpha", "max"],
+	]);
+	assert.match(run.stdout, /answered by alpha/);
+	assert.deepEqual(run.accounts, { [MUSE_LOGIN]: new Date(resetsAt).toISOString() });
+});
+
+test("a Muse Code quota refusal that names no reset time marks the login used up for the twenty-minute fallback (pi-chains-okq.15.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: museChain,
+		failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal() },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		[MUSE_LOGIN, "muse-ember-1.1", "high"],
+		["test-a", "alpha", "max"],
+	]);
+	assertReset(run.accounts[MUSE_LOGIN], { kind: "minutes", minutes: 20 });
+});
+
+/** Refusals that are not usage limits: Muse Code's own rate limit, and the bridge's not-signed-in error. */
+const museOrdinaryFailures: Array<[string, string]> = [
+	["a plain rate-limit refusal", "Rate limit exceeded."],
+	["the bridge's not-signed-in refusal", "Muse Code is not signed in. Run muse in a terminal and sign in with /login, then try again."],
+];
+
+for (const [name, message] of museOrdinaryFailures) {
+	test(`a Muse Code refusal that is not a usage limit marks nothing used up and moves to the next entry: ${name} (pi-chains-okq.15.1)`, () => {
+		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+			chainsFile: museChain,
+			failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: message },
+			settings: { retry: { enabled: false } },
+		});
+
+		assertReached(run, [
+			[MUSE_LOGIN, "muse-ember-1.1", "high"],
+			[MUSE_LOGIN, "muse-spark-1.3", "high"],
+		]);
+		assert.match(run.stdout, /answered by muse-spark-1.3/);
+		assert.deepEqual(run.accounts, {});
+	});
+}
+
 const OPENCODE_GO_CHAIN = [
 	{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
 	{ model: "opencode-go/deepseek-v4.1-flash", thinking: "high" },
@@ -5605,6 +5684,31 @@ test("a Codex answer with no usage headers shows the account's usage as unknown 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Muse Code login is mapped by its models' API, not its name, so its footer shows usage unknown in gray (pi-chains-okq.15.1)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", `${MUSE_LOGIN}/muse-ember-1.1`], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a login named muse that does not speak the Muse Code API maps to no account, so its footer usage status is cleared (pi-chains-okq.15.1)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "muse/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		// At least one publish, and every one a clear (null): mapping to no account must never show the muse login.
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

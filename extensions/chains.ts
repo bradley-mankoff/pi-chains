@@ -162,8 +162,10 @@
  * message from the person, skipping used-up and planned accounts. It is set at session start
  * and on a model switch, before any request goes out. For a model picked by hand the account
  * is the model's provider, when pi-chains can map the model to an account: a Claude or Codex
- * API, an OpenCode Go base URL, or Antigravity, which shows usage unknown until a later
- * reading covers it. An answer on such a hand-picked model records its reading exactly as a
+ * API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
+ * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
+ * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such
+ * a hand-picked model records its reading exactly as a
  * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
  * same per-account readings, so it shows its percent after it answers and its five-hour
  * reading feeds the planned marks below. A model pi-chains cannot map to an account, no
@@ -322,6 +324,7 @@ import {
 	CLAUDE_APIS,
 	CLAUDE_BRIDGE_API,
 	CODEX_API,
+	MUSE_CODE_API,
 	OPENCODE_GO_BASE_URL_PREFIX,
 	TIER_APIS,
 	defaultMoveAtPercent,
@@ -765,6 +768,11 @@ const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
 	// also sends a bare RESOURCE_EXHAUSTED for problems that are not the person's quota, which
 	// stays an ordinary failure: only this wording names a quota that ran out.
 	/Antigravity quota exhausted/i,
+	// Meta's Muse Code plan, reached through pi-muse-subscription: its 5-hour and weekly
+	// allowances are one account-wide quota. The bridge passes Meta's text on as the request's
+	// error message, with the reset as an ISO time in the text when it names one; a plain
+	// "Rate limit exceeded." and the bridge's "Muse Code is not signed in" stay ordinary failures.
+	/Subscription quota exhausted/i,
 	// The error types in pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN, and the
 	// available-balance text its comment names for OpenCode Go's rolling and weekly limits.
 	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
@@ -1297,6 +1305,17 @@ const resetLengthOf = (message: string): number | undefined => {
 
 /** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
 const resetAfter = (message: string, now: number): number => {
+	// An ISO time in the text is exact, so it wins: Muse Code's refusal names its reset this way
+	// ("Your usage window resets at 2026-12-20T19:36:00.000Z."), since its structured reset field
+	// never reaches pi through the bridge.
+	const iso = /resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/i.exec(message)?.[1];
+
+	if (iso !== undefined) {
+		const at = Date.parse(iso);
+
+		if (Number.isFinite(at)) {return at;}
+	}
+
 	const length = resetLengthOf(message);
 
 	if (length !== undefined) {return now + length;}
@@ -3104,16 +3123,17 @@ const plannedDestination = (
 };
 
 /**
- * The account a hand-picked model runs on: its provider, when pi-chains can map the model to a
- * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), an OpenCode
- * Go base URL (its accounts are known by that URL, never by name), or Antigravity, whose usage
+ * The account a hand-picked model runs on: its provider, when pi-chains can map the model to an
+ * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), a Muse
+ * Code API (whose plan offers no usage endpoint, so its usage stays unknown), an OpenCode Go
+ * base URL (its accounts are known by that URL, never by name), or Antigravity, whose usage
  * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
  * other model, so the status clears instead of naming an account pi-chains knows nothing about.
  */
 const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
 	if (model.provider === "antigravity") {return model.provider;}
 
-	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API) {return model.provider;}
+	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API || model.api === MUSE_CODE_API) {return model.provider;}
 
 	if ((model.baseUrl ?? "").startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
 
