@@ -1933,11 +1933,13 @@ test("a role whose first entry names an unknown thinking level runs on its next 
 	assert.match(warnings[0], /chains: .*entry 1 of "work" is skipped/);
 });
 
-test("a duplicate login, an empty login, a non-string login, or a provider named beside a seats list is skipped and the role runs on its next valid entry", () => {
+test("a duplicate login, an empty login, a non-string login, an empty bare model, or a provider named beside a seats list is skipped and the role runs on its next valid entry", () => {
 	for (const badEntry of [
 		{ model: "terra", thinking: "high", seats: ["codex-a", "codex-a"] },
 		{ model: "terra", thinking: "high", seats: [""] },
 		{ model: "terra", thinking: "high", seats: ["codex-a", 42] },
+		{ model: "", thinking: "high", seats: ["codex-a"] },
+		{ model: "", thinking: "high", seats: ["codex-a", "codex-b"] },
 		{ model: "codex-a/terra", thinking: "high", seats: ["codex-a", "codex-b"] },
 	]) {
 		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
