@@ -221,6 +221,8 @@ type PiOutput = {
 	marks: SharedMarks;
 	/** The Mac's planned marks, from the shared file, by account to reset time and reading. */
 	plannedMarks: Record<string, PlannedMark>;
+	/** The Mac's unavailable marks, from the shared file, by login and model to when the seat was last tried. */
+	unavailableMarks: Record<string, UnavailableMark>;
 	/** Every footer status the recording interface stub saw, in the order pi received them. */
 	statuses: Array<StatusRecord>;
 };
@@ -361,6 +363,9 @@ const routingPath = (workspace: Workspace): string =>
 
 /** One planned mark's time and reading, as the shared file holds them. */
 type PlannedMark = { resetsAt: string; utilization?: number };
+
+/** One unavailable mark's last-tried time, as the shared file holds it. */
+type UnavailableMark = { triedAt?: string };
 
 /** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
 const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
@@ -634,6 +639,7 @@ const outputOfLaunch = (workspace: Workspace, launch: PiLaunch, status: number |
 		accounts: readAccounts(accountsPath(workspace)),
 		marks: readMarks(accountsPath(workspace)),
 		plannedMarks: readPlannedMarks(accountsPath(workspace)),
+		unavailableMarks: readUnavailableMarks(accountsPath(workspace)),
 		statuses: workspace.statusLog !== undefined ? readJsonLines<StatusRecord>(workspace.statusLog) : [],
 	};
 };
@@ -971,6 +977,23 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 			if ("utilization" in mark && typeof mark.utilization === "number") {planned.utilization = mark.utilization;}
 
 			return [[account, planned]];
+		}),
+	);
+};
+
+/** The Mac's unavailable marks in the shared file, as written: each login and model to when its seat was last tried. */
+const readUnavailableMarks = (path: string): Record<string, UnavailableMark> => {
+	if (!existsSync(path)) {return {};}
+
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	if (!isJsonObject(parsed) || !("unavailable" in parsed) || !isJsonObject(parsed.unavailable)) {return {};}
+
+	return Object.fromEntries(
+		Object.entries(parsed.unavailable).flatMap(([key, mark]): Array<[string, UnavailableMark]> => {
+			if (!isJsonObject(mark)) {return [];}
+
+			return [[key, "triedAt" in mark && typeof mark.triedAt === "string" ? { triedAt: mark.triedAt } : {}]];
 		}),
 	);
 };
@@ -2790,6 +2813,235 @@ test("a repeated not-in-plan refusal after a Chains file change is not reported 
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+/** The refusal muse-sdk sent on 2026-12-22 for muse-ember-1.1, in its exact wording: it names the refused model and says the login lacks access to it. */
+const MODEL_DOES_NOT_EXIST_REFUSAL = "model 'alpha' does not exist or you lack access";
+
+test("a seat refused as does-not-exist is marked unavailable for its login and model, falls through, and a fresh session sends it no request (pi-chains-okq.21.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(Object.keys(first.unavailableMarks), ["test/alpha"]);
+		assert.ok(
+			first.unavailableMarks["test/alpha"]?.triedAt !== undefined &&
+				Number.isFinite(Date.parse(first.unavailableMarks["test/alpha"].triedAt)),
+			JSON.stringify(first.unavailableMarks),
+		);
+		assert.deepEqual(first.accounts, {});
+		assert.doesNotMatch(first.stderr, /skipping it for 5 minutes/);
+
+		// A fresh session against the same shared file sends no request to the marked seat;
+		// the same login's other model takes the request instead.
+		const fresh = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(fresh, [["test", "beta", "max"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a does-not-exist refusal's original text is in the routing log beside its unavailable mark, not in the pane line (pi-chains-okq.21.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		const markLines = readRoutingLog(workspace).filter((line) => line.event === "unavailable_mark_set");
+
+		assert.equal(markLines.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(markLines[0].from, { account: "test", model: "alpha" });
+		assert.equal(markLines[0].to, null);
+		assert.equal(markLines[0].reason, MODEL_DOES_NOT_EXIST_REFUSAL);
+		const paneLines = run.session.filter((entry) => entry.type === "custom_message");
+
+		assert.ok(paneLines.length >= 1, JSON.stringify(run.session));
+		assert.ok(
+			paneLines.every((entry) => !(entry.content ?? "").includes(MODEL_DOES_NOT_EXIST_REFUSAL)),
+			JSON.stringify(paneLines),
+		);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a does-not-exist refusal matches case-insensitively and marks its seat unavailable (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "MODEL 'alpha' DOES NOT EXIST OR YOU LACK ACCESS" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
+});
+
+test("a refusal naming a different model writes no unavailable mark and keeps the five-minute skip (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "model 'beta' does not exist or you lack access" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(run.unavailableMarks, {});
+	assert.deepEqual(run.accounts, {});
+	assert.match(run.stderr, /skipping it for 5 minutes/);
+});
+
+test("a differently worded refusal writes no unavailable mark and keeps the five-minute skip (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "model 'alpha' does not exist" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(run.unavailableMarks, {});
+	assert.deepEqual(run.accounts, {});
+	assert.match(run.stderr, /skipping it for 5 minutes/);
+});
+
+test("an ordinary error writes no unavailable mark and keeps the five-minute skip (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "fetch failed: socket reset" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(run.unavailableMarks, {});
+	assert.deepEqual(run.accounts, {});
+	assert.match(run.stderr, /skipping it for 5 minutes/);
+});
+
+test("a seat refused as does-not-exist leaves the same model on its other seat usable, marked only for the refused login (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("alpha", ["test-a", "test"])] }),
+		failures: { "test-a/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test-a", "alpha", "high"],
+		["test", "alpha", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.unavailableMarks), ["test-a/alpha"]);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("a Token Harbor refusal carrying its model-not-in-plan code keeps that behaviour and writes no unavailable mark (pi-chains-okq.21.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "opencode-go/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		// The refusal carries both the does-not-exist wording for this seat's model and Token
+		// Harbor's model-not-in-plan code: the code keeps precedence, so no unavailable mark
+		// is written and no allowance check is made, as for any not-in-plan refusal.
+		failures: {
+			"tokenharbor/muse-ember-1.1":
+				`402: {"message":"model 'muse-ember-1.1' does not exist or you lack access","type":"invalid_request_error","code":"model_not_in_plan"}`,
+		},
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true }),
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.unavailableMarks, {});
+		assert.deepEqual(run.accounts, {});
+		assert.equal(tokenHarborAllowanceRequestsOf(workspace), 0);
+		assert.match(run.stderr, /is not included in the person's Token Harbor plan/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a does-not-exist refusal carrying no model id marks its seat unavailable (pi-chains-okq.21.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "model does not exist or you lack access" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
 });
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {

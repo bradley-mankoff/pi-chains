@@ -259,12 +259,26 @@
  * JSON line a routing event: a fall after an account ran out, a fall after any other error, a climb
  * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
  * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed, a
- * resume timer set, a resume fired and a Chains file re-read that validated.
+ * resume timer set, a resume fired, an unavailable mark set and a Chains file re-read that validated.
  * Each line names the time, the event, the session, the role, the account and model the session
  * left and the account and model it moved to, and the reset time when there is one. Lines older
  * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
  * sessions in different pi processes neither lose nor interleave each other's lines. A write
  * that fails is reported once, as a failed accounts write is, and never stops a request.
+ *
+ * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
+ * you lack access, case-insensitively and naming that seat's own model where an id is present, is
+ * no ordinary failure: this extension marks that one login and model unavailable in the same
+ * shared accounts file, in its own map beside the used-up marks and with the time the seat was
+ * last tried, writes the provider's original refusal text only as the reason on its routing-log
+ * line beside the mark, and continues the session on the next seat or entry without the
+ * five-minute cooldown for that seat. Every session on this Mac then skips that seat when choosing
+ * where a request goes — at the first routing of a request, in the fall after an error, on a
+ * planned move, on a climb back and in the footer's next-account preview — while the same login's
+ * other models and the same model's other seats stay usable. A refusal naming a different model,
+ * any other wording and every ordinary failure mark no seat unavailable. On a Token Harbor seat
+ * its model-not-in-plan code keeps precedence over this classification, and its spent-allowance
+ * check keeps its own, so such a refusal gains no unavailable mark.
  *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
@@ -406,9 +420,14 @@ type Marks = Record<string, Mark>;
 /** An account past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
 type PlannedMark = { resetsAt: number; utilization?: number };
 
+/** When a seat its provider refused was last tried, in epoch milliseconds. An unavailable mark carries no reset time, because the provider names none. */
+type UnavailableMark = { triedAt?: number };
+
+type UnavailableMarks = Record<string, UnavailableMark>;
+
 type PlannedMarks = Record<string, PlannedMark>;
 
-/** The shared accounts file: the used-up marks and the seat turns, plus any fields a later version keeps. */
+/** The shared accounts file: the used-up marks, the planned marks, the unavailable marks and the seat turns, plus any fields a later version keeps. */
 type SharedFile = JsonObject;
 
 /**
@@ -567,7 +586,8 @@ type RoutingEventKind =
 	| "retry_probe"
 	| "resume_fired"
 	| "resume_timer_set"
-	| "chains_reloaded";
+	| "chains_reloaded"
+	| "unavailable_mark_set";
 
 /** One routing log line: one routing event, with the session, role and seats it moved between. */
 type RoutingLine = {
@@ -716,6 +736,19 @@ const TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE = "model_not_in_plan";
  * Token Harbor's refusals are 402.
  */
 const tokenHarborErrorCode = (message: string): string | undefined => /"code"\s*:\s*"([^"]+)"/.exec(message)?.[1];
+
+/**
+ * Whether a refusal is the observed muse-sdk wording for a model the login cannot use: model
+ * '<id>' does not exist or you lack access, case-insensitively. Where the wording carries an id,
+ * the id must name this seat's own model; a refusal naming a different model, and every other
+ * wording, is not this refusal and stays an ordinary failure. No other provider's wording is
+ * classified here.
+ */
+const isUnavailableRefusal = (message: string, model: string): boolean => {
+	const match = /model\s+(?:'([^']+)'\s+)?does not exist or you lack access/i.exec(message);
+
+	return match !== null && (match[1] === undefined || match[1].toLowerCase() === model.toLowerCase());
+};
 
 /** The reported length of the 5-hour window, in minutes, by which Codex names it. */
 const FIVE_HOUR_WINDOW_MINUTES = 300;
@@ -1099,6 +1132,29 @@ const plannedMarksOf = (file: SharedFile) => {
 	return planned;
 };
 
+/** One seat's unavailable mark from the file, or undefined when the value is not a readable mark. A mark whose triedAt is missing or unreadable has no triedAt, so it counts as tried long ago. */
+const readUnavailableMark = (value: unknown): UnavailableMark | undefined => {
+	if (!isObject(value)) {return undefined;}
+
+	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
+
+	return Number.isFinite(triedAt) ? { triedAt } : {};
+};
+
+const unavailableMarksOf = (file: SharedFile) => {
+	const unavailable: UnavailableMarks = {};
+
+	if (isObject(file.unavailable)) {
+		for (const [key, value] of Object.entries(file.unavailable)) {
+			const mark = readUnavailableMark(value);
+
+			if (mark !== undefined) {unavailable[key] = mark;}
+		}
+	}
+
+	return unavailable;
+};
+
 /** Whether an account carries a planned mark whose 5-hour window has not yet reset. */
 const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
 	planned[account] !== undefined && planned[account].resetsAt > now;
@@ -1147,6 +1203,15 @@ const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionMode): vo
 
 	accounts[account] = { resetsAt: new Date(resetsAt).toISOString(), triedAt: new Date(now).toISOString() };
 	writeSharedFile({ ...file, accounts });
+};
+
+/** Mark one seat unavailable, keeping the other marks and fields. The request that was refused was a try, so the mark's triedAt is now. */
+const markUnavailable = (key: string, mode?: ExtensionMode): void => {
+	const file = readAccountsFile(mode);
+	const unavailable = isObject(file.unavailable) ? { ...file.unavailable } : {};
+
+	unavailable[key] = { triedAt: new Date().toISOString() };
+	writeSharedFile({ ...file, unavailable });
 };
 
 /** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
@@ -1878,6 +1943,14 @@ const isCoolingSeat = (entries: Chain, at: SeatRef, now: number): boolean => (fa
 /** Whether a seat is skipped because its model is not in its Token Harbor login's plan, until the Chains file changes or pi restarts. Unlike a cooling seat, it is never taken as a last resort. */
 const isNotInPlanSeat = (entries: Chain, at: SeatRef): boolean => notInPlanSeats.has(seatKey(entries, at));
 
+/** Whether a seat carries a durable unavailable mark in the shared file, keyed by login and model as the cooldown and the not-in-plan record are. Unlike a cooling seat, it is not taken as a last resort. */
+const isUnavailableSeat = (unavailable: UnavailableMarks, entries: Chain, at: SeatRef): boolean =>
+	unavailable[seatKey(entries, at)] !== undefined;
+
+/** Whether a seat is excluded from routing altogether: its model is not in its Token Harbor login's plan, or it carries an unavailable mark. Unlike a cooling or used-up seat, an excluded seat is not taken as a last resort. unavailableReason still tells the two apart for the line that names why. */
+const isExcludedSeat = (unavailable: UnavailableMarks, entries: Chain, at: SeatRef): boolean =>
+	isNotInPlanSeat(entries, at) || isUnavailableSeat(unavailable, entries, at);
+
 /** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
 	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
@@ -2347,14 +2420,14 @@ const claimOf = (state: unknown): Claim | undefined => {
 };
 
 const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
-	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks, planned: PlannedMarks, now: number): string => {
+	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks, planned: PlannedMarks, unavailable: UnavailableMarks, now: number): string => {
 		// A seat whose model this folder lacks is never named as used up: it can take no request.
 		const seats = entries.flatMap((item, entry) => item.seats.map((_, index): SeatRef => ({ entry, seat: index })).filter((at) => hasModel(registry, entries, at)));
 
 		const reasons = [
 			...new Set(
 				seats.map((at) => {
-					if (isNotInPlanSeat(entries, at)) {return unavailableReason(registry, marks, planned, entries, at, now);}
+					if (isExcludedSeat(unavailable, entries, at)) {return unavailableReason(registry, marks, planned, unavailable, entries, at, now);}
 
 					const limitKey = limitAt(registry, entries, at);
 					const mark = marks[limitKey];
@@ -2423,6 +2496,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			const file = readAccountsFile(ctx.mode);
 			const marks = marksOf(file);
 			const planned = plannedMarksOf(file);
+			const unavailable = unavailableMarksOf(file);
 			const claim = claimOf(request.state);
 
 			// A planned mark whose reset time has passed is cleared when the router first finds it
@@ -2457,7 +2531,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// retry of the trial this session claimed also goes back to that account, as a retry after any other
 			// failure does; the mark still carries this session's claim, so no other session has taken it since.
 			const hasUsage = (at: SeatRef): boolean => {
-				if (isNotInPlanSeat(entries, at)) {return false;}
+				if (isExcludedSeat(unavailable, entries, at)) {return false;}
 
 				const account = limitAt(ctx.modelRegistry, entries, at);
 				const ownRetry = request.reason === "retry" && claim?.account === account && marks[account]?.triedAt === claim.triedAt;
@@ -2513,7 +2587,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// stays where it is. Within the entry climbed to, the seat is the session's turn, as for
 			// a fresh entry.
 			const mayClimb = (at: SeatRef): boolean =>
-				!isNotInPlanSeat(entries, at) &&
+				!isExcludedSeat(unavailable, entries, at) &&
 				(request.reason === "user" ? mayTake(at) : !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at));
 
 			const { chosen, climbFrom } = chooseSeat({
@@ -2536,7 +2610,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 				// runnable entries are all used up keeps the used-up message.
 				if (firstMissing !== undefined && !seats.some((at) => runnable(at))) {throw new Error(missingModelMessage(firstMissing));}
 
-				throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks, planned, now));
+				throw new Error(usedUpMessage(ctx.modelRegistry, entries, marks, planned, unavailable, now));
 			}
 
 			const entry = entries[chosen.entry];
@@ -2637,10 +2711,12 @@ const untilAbout = (at: number): string => `until about ${new Date(at).toISOStri
  * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
  * names the limit that holds the seat back, not the bare account.
  */
-const unavailableReason = (registry: ModelLookup, marks: Marks, planned: PlannedMarks, entries: Chain, at: SeatRef, now: number): string => {
+const unavailableReason = (registry: ModelLookup, marks: Marks, planned: PlannedMarks, unavailable: UnavailableMarks, entries: Chain, at: SeatRef, now: number): string => {
 	const account = accountAt(entries, at);
 
 	if (isNotInPlanSeat(entries, at)) {return `${account}/${entries[at.entry].model} is not included in the person's Token Harbor plan`;}
+
+	if (isUnavailableSeat(unavailable, entries, at)) {return `${account}/${entries[at.entry].model} is marked unavailable`;}
 
 	const limitKey = limitAt(registry, entries, at);
 
@@ -2707,6 +2783,7 @@ const fallFromError = (
 	const file = readAccountsFile(ctx.mode);
 	const marks = marksOf(file);
 	const planned = plannedMarksOf(file);
+	const unavailable = unavailableMarksOf(file);
 	const now = Date.now();
 	const errorText = error.split("\n")[0].slice(0, 200);
 
@@ -2715,7 +2792,7 @@ const fallFromError = (
 			.map((account, index): SeatRef => ({ entry, seat: index }))
 			.filter(
 				(at) =>
-					!isNotInPlanSeat(entries, at) &&
+					!isExcludedSeat(unavailable, entries, at) &&
 					!failedThisTurn.has(seatKey(entries, at)) &&
 					mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
 			),
@@ -2725,7 +2802,10 @@ const fallFromError = (
 	// code with the failed seat cooling: the session's turn, the router's order and its climb rules decide it.
 	const failedSeatKey = seatKey(entries, seat);
 	const cooling = (at: SeatRef): boolean => seatKey(entries, at) === failedSeatKey || isCoolingSeat(entries, at, now);
-	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
+
+	const hasUsage = (at: SeatRef): boolean =>
+		!isExcludedSeat(unavailable, entries, at) && isAvailable(marks, limitAt(ctx.modelRegistry, entries, at), now);
+
 	const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 	const branch = branchOf(ctx);
 	const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
@@ -2742,8 +2822,12 @@ const fallFromError = (
 					registry: ctx.modelRegistry,
 					reason: "continuation",
 					previous: answered ? seatRefOf(entries, answered) : undefined,
-					mayTake: (at) => !isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
-					mayClimb: (at) => !isNotInPlanSeat(entries, at) && !isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) && !plannedBlocked(at),
+					mayTake: (at) =>
+						!isExcludedSeat(unavailable, entries, at) && mayTakeAccount(marks, planned, limitAt(ctx.modelRegistry, entries, at), now),
+					mayClimb: (at) =>
+						!isExcludedSeat(unavailable, entries, at) &&
+						!isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) &&
+						!plannedBlocked(at),
 					hasUsage,
 					cooling,
 					seatToStart: (entry) => startingSeatOf(entries, entry, turn),
@@ -2761,13 +2845,15 @@ const fallFromError = (
 
 			// A model outside its Token Harbor plan is named as such even on the turn it failed:
 			// the raw refusal hides the one thing the person can change.
-			if (isNotInPlanSeat(entries, at)) {return unavailableReason(ctx.modelRegistry, marks, planned, entries, at, now);}
+			if (isExcludedSeat(unavailable, entries, at)) {
+				return unavailableReason(ctx.modelRegistry, marks, planned, unavailable, entries, at, now);
+			}
 
 			const coolingUntil = failedUntil.get(thisSeatKey) ?? 0;
 
 			if (coolingUntil > now && !failedThisTurn.has(thisSeatKey)) {return `${account} failed recently and is skipped ${untilAbout(coolingUntil)}`;}
 
-			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, entries, at, now);
+			return failedWith(account, thisSeatKey) ?? unavailableReason(ctx.modelRegistry, marks, planned, unavailable, entries, at, now);
 		})))].join("; ");
 
 		// The line is shown without a session entry: a message appended after the failed one would
@@ -2852,6 +2938,54 @@ const skipNotInPlanSeat = (
 
 	return result;
 };
+
+/** The lines for a fall from a seat its provider refused as does-not-exist or lack-access. The provider's original refusal text is kept only in the routing log beside the mark, never in the pane line. */
+const unavailableNotice = (key: string, role: string): FallNotice => ({
+	session: (next) =>
+		`chain/${role}: ${key} is unavailable: its provider refused that model, so the seat is marked unavailable for this login and model and skipped. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
+	stderr: (next) =>
+		`chains: ${key} is unavailable: its provider refused that model; marking it unavailable for this login and model and continuing on chain/${role} at ${next}`,
+});
+
+/**
+ * Mark one seat unavailable in the shared file, log the provider's original refusal text beside
+ * the mark, and fall to the next seat or entry as for a refusal today, without the five-minute
+ * cooldown: the durable mark replaces it for that seat. A mark that cannot be written is reported
+ * once and the turn still falls through. Nothing is marked used up: the login's other models
+ * still work, and the same model on another login still works.
+ */
+const skipUnavailableSeat = (
+	event: AgentBeforeSettleEvent,
+	ctx: ExtensionContext,
+	role: string,
+	entries: Chain,
+	seat: SeatRef,
+	error: string,
+): AgentBeforeSettleEventResult | undefined => {
+	const key = seatKey(entries, seat);
+
+	try {
+		markUnavailable(key, ctx.mode);
+		logRoutingEvent({ event: "unavailable_mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, reason: error });
+	} catch (error_) {
+		reportOnce(`chains: cannot mark ${key} unavailable in ${accountsPath()}: ${errorMessage(error_)}`, ctx.mode);
+	}
+
+	return fallFromError(event, ctx, entries, seat, error, { cool: false, notice: unavailableNotice(key, role) });
+};
+
+/** Fall from an ordinary failure, or mark the seat unavailable and fall without its cooldown when the refusal is the observed does-not-exist wording for that seat's own model. */
+const fallOrSkipUnavailableSeat = (
+	event: AgentBeforeSettleEvent,
+	ctx: ExtensionContext,
+	role: string,
+	entries: Chain,
+	seat: SeatRef,
+	error: string,
+): AgentBeforeSettleEventResult | undefined =>
+	isUnavailableRefusal(error, entries[seat.entry].model)
+		? skipUnavailableSeat(event, ctx, role, entries, seat, error)
+		: fallFromError(event, ctx, entries, seat, error);
 
 /** One OpenCode Go usage meter (its rolling or its weekly one): its percent spent and its reset time. Undefined when the meter holds no percent. */
 const openCodeGoMeter = (meter: unknown, now: number, windowMs: number): WindowReading | undefined => {
@@ -3394,13 +3528,17 @@ const plannedDestination = (
 	seat: SeatRef,
 	marks: Marks,
 	planned: PlannedMarks,
+	unavailable: UnavailableMarks,
 	turn: number | undefined,
 	now: number,
 ): SeatRef | undefined => {
 	const mayTake = (at: SeatRef): boolean =>
-		!isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) && !isCoolingSeat(entries, at, now);
+		!isExcludedSeat(unavailable, entries, at) &&
+		mayTakeAccount(marks, planned, limitAt(registry, entries, at), now) &&
+		!isCoolingSeat(entries, at, now);
 
-	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
+	const hasUsage = (at: SeatRef): boolean =>
+		!isExcludedSeat(unavailable, entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
 
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
@@ -3474,15 +3612,18 @@ const nextChainAccount = (
 	entries: Chain,
 	marks: Marks,
 	planned: PlannedMarks,
+	unavailable: UnavailableMarks,
 	previous: SeatRef | undefined,
 	turn: number | undefined,
 	mode: ExtensionMode | undefined,
 ): string | undefined => {
 	const now = Date.now();
 
-	const hasUsage = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
+	const hasUsage = (at: SeatRef): boolean =>
+		!isExcludedSeat(unavailable, entries, at) && isAvailable(marks, limitAt(registry, entries, at), now);
 
-	const mayTake = (at: SeatRef): boolean => !isNotInPlanSeat(entries, at) && mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
+	const mayTake = (at: SeatRef): boolean =>
+		!isExcludedSeat(unavailable, entries, at) && mayTakeAccount(marks, planned, limitAt(registry, entries, at), now, hasUsage(at));
 
 	const cooling = (at: SeatRef): boolean => isCoolingSeat(entries, at, now);
 
@@ -3532,7 +3673,7 @@ const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, sele
 			const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
 			const previous = answered ? seatRefOf(entries, answered) : undefined;
 
-			account = nextChainAccount(ctx.modelRegistry, entries, marksOf(file), plannedMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
+			account = nextChainAccount(ctx.modelRegistry, entries, marksOf(file), plannedMarksOf(file), unavailableMarksOf(file), previous, sessionSeatTurnOf(ctx, model.id), captured.mode);
 		}
 	} else if (model) {
 		account = handPickedAccountOf(model);
@@ -3603,7 +3744,7 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
 	const turn = sessionSeatTurnOf(ctx, model.id) ?? readTurn(file.seatTurns) ?? 0;
-	const destination = plannedDestination(ctx.modelRegistry, entries, seat, marks, planned, turn, now);
+	const destination = plannedDestination(ctx.modelRegistry, entries, seat, marks, planned, unavailableMarksOf(file), turn, now);
 
 	if (!destination) {return undefined;}
 
@@ -4227,7 +4368,8 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
  * its settle arms. A Token Harbor login is known by its models' base URL, and its refusal
  * wording is not documented: for it, the free allowance check decides whether an allowance is
  * spent, whatever the error said, and a check with room (or one that cannot be read) leaves the
- * failure ordinary. The models are already registered; this handler only reads ctx, files
+ * failure ordinary unless its wording is the observed does-not-exist refusal for that seat's
+ * model, which marks the seat unavailable instead. The models are already registered; this handler only reads ctx, files
  * and, for a Token Harbor login, the allowance check, never pi.*. Its notice reaches a TUI
  * session as the display:true chat message below, so it stays off stderr there: in the
  * alternate screen a mid-session stderr write lands where the cursor is, over the input box,
@@ -4281,12 +4423,18 @@ const onBeforeSettle = async (
 		const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 		const spent = allowance !== undefined && (isFreeLimitKey(limitKey) ? allowance.freeExhausted : allowance.planExhausted);
 
-		if (!spent) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
+		if (!spent) {
+			// After the not-in-plan code check above and the allowance check here, a refusal in
+			// the observed does-not-exist wording marks the seat unavailable instead of falling
+			// as an ordinary failure. The not-in-plan and spent-allowance classifications keep
+			// their precedence on a Token Harbor seat.
+			return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);
+		}
 
 		return markSeatUsedUp(ctx, model.id, entries, seat, allowance?.resetAt ?? Date.now() + DEFAULT_RESET);
 	}
 
-	if (!isUsageLimit(last.errorMessage)) {return fallFromError(event, ctx, entries, seat, last.errorMessage);}
+	if (!isUsageLimit(last.errorMessage)) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
 
 	return markSeatUsedUp(ctx, model.id, entries, seat, resetAfter(last.errorMessage, Date.now()));
 };
