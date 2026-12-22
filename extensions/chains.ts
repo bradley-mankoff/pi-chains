@@ -284,7 +284,11 @@
  * probe leaves the seat marked with the claimed try time, due again fifteen minutes after that try.
  * A planned move never lands on a marked seat and neither does the footer's preview name one, claim
  * or no claim: neither is the request that claims the probe, and a request carrying a planned move
- * does not claim one on the way to its destination. Restarting pi does not clear a mark, and editing
+ * does not claim one on the way to its destination. A role whose every seat is marked unavailable
+ * stops with the same used-up stop the router throws when every entry is used up, naming each
+ * marked seat, and an unavailable mark sets no resume timer of its own: the next request after
+ * the probe interval may claim a probe, while a used-up mark in the same role keeps its
+ * reset-time resume. Restarting pi does not clear a mark, and editing
  * the Chains file does not clear one either. The first time in a pi process that seat choice skips a
  * marked seat, claims its retry probe, or a refusal first marks the seat, one plain warning line
  * names the role, the unavailable login and model, that its provider refused it as
@@ -4274,7 +4278,15 @@ const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers
  * with no mark counts as due now and wins over a marked account's later reset time: at the
  * stop every account carried a mark, so a missing one means another pane answered on that
  * account and cleared it, and waiting for the remaining marks — or, when every mark was
- * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ * cleared, for nothing at all — would leave the pane stopped while usage is back. A seat
+ * marked unavailable is the exception: it never carried a used-up mark to be cleared, so
+ * its missing mark says nothing about usage coming back, and it never counts as due now;
+ * and a used-up reset time that has already passed contributes nothing from it either,
+ * because usage being back does not unmark the seat — arming a timer for a past time
+ * would fire at once, re-stop on the same mark, and fire again without end. An
+ * unavailable mark carries no reset time and sets no timer of its own; a used-up mark
+ * on another seat of the role still sets the timer at its reset time, as at the settle,
+ * and so does a used-up mark with a reset time still ahead on the marked seat itself.
  */
 const scheduleResumeTimer = (
 	pi: ExtensionAPI,
@@ -4290,17 +4302,28 @@ const scheduleResumeTimer = (
 
 	if (!entries) {return;}
 
-	const marks = marksOf(readAccountsFile(ctx.mode));
+	const file = readAccountsFile(ctx.mode);
+	const marks = marksOf(file);
+	const unavailable = unavailableMarksOf(file);
 	const now = Date.now();
 	let earliest: { account: string; resetsAt: number; seat: RoutingSeat } | undefined;
 
 	for (const [entry, item] of entries.entries()) {
 		for (const [seat, seatAccount] of item.seats.entries()) {
 			const account = limitKeyOf(ctx.modelRegistry, seatAccount, item.model);
-			const resetsAt = marks[account]?.resetsAt ?? (missingMark === "due now" ? now : undefined);
+			const at = { entry, seat };
+			const markedUnavailable = isUnavailableSeat(unavailable, entries, at);
+			const markedReset = marks[account]?.resetsAt;
+			let resetsAt: number | undefined;
+
+			if (markedReset !== undefined) {
+				if (!(markedUnavailable && markedReset <= now)) {resetsAt = markedReset;}
+			} else if (missingMark === "due now" && !markedUnavailable) {
+				resetsAt = now;
+			}
 
 			if (resetsAt !== undefined && (earliest === undefined || resetsAt < earliest.resetsAt)) {
-				earliest = { account, resetsAt, seat: routingSeatOf(entries, { entry, seat }) };
+				earliest = { account, resetsAt, seat: routingSeatOf(entries, at) };
 			}
 		}
 	}

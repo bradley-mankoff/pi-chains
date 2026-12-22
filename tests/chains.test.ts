@@ -3640,6 +3640,256 @@ test("an ordinary failure shows no unavailable warning and keeps its five-minute
 	);
 });
 
+test("a role whose every seat is marked unavailable ends with the used-up stop naming each seat and sets no resume timer (pi-chains-okq.21.4)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) }, "test/beta": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { expectFailure: true });
+
+		assertReached(run, []);
+		assert.notEqual(run.status, 0);
+		assert.match(run.stderr, /chain\/work is used up: test\/alpha is marked unavailable; test\/beta is marked unavailable/);
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 0, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane restarted after stopping with every seat unavailable sets no resume timer and sends no request (pi-chains-okq.21.4)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "codex-a/terra": { triedAt: minutesAgo(1) }, "codex-b/terra": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [{ prompt: "say hello" }]);
+
+		assertReached(first, []);
+		const session = firstSessionFile(workspace);
+		const second = await runPiRpcIn(workspace, [{ waitMs: 3000 }], { sessionFile: session });
+
+		assertReached(second, []);
+		assert.doesNotMatch(readFileSync(session, "utf8"), /Usage is back on/);
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 0, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane restarted after stopping with an unavailable seat and a used-up seat carries on at the used-up seat's reset time (pi-chains-okq.21.4)", async () => {
+	const resetB = new Date(Date.now() + 15_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-b": resetB },
+		unavailableAccounts: { "codex-a/terra": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [{ prompt: "say hello" }]);
+
+		assertReached(first, []);
+		const session = firstSessionFile(workspace);
+		const second = await runPiRpcIn(workspace, [{ waitForSettled: 1, timeoutMs: 25_000 }], { sessionFile: session });
+
+		assertReached(second, [["codex-b", "terra", "max"]]);
+		const request = second.requests[0];
+		assert.ok(request.arrivedAt !== undefined && request.arrivedAt >= Date.parse(resetB) - 500, `the resume request reached the provider before codex-b's reset time: ${JSON.stringify(request)}`);
+		assert.ok(readFileSync(session, "utf8").includes("Usage is back on codex-b; carrying on"), readFileSync(session, "utf8"));
+		assert.doesNotMatch(readFileSync(session, "utf8"), /Usage is back on codex-a/);
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		const fired = lines.filter((line) => line.event === "resume_fired");
+		assert.equal(timerSets.length, 2, JSON.stringify(lines));
+		assert.equal(timerSets[1].to?.account, "codex-b");
+		assert.equal(timerSets[1].resetsAt, resetB);
+		assert.equal(fired.length, 1, JSON.stringify(lines));
+		assert.equal(fired[0].to?.account, "codex-b");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fall after an ordinary error skips a marked seat that is not due its probe (pi-chains-okq.21.4)", () => {
+	const seededAt = minutesAgo(1);
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+				{ model: "test-a/alpha", thinking: "low" },
+			],
+		}),
+		failures: { "test/beta": "fetch failed: socket reset" },
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "beta", "high"],
+		["test-a", "alpha", "low"],
+	]);
+	assert.deepEqual(run.unavailableMarks, { "test/alpha": { triedAt: seededAt } });
+});
+
+test("a fall after an ordinary error with only a marked seat left ends the turn naming that seat as marked unavailable (pi-chains-okq.21.4)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+		failures: { "test/beta": "fetch failed: socket reset" },
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["test", "beta", "high"]]);
+	assert.match(run.stderr, /every model of the Chain is unavailable right now/);
+	assert.match(run.stderr, /test\/alpha is marked unavailable/);
+});
+
+test("a session on the fallback does not climb back onto a marked seat that is not due its probe (pi-chains-okq.21.4)", async () => {
+	const seededAt = minutesAgo(1);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }]);
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(run.unavailableMarks, { "test/alpha": { triedAt: seededAt } });
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "climb_back").length, 0, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "retry_probe").length, 0, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a continuation does not climb back onto a marked seat due its probe (pi-chains-okq.21.4)", async () => {
+	const dueAt = minutesAgo(20);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), {}, undefined, undefined, { "test/alpha": { triedAt: dueAt } }),
+			},
+			{ prompt: "/notice" },
+		], { notice: true });
+
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(run.unavailableMarks, { "test/alpha": { triedAt: dueAt } });
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "climb_back").length, 0, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "retry_probe").length, 0, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fresh pane's footer preview never names a marked seat due its probe (pi-chains-okq.21.4)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		recordStatus: true,
+		unavailableAccounts: { "claude-bridge/opus": { triedAt: minutesAgo(20) } },
+		usageBar: usageBarSnapshot([
+			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
+			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const records = statusRecordsOf(run, "chains-usage");
+		assert.ok(records.length > 0, JSON.stringify(records));
+		assert.equal(records[0]?.text, `\u001b[32mopencode-go 5h 10% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role stopped only by an unavailable mark sets no resume timer though its account's used-up reset has passed (pi-chains-okq.21.4)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		accounts: { "codex-a": new Date(Date.now() - 3_600_000).toISOString() },
+		unavailableAccounts: { "codex-a/terra": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitMs: 2000 }]);
+
+		assertReached(run, []);
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		const lines = readRoutingLog(workspace);
+		assert.equal(lines.filter((line) => line.event === "resume_timer_set").length, 0, JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
 	const limit = limitFor("codex-a");
 
