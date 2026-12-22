@@ -57,7 +57,7 @@ type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: s
 type JsonObject = { [key: string]: JsonValue };
 
 /** The shared file's marks, planned marks and turn count, as an earlier session left them for the next session to read. */
-type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Record<string, PlannedMark> };
+type AccountsBody = { seatTurns?: number; accounts: SharedMarks; planned?: Record<string, PlannedMark>; unavailable?: Record<string, UnavailableMark> };
 
 /** A mark a test writes: a string is a mark the Mac wrote just now; an object gives both times, or none for a mark from before triedAt existed. */
 type MarkSetup = string | { resetsAt: string; triedAt?: string };
@@ -69,6 +69,8 @@ type Request = {
 	reasoning: string | null;
 	payload?: { model?: unknown; service_tier?: unknown };
 	accounts: SharedMarks;
+	/** The unavailable marks the shared file held when this request arrived, by login and model. */
+	unavailable: Record<string, UnavailableMark>;
 	arrivedAt?: number;
 };
 
@@ -266,6 +268,8 @@ type Options = {
 	headers?: Record<string, { headers: Record<string, string> } | Array<{ headers: Record<string, string> }>>;
 	/** Planned marks to put in the shared file before the session starts. */
 	plannedAccounts?: Record<string, PlannedMark>;
+	/** Unavailable marks to put in the shared file before the session starts, by login and model. */
+	unavailableAccounts?: Record<string, UnavailableMark>;
 	/** Load the cached-compaction add-on beside the Chains extension, as every pi folder on this Mac has it. */
 	cachedCompaction?: boolean;
 	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
@@ -381,22 +385,18 @@ const readCachedTrace = (workspace: Workspace): Array<CachedTrace> =>
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
 	typeof setup === "string" ? { resetsAt: setup, triedAt: new Date().toISOString() } : setup;
 
-const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number, planned?: Record<string, PlannedMark>): void => {
+const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number, planned?: Record<string, PlannedMark>, unavailable?: Record<string, UnavailableMark>): void => {
 	mkdirSync(dirname(path), { recursive: true });
 
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
 
-	let body: AccountsBody;
+	const body: AccountsBody = { accounts: marks };
 
-	if (seatTurns === undefined && planned === undefined) {
-		body = { accounts: marks };
-	} else {
-		body = { accounts: marks };
+	if (seatTurns !== undefined) {body.seatTurns = seatTurns;}
 
-		if (seatTurns !== undefined) {body.seatTurns = seatTurns;}
+	if (planned !== undefined) {body.planned = planned;}
 
-		if (planned !== undefined) {body.planned = planned;}
-	}
+	if (unavailable !== undefined) {body.unavailable = unavailable;}
 
 	writeFileSync(path, JSON.stringify(body));
 };
@@ -476,8 +476,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeFileSync(workspace.paneChainsFile, options.paneChainsFile);
 	}
 
-	if (options.accounts || options.seatTurns !== undefined || options.plannedAccounts) {
-		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns, options.plannedAccounts);
+	if (options.accounts || options.seatTurns !== undefined || options.plannedAccounts || options.unavailableAccounts) {
+		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns, options.plannedAccounts, options.unavailableAccounts);
 	}
 
 	if (options.usageBar !== undefined && stateHome) {
@@ -1040,6 +1040,16 @@ const assertReached = (run: PiOutput, expected: Array<[string, string, string | 
 		run.requests.map((request) => [request.provider, request.model, request.reasoning]),
 		expected,
 	);
+};
+
+/** The try time a probe claim wrote for one marked seat before its request went out, asserted at or after the test started; returned so a test can tell a later request's claim from this one. */
+const assertProbeClaimedBefore = (request: Request, seatKey: string, startedAt: number): string => {
+	const claimedAt = request.unavailable[seatKey]?.triedAt;
+
+	assert.ok(claimedAt !== undefined, `the claim was not written before the probe request went out: ${claimedAt}`);
+	assert.ok(Date.parse(claimedAt) >= startedAt, `the claim was not written before the probe request went out: ${claimedAt}`);
+
+	return claimedAt;
 };
 
 /** Assert the run's one compaction came from the add-on through pi on the account that answered last, and return it. */
@@ -3042,6 +3052,270 @@ test("a does-not-exist refusal carrying no model id marks its seat unavailable (
 		["test", "beta", "max"],
 	]);
 	assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
+});
+
+test("a successful probe of a marked seat due its retry removes the mark and later sessions use the seat again (pi-chains-okq.21.2)", () => {
+	const startedAt = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [["test", "alpha", "high"]]);
+		assertProbeClaimedBefore(first.requests[0], "test/alpha", startedAt);
+		assert.deepEqual(first.unavailableMarks, {});
+
+		const fresh = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(fresh, [["test", "alpha", "high"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed probe refreshes the marked seat's try time and a second session keeps skipping it while the claim stands (pi-chains-okq.21.2)", () => {
+	const seededAt = minutesAgo(20);
+	const startedAt = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		failures: { "test/alpha": "fetch failed: socket reset" },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assertProbeClaimedBefore(first.requests[0], "test/alpha", startedAt);
+		const refreshedAt = first.unavailableMarks["test/alpha"]?.triedAt;
+
+		assert.ok(refreshedAt !== undefined && refreshedAt !== seededAt && Date.parse(refreshedAt) >= startedAt, JSON.stringify(first.unavailableMarks));
+		assert.deepEqual(Object.keys(first.unavailableMarks), ["test/alpha"]);
+		const probes = readRoutingLog(workspace).filter((line) => line.event === "retry_probe");
+
+		assert.equal(probes.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(probes[0].to, { account: "test", model: "alpha" });
+
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(second, [["test", "beta", "max"]]);
+		assert.deepEqual(second.unavailableMarks, first.unavailableMarks);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("restarting pi leaves a marked seat marked and skipped until its probe is due (pi-chains-okq.21.2)", () => {
+	const seededAt = minutesAgo(1);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const fresh = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(fresh, [["test", "beta", "max"]]);
+		assert.deepEqual(fresh.unavailableMarks, { "test/alpha": { triedAt: seededAt } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("editing the Chains file leaves a marked seat marked and skipped (pi-chains-okq.21.2)", async () => {
+	const seededAt = minutesAgo(1);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [
+								{ model: "test/alpha", thinking: "high" },
+								{ model: "test/beta", thinking: "low" },
+							],
+						}),
+					),
+			},
+			{ prompt: "say again" },
+		]);
+
+		// The second request runs at the edited thinking level, so the edit was re-read; the marked
+		// seat was still skipped and its mark still stands with its seeded try time.
+		assertReached(run, [
+			["test", "beta", "max"],
+			["test", "beta", "low"],
+		]);
+		assert.deepEqual(run.unavailableMarks, { "test/alpha": { triedAt: seededAt } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pi retry of a claimed probe stays on the marked seat, then the session moves on and the claim stands (pi-chains-okq.21.2)", () => {
+	const startedAt = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		failures: { "test/alpha": "fetch failed: socket reset" },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		const claimedAt = assertProbeClaimedBefore(run.requests[0], "test/alpha", startedAt);
+		assert.equal(run.requests[1].unavailable["test/alpha"]?.triedAt, claimedAt);
+		assert.equal(run.unavailableMarks["test/alpha"]?.triedAt, claimedAt);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a fall after an ordinary error continues onto a marked seat due its probe and claims it (pi-chains-okq.21.2)", () => {
+	const startedAt = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		failures: { "test/beta": "fetch failed: socket reset" },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["test", "beta", "high"],
+			["test", "alpha", "max"],
+		]);
+		assertProbeClaimedBefore(run.requests[1], "test/alpha", startedAt);
+		assert.deepEqual(run.unavailableMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session on the fallback climbs onto a marked seat due its probe on the person's next message and claims it (pi-chains-okq.21.2)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(first, [["test", "beta", "max"]]);
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), {}, undefined, undefined, { "test/alpha": { triedAt: minutesAgo(20) } });
+		const startedAt = Date.now();
+		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
+
+		assertReached(second, [["test", "alpha", "high"]]);
+		assertProbeClaimedBefore(second.requests[0], "test/alpha", startedAt);
+		assert.deepEqual(second.unavailableMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a planned move never lands on a marked seat due its probe and does not claim it (pi-chains-okq.21.2)", () => {
+	const seededAt = minutesAgo(20);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+				{ model: "opencode-go/flash", thinking: "max" },
+			],
+		}),
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		unavailableAccounts: { "test/alpha": { triedAt: seededAt } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(run.unavailableMarks, { "test/alpha": { triedAt: seededAt } });
+		const moves = readRoutingLog(workspace).filter((line) => line.event === "planned_move");
+
+		assert.equal(moves.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.deepEqual(moves[0].from, { account: "claude-bridge", model: "opus" });
+		assert.deepEqual(moves[0].to, { account: "opencode-go", model: "flash" });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {

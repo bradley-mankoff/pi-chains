@@ -133,17 +133,14 @@ const responseHeaders: Record<string, HeaderSpec> = (() => {
 })();
 
 /** The shared accounts file as a whole, or an empty object when there is none or it cannot be read. */
-const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown> } => {
+const readSharedFile = (): { accounts?: Record<string, unknown>; planned?: Record<string, unknown>; unavailable?: Record<string, unknown> } => {
 	if (!accountsFile) return {};
 	try {
-		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown> };
+		return JSON.parse(readFileSync(accountsFile, "utf8")) as { accounts?: Record<string, unknown>; planned?: Record<string, unknown>; unavailable?: Record<string, unknown> };
 	} catch {
 		return {};
 	}
 };
-
-/** The marks in the Mac's shared accounts file as this request finds them. */
-const sharedAccounts = (): Record<string, unknown> => readSharedFile().accounts ?? {};
 
 /** Change the shared file through one read, letting the change say whether anything changed to write back. A file that cannot be changed is left as it was, and the test fails on what the requests reached. */
 const updateSharedFile = (change: (file: ReturnType<typeof readSharedFile>) => boolean): void => {
@@ -359,7 +356,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// caller may have rewritten its options for the next request, and another session
 		// may have rewritten the shared accounts file.
 		const reasoning = options?.reasoning ?? null;
-		const accounts = sharedAccounts();
+		// Both mark sets come from the one read, so the logged request never mixes two moments.
+		const sharedFile = readSharedFile();
+		const accounts = sharedFile.accounts ?? {};
+		const unavailable = sharedFile.unavailable ?? {};
 		const arrivedAt = Date.now();
 		const key = `${requested.provider}/${requested.id}`;
 		const attempt = (attempts.get(key) ?? 0) + 1;
@@ -398,6 +398,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 					reasoning,
 					payload: loggedPayload,
 					accounts,
+					unavailable,
 					arrivedAt,
 				})}\n`,
 			);
