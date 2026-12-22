@@ -423,6 +423,31 @@ test("get shows a stored seat-group entry with its first seat as the provider an
 	]);
 });
 
+test("get shows a bare model with one login in its seats as the plain entry, and set writes it back in that plain form", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [{ model: "terra", thinking: "high", seats: ["codex-a"] }],
+		}, null, 2)}\n`,
+	);
+
+	const plainEntry = [{ model: "codex-a/terra", thinking: "high", seats: [], fast: false }];
+
+	assert.deepEqual(fieldOf(getDocument(workspace), "chain.work").value, plainEntry);
+
+	const run = runConfig(workspace, ["set"], setInput({ "chain.work": plainEntry }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(JSON.parse(readFileSync(workspace.chainsFile, "utf8")), {
+		pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+		work: [{ model: "codex-a/terra", thinking: "high" }],
+	});
+	assert.deepEqual(fieldOf(getDocument(workspace), "chain.work").value, plainEntry);
+});
+
 test("get's move-at field is a percent number from 1 to 100 in the move-at group", () => {
 	const workspace = makeWorkspace();
 	const document = getDocument(workspace);

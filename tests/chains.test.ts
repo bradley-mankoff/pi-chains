@@ -1769,15 +1769,32 @@ test("a malformed role is reported with the cause it has: not a list, or an entr
 	});
 
 	assert.match(badEntry.stderr, /chains: .*entry 1 of "work" is not \{model: "provider\/model", thinking: one of/);
+	assert.match(badEntry.stderr, /seats: \["account", \.\.\.\]/);
+	assert.doesNotMatch(badEntry.stderr, /seats: \["account", "account"\]/);
 
-	// A group is at least two seats, and names its model without a provider.
+	// An empty seats list and a repeated login stay invalid, and a seats entry names its model without a provider.
 	for (const badSeats of [
-		'{"model": "terra", "thinking": "high", "seats": ["codex-a"]}',
+		'{"model": "terra", "thinking": "high", "seats": []}',
+		'{"model": "terra", "thinking": "high", "seats": ["codex-a", "codex-a"]}',
 		'{"model": "codex-a/terra", "thinking": "high", "seats": ["codex-a", "codex-b"]}',
 	]) {
 		const run = runPi(["-p", "--model", "test/alpha", "say hello"], { chainsFile: `{"work": [${badSeats}]}` });
 		assert.match(run.stderr, /chains: .*entry 1 of "work" is not/, badSeats);
 	}
+});
+
+test("a bare model with one login in its seats runs on that login, that model and that thinking level, exactly as the plain provider/model form does", () => {
+	const oneLogin = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "terra", thinking: "max", seats: ["codex-a"] }] }),
+	});
+
+	assertReached(oneLogin, [["codex-a", "terra", "max"]]);
+
+	const plain = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "max" }] }),
+	});
+
+	assertReached(plain, [["codex-a", "terra", "max"]]);
 });
 
 test("a Chain whose only entry names a model this Mac does not have still fails with that message, and no request is sent", () => {

@@ -360,7 +360,8 @@ const storedThresholds = (file) => (isObject(file[ACCOUNTS_KEY]) ? file[ACCOUNTS
  * One stored Chain entry as a get entry shows it. A plain entry's model already
  * reads "provider/model" and its seats show empty, meaning its own provider; a
  * seat group's bare model takes its first seat as the provider, so the model
- * value is always one of the choices.
+ * value is always one of the choices. A bare model with exactly one seat is a
+ * plain entry naming that seat, so it shows the same way, with empty seats.
  */
 const entryAsShown = (raw) => {
 	if (!isObject(raw)) {
@@ -376,6 +377,7 @@ const entryAsShown = (raw) => {
 
 		if (!model.includes("/") && seats.length > 0) {
 			shownModel = `${seats[0]}/${model}`;
+			seats = seats.length === 1 ? [] : seats;
 		}
 	}
 
