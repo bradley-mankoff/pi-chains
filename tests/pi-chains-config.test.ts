@@ -179,7 +179,7 @@ const makeWorkspace = (): Workspace => {
 };
 
 /** What one run of the settings program printed and left on disk. */
-type ConfigRun = { status: number | null; stdout: string; fileText: string };
+type ConfigRun = { status: number | null; stdout: string; stderr: string; fileText: string };
 
 /** Run pi-chains-config as a subprocess against one workspace, feeding set input when given. */
 const runConfig = (
@@ -204,6 +204,7 @@ const runConfig = (
 	return {
 		status: run.status,
 		stdout: run.stdout,
+		stderr: run.stderr,
 		fileText: readFileSync(workspace.chainsFile, "utf8"),
 	};
 };
@@ -317,6 +318,18 @@ const getProjectDocument = (workspace: Workspace, project: string): GetDocument 
 	return asRecord<GetDocument>(run.stdout);
 };
 
+/** Every field of one get document as the values of one set document, each shown value checked to be JSON. */
+const documentValues = (document: GetDocument) => {
+	const values: JsonObject = {};
+
+	for (const field of document.fields) {
+		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
+		values[field.id] = field.value;
+	}
+
+	return values;
+};
+
 /** One project's Chains file as written on disk, or undefined when the project has no file. */
 const readProjectFile = (workspace: Workspace, project: string): JsonObject | undefined => {
 	const path = projectFileFor(workspace, project);
@@ -421,6 +434,72 @@ test("get shows a stored seat-group entry with its first seat as the provider an
 		{ model: "codex-a/sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true },
 		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
 	]);
+});
+
+test("get shows a bare model with one login in its seats as the plain entry, and set writes it back in that plain form", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [{ model: "terra", thinking: "high", seats: ["codex-a"] }],
+		}, null, 2)}\n`,
+	);
+
+	const plainEntry = [{ model: "codex-a/terra", thinking: "high", seats: [], fast: false }];
+
+	assert.deepEqual(fieldOf(getDocument(workspace), "chain.work").value, plainEntry);
+
+	const run = runConfig(workspace, ["set"], setInput({ "chain.work": plainEntry }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.deepEqual(JSON.parse(readFileSync(workspace.chainsFile, "utf8")), {
+		pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+		work: [{ model: "codex-a/terra", thinking: "high" }],
+	});
+	assert.deepEqual(fieldOf(getDocument(workspace), "chain.work").value, plainEntry);
+});
+
+test("a rewrite through the settings program writes a role's valid entries in canonical stored form and reports each skipped entry by role and entry number", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [
+				{ model: "codex-a/sol", thinking: "turbo" },
+				{ model: "terra", thinking: "high", seats: ["codex-a"] },
+				{ model: "sol", thinking: "low", seats: ["codex-a", "codex-b"] },
+			],
+		}, null, 2)}\n`,
+	);
+
+	const getRun = runConfig(workspace, ["get"]);
+
+	assert.equal(getRun.status, 0, getRun.stdout + getRun.stderr);
+	const document = asRecord<GetDocument>(getRun.stdout);
+
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-a/terra", thinking: "high", seats: [], fast: false },
+		{ model: "codex-a/sol", thinking: "low", seats: ["codex-a", "codex-b"], fast: false },
+	]);
+	assert.equal(getRun.stderr.split('entry 1 of "work" is skipped').length - 1, 1, getRun.stderr);
+
+	const values = documentValues(document);
+
+	const run = runConfig(workspace, ["set"], setInput(values));
+
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+	assert.equal(run.stderr.split('entry 1 of "work" is skipped').length - 1, 1, run.stderr);
+	assert.deepEqual(JSON.parse(run.fileText), {
+		pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+		work: [
+			{ model: "codex-a/terra", thinking: "high" },
+			{ model: "sol", thinking: "low", seats: ["codex-a", "codex-b"] },
+		],
+	});
 });
 
 test("get's move-at field is a percent number from 1 to 100 in the move-at group", () => {
@@ -1484,12 +1563,7 @@ test("set --project accepts an empty role it inherits unchanged from the Mac, se
 	const macBefore = readFileSync(workspace.chainsFile, "utf8");
 
 	const document = getProjectDocument(workspace, "example/app");
-	const values: JsonObject = {};
-
-	for (const field of document.fields) {
-		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
-		values[field.id] = field.value;
-	}
+	const values = documentValues(document);
 
 	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
 
@@ -1576,12 +1650,7 @@ test("sending a get --project document straight back as set --project leaves the
 	});
 
 	const document = getProjectDocument(workspace, "example/app");
-	const values: JsonObject = {};
-
-	for (const field of document.fields) {
-		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
-		values[field.id] = field.value;
-	}
+	const values = documentValues(document);
 
 	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
 
@@ -1591,6 +1660,97 @@ test("sending a get --project document straight back as set --project leaves the
 		work: [],
 		scout: [{ model: "sol", thinking: "high", seats: ["codex-a", "codex-b"], fast: true }],
 	});
+});
+
+test("set --project sent straight back from get --project creates no project file for a Mac role holding a skipped entry", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [
+				{ model: "codex-a/sol", thinking: "turbo" },
+				{ model: "terra", thinking: "high", seats: ["codex-a"] },
+			],
+		}, null, 2)}\n`,
+	);
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-a/terra", thinking: "high", seats: [], fast: false },
+	]);
+
+	const values = documentValues(document);
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
+
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+	assert.equal(run.stderr.split('entry 1 of "work" is skipped').length - 1, 1, run.stderr);
+	assert.equal(readProjectFile(workspace, "example/app"), undefined);
+	assert.ok(!existsSync(projectFileFor(workspace, "example/app")));
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+});
+
+test("set --project sent straight back from get --project leaves an existing project file unchanged when the Mac holds a role with a skipped entry", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [
+				{ model: "codex-a/sol", thinking: "turbo" },
+				{ model: "terra", thinking: "high", seats: ["codex-a"] },
+			],
+		}, null, 2)}\n`,
+	);
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	writeProjectFile(workspace, "example/app", { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(fieldOf(document, "chain.work").value, [
+		{ model: "codex-a/terra", thinking: "high", seats: [], fast: false },
+	]);
+
+	const values = documentValues(document);
+
+	const run = runProjectConfig(workspace, ["set"], "example/app", setInput(values));
+
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+});
+
+test("set --project changing another role writes no project entry for a Mac role holding a skipped entry", () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify({
+			pm: [{ model: "claude-bridge/opus-5-5", thinking: "high" }],
+			work: [
+				{ model: "codex-a/sol", thinking: "turbo" },
+				{ model: "terra", thinking: "high", seats: ["codex-a"] },
+			],
+		}, null, 2)}\n`,
+	);
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.pm": [{ model: "codex-a/terra", thinking: "low", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout + run.stderr);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), { pm: [{ model: "codex-a/terra", thinking: "low" }] });
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
 });
 
 /** A workspace whose Mac Chains file names a watchdog role beside pm and work. */

@@ -1893,7 +1893,7 @@ test("a broken Chains file does not stop a session that is not on a Chain", () =
 	}
 });
 
-test("a malformed role is reported with the cause it has: not a list, or an entry in the wrong shape", () => {
+test("a malformed role is reported with the cause it has: not a list, or no valid entry in it", () => {
 	const notAList = runPi(["-p", "--model", "test/alpha", "say hello"], { chainsFile: '{"work": "not a Chain"}' });
 	assert.match(notAList.stderr, /chains: .*"work" is not a non-empty list; a Chain is a list of/);
 
@@ -1901,16 +1901,134 @@ test("a malformed role is reported with the cause it has: not a list, or an entr
 		chainsFile: '{"work": [{"model": "test/alpha", "thinking": "turbo"}]}',
 	});
 
-	assert.match(badEntry.stderr, /chains: .*entry 1 of "work" is not \{model: "provider\/model", thinking: one of/);
+	assert.match(badEntry.stderr, /chains: .*"work" has no valid entry; a Chain is a list of/);
+	assert.match(badEntry.stderr, /chains: .*entry 1 of "work" is skipped because it is not \{model: "provider\/model", thinking: one of/);
+	assert.match(badEntry.stderr, /seats: \["account", \.\.\.\]/);
+	assert.doesNotMatch(badEntry.stderr, /seats: \["account", "account"\]/);
 
-	// A group is at least two seats, and names its model without a provider.
+	// An empty seats list and a repeated login stay invalid, and a seats entry names its model without a provider.
 	for (const badSeats of [
-		'{"model": "terra", "thinking": "high", "seats": ["codex-a"]}',
+		'{"model": "terra", "thinking": "high", "seats": []}',
+		'{"model": "terra", "thinking": "high", "seats": ["codex-a", "codex-a"]}',
 		'{"model": "codex-a/terra", "thinking": "high", "seats": ["codex-a", "codex-b"]}',
 	]) {
 		const run = runPi(["-p", "--model", "test/alpha", "say hello"], { chainsFile: `{"work": [${badSeats}]}` });
-		assert.match(run.stderr, /chains: .*entry 1 of "work" is not/, badSeats);
+		assert.match(run.stderr, /chains: .*entry 1 of "work" is skipped/, badSeats);
 	}
+});
+
+test("a role whose first entry names an unknown thinking level runs on its next valid entry, with one warning naming the role and the skipped entry", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "turbo" },
+				{ model: "test/alpha", thinking: "high" },
+			],
+		}),
+	});
+
+	assertReached(run, [["test", "alpha", "high"]]);
+	const warnings = run.stderr.split("\n").filter((line) => line.includes('entry 1 of "work"'));
+	assert.equal(warnings.length, 1, run.stderr);
+	assert.match(warnings[0], /chains: .*entry 1 of "work" is skipped/);
+});
+
+test("a duplicate login, an empty login, a non-string login, an empty bare model, or a provider named beside a seats list is skipped and the role runs on its next valid entry", () => {
+	for (const badEntry of [
+		{ model: "terra", thinking: "high", seats: ["codex-a", "codex-a"] },
+		{ model: "terra", thinking: "high", seats: [""] },
+		{ model: "terra", thinking: "high", seats: ["codex-a", 42] },
+		{ model: "", thinking: "high", seats: ["codex-a"] },
+		{ model: "", thinking: "high", seats: ["codex-a", "codex-b"] },
+		{ model: "codex-a/terra", thinking: "high", seats: ["codex-a", "codex-b"] },
+	]) {
+		const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+			chainsFile: JSON.stringify({ work: [badEntry, { model: "test/alpha", thinking: "high" }] }),
+		});
+
+		assertReached(run, [["test", "alpha", "high"]]);
+		const warnings = run.stderr.split("\n").filter((line) => line.includes('entry 1 of "work"'));
+		assert.equal(warnings.length, 1, `${JSON.stringify(badEntry)}: ${run.stderr}`);
+		assert.match(warnings[0], /entry 1 of "work" is skipped/);
+	}
+});
+
+test("a non-boolean fast warning read before a skipped entry is still shown beside the kept entries", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high", fast: "yes" },
+				{ model: "test/beta", thinking: "turbo" },
+			],
+		}),
+	});
+
+	assertReached(run, [["test", "alpha", "high"]]);
+	assert.equal(run.stderr.split("remove fast from this entry").length - 1, 1, run.stderr);
+	assert.equal(run.stderr.split('entry 2 of "work" is skipped').length - 1, 1, run.stderr);
+});
+
+test("a role whose entries are all invalid registers no Chain and fails as a malformed role does today", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "turbo" },
+				{ model: "terra", thinking: "high", seats: ["codex-a", "codex-a"] },
+			],
+		}),
+	});
+
+	try {
+		const listed = runPiIn(workspace, ["--list-models", "chain"]);
+		assert.deepEqual(listedRoles(listed.stdout), []);
+		assert.match(listed.stderr, /chains: .*"work" has no valid entry/);
+		assert.match(listed.stderr, /entry 1 of "work" is skipped/);
+		assert.match(listed.stderr, /entry 2 of "work" is skipped/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a skipped-entry warning shows once per Chains file read, not again on an unchanged file, and again after the file changes", async () => {
+	const contents = JSON.stringify({
+		work: [
+			{ model: "test/beta", thinking: "turbo" },
+			{ model: "test/alpha", thinking: "high" },
+		],
+	});
+
+	const workspace = makeWorkspace({ chainsFile: contents });
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say hello again", after: () => rewriteChainsFile(workspace, contents) },
+			{ prompt: "say hello yet again" },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+		assert.equal(run.stderr.split('entry 1 of "work" is skipped').length - 1, 2, run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a bare model with one login in its seats runs on that login, that model and that thinking level, exactly as the plain provider/model form does", () => {
+	const oneLogin = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "terra", thinking: "max", seats: ["codex-a"] }] }),
+	});
+
+	assertReached(oneLogin, [["codex-a", "terra", "max"]]);
+
+	const plain = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "max" }] }),
+	});
+
+	assertReached(plain, [["codex-a", "terra", "max"]]);
 });
 
 test("a Chain whose only entry names a model this Mac does not have still fails with that message, and no request is sent", () => {

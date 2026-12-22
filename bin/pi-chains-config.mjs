@@ -101,6 +101,7 @@ import {
 	effectiveChainsFile,
 	isObject,
 	isPercent,
+	parseStoredChains,
 	projectChainsPath,
 	readJsonObject,
 	setOwn,
@@ -353,6 +354,54 @@ const discover = (agentDirs, file) => {
 const managedRoles = (file) =>
 	Object.keys(file).filter((key) => key !== ACCOUNTS_KEY && Array.isArray(file[key]));
 
+/**
+ * Report one Chains file as the shared parsing reads it, to standard error:
+ * its problems first, then its warnings, each prefixed with the file it came
+ * from, as a session reports the same read. Standard output stays the
+ * bar-config/1 document alone. An invalid entry this program skips is named
+ * here by its role and entry number, so a rewrite that leaves it out drops
+ * nothing silently.
+ */
+const reportStoredChains = (path, file, projectScope) => {
+	const parsed = parseStoredChains(file, projectScope);
+
+	for (const report of [...parsed.problems, ...parsed.warnings]) {
+		process.stderr.write(`chains: ${path} ${report}\n`);
+	}
+};
+
+/**
+ * The file with each role's skipped entries left out: a role holding an
+ * invalid entry comes back with its valid entries in canonical stored
+ * form, the skipped ones reported by reportStoredChains. A role with no
+ * skipped entry keeps its stored form exactly, and a role with no valid
+ * entry keeps its stored form too, so a rewrite never drops a role whole.
+ * Keys the program does not manage are kept.
+ */
+const withValidEntriesOnly = (file) => {
+	const result = { ...file };
+
+	for (const role of managedRoles(file)) {
+		const canonical = canonicalStoredChain(file[role]);
+
+		if (canonical !== undefined && canonical.length !== file[role].length) {
+			setOwn(result, role, canonical);
+		}
+	}
+
+	return result;
+};
+
+/**
+ * One role's Chain as a session reads it, for comparing a role with the
+ * Mac's and for writing a role the project pins: its valid entries in
+ * canonical stored form, each skipped entry left out. A role with no
+ * valid entry — all-invalid or empty — keeps its stored form, as
+ * withValidEntriesOnly keeps it, so an all-invalid Mac role
+ * still differs from an empty chain sent for it.
+ */
+const chainAsRead = (value) => canonicalStoredChain(value) ?? value;
+
 /** The file's move thresholds as stored, when they are an object; anything else names none. */
 const storedThresholds = (file) => (isObject(file[ACCOUNTS_KEY]) ? file[ACCOUNTS_KEY] : {});
 
@@ -360,7 +409,8 @@ const storedThresholds = (file) => (isObject(file[ACCOUNTS_KEY]) ? file[ACCOUNTS
  * One stored Chain entry as a get entry shows it. A plain entry's model already
  * reads "provider/model" and its seats show empty, meaning its own provider; a
  * seat group's bare model takes its first seat as the provider, so the model
- * value is always one of the choices.
+ * value is always one of the choices. A bare model with exactly one seat is a
+ * plain entry naming that seat, so it shows the same way, with empty seats.
  */
 const entryAsShown = (raw) => {
 	if (!isObject(raw)) {
@@ -376,6 +426,7 @@ const entryAsShown = (raw) => {
 
 		if (!model.includes("/") && seats.length > 0) {
 			shownModel = `${seats[0]}/${model}`;
+			seats = seats.length === 1 ? [] : seats;
 		}
 	}
 
@@ -506,9 +557,14 @@ const shownChainsEqual = (left, right) =>
  * The project file content for one effective Chains: only the roles whose
  * value differs from the Mac's, in the Mac's role order with project-only
  * roles after them. Values are compared as get shows them, on both sides,
- * so a Mac entry stored with an explicit fast false matches the same entry
- * sent back without one — a representation-only difference writes nothing,
- * and the role keeps following later Mac changes. A role the effective
+ * each side first read as a session reads it, so entries a session skips
+ * are counted on neither side: the valid-only chain get shows for a Mac
+ * role holding a skipped entry matches the Mac's chain read the same way,
+ * whether the chain was sent back from get or never touched, and sending
+ * it straight back pins nothing. A Mac entry stored with an explicit fast
+ * false likewise matches the same entry sent back without one — a
+ * representation-only difference writes nothing, and the role keeps
+ * following later Mac changes. A role the effective
  * Chains no longer name but the Mac's do is written as an empty list, which
  * removes it for the project; a role only the project named and no longer
  * names is simply dropped. Roles written keep their canonical stored form
@@ -524,11 +580,11 @@ const minimalProjectFile = (macFile, effectiveFile) => {
 		const inMac = macRoles.includes(role);
 		const inEffective = effectiveRoles.includes(role);
 
-		if (inEffective && inMac && shownChainsEqual(effectiveFile[role], macFile[role])) {
+		if (inEffective && inMac && shownChainsEqual(chainAsRead(effectiveFile[role]), chainAsRead(macFile[role]))) {
 			continue;
 		}
 
-		setOwn(project, role, inEffective ? (canonicalStoredChain(effectiveFile[role]) ?? effectiveFile[role]) : []);
+		setOwn(project, role, inEffective ? chainAsRead(effectiveFile[role]) : []);
 	}
 
 	return project;
@@ -707,7 +763,9 @@ const rolesRefusal = (text) => ({ refusalField: "roles", refusalText: text });
 /**
  * Validate a set document and build the Chains file it writes, or refuse with
  * the field and sentence that name the first bad value. Keys the program does
- * not manage, and roles a set does not touch, are kept exactly as stored. In
+ * not manage, and roles a set does not touch, are kept exactly as stored,
+ * except that a Mac role holding a skipped invalid entry reaches here with
+ * only its valid entries, in canonical stored form (see withValidEntriesOnly). In
  * project scope the file is the project's effective Chains and move-at fields
  * are not offered, so a moveAt value is refused like any unoffered field.
  */
@@ -824,15 +882,17 @@ const applySet = (file, discovery, values, scope) => {
 	// never set it for the project, minimalProjectFile leaves such a role out
 	// of the project file, and the project keeps following the Mac when the
 	// Mac fills that role in. Compared as get shows both sides, as
-	// minimalProjectFile compares them, so a representation-only difference
-	// (an explicit fast false, say) still counts as unchanged.
+	// minimalProjectFile compares them, each side read as a session reads it
+	// first, so a representation-only difference (an explicit fast false,
+	// say) still counts as unchanged and entries a session skips are counted
+	// on neither side.
 	if (projectScope) {
 		for (const role of finalRoles) {
 			const field = `chain.${role}`;
 			const chain = convertedChains.get(role) ?? file[role];
 			const macChain = macFile[role];
 
-			const inheritedFromMacUnchanged = shownChainsEqual(chain, macChain);
+			const inheritedFromMacUnchanged = shownChainsEqual(chainAsRead(chain), chainAsRead(macChain));
 
 			const offered = values[field] !== undefined || values.roles !== undefined;
 
@@ -938,12 +998,16 @@ const main = () => {
 		refuse(null, "The Chains file is not a JSON object this program can read.");
 	}
 
+	reportStoredChains(path, read.file, false);
+
 	// In project scope the file worked on is the project's effective Chains:
 	// the Mac's file with the project file's roles in their place. The Mac's
 	// file itself is read again for the minimal-diff write below and is never
-	// written in this scope.
+	// written in this scope. In Mac scope the file worked on is the Mac's
+	// file with each role's skipped entries left out, so get shows and set
+	// writes only the valid entries of a role that holds an invalid one.
 	let projectPath;
-	let effectiveFile = read.file;
+	let effectiveFile;
 
 	if (parsed.project !== undefined) {
 		projectPath = projectChainsPath(path, parsed.project.split("/"));
@@ -961,14 +1025,20 @@ const main = () => {
 			refuse(null, "The project's Chains file is not a JSON object this program can read.");
 		}
 
+		reportStoredChains(projectPath, projectRead.file, true);
 		effectiveFile = effectiveChainsFile(read.file, projectRead.file);
+	} else {
+		effectiveFile = withValidEntriesOnly(read.file);
 	}
 
 	const inProjectScope = projectPath !== undefined;
 	const discovery = discover(parsed.agentDirs, effectiveFile);
 
 	if (parsed.command === "get") {
-		print(getDocument(effectiveFile, discovery, inProjectScope));
+		// Shown with skipped entries left out in both scopes: in project
+		// scope this is a display copy only, and the Mac's file keeps its
+		// stored form until a Mac set rewrites it.
+		print(getDocument(withValidEntriesOnly(effectiveFile), discovery, inProjectScope));
 
 		return;
 	}
@@ -1016,7 +1086,7 @@ const main = () => {
 		refuse(null, "The Chains file could not be written, so nothing was changed.");
 	}
 
-	print(getDocument(printedFile, printedDiscovery, inProjectScope));
+	print(getDocument(withValidEntriesOnly(printedFile), printedDiscovery, inProjectScope));
 };
 
 main();

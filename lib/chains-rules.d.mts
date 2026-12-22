@@ -93,7 +93,7 @@ export type StoredChainEntry = { model: string; thinking: ThinkingLevel; seats?:
 export declare function readEntry(value: unknown): { entry: ChainEntry; nonBooleanFast: string | undefined } | undefined;
 
 
-/** One stored Chain in canonical stored form, or undefined when it is not a Chain a session can run. */
+/** One stored Chain in canonical stored form: its valid entries only, or undefined when no valid entry remains. */
 export declare function canonicalStoredChain(value: unknown): Array<StoredChainEntry> | undefined;
 
 /** The Mac's Chains as parsed: its Chains, the roles it names with an empty list, and every role it names. */
