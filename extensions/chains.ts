@@ -285,7 +285,15 @@
  * A planned move never lands on a marked seat and neither does the footer's preview name one, claim
  * or no claim: neither is the request that claims the probe, and a request carrying a planned move
  * does not claim one on the way to its destination. Restarting pi does not clear a mark, and editing
- * the Chains file does not clear one either. A refusal naming a different model,
+ * the Chains file does not clear one either. The first time in a pi process that seat choice skips a
+ * marked seat, claims its retry probe, or a refusal first marks the seat, one plain warning line
+ * names the role, the unavailable login and model, that its provider refused it as
+ * does-not-exist or lack-access, and the next seat or model taking over (or that every seat in the
+ * role is unavailable, when none can take the request); the announced set lives only in that
+ * process, so a repeat in the session adds no further warning line for that seat, even after a
+ * successful probe clears the mark and a later refusal marks the seat again, and a fresh session
+ * shows the line again. The warning
+ * wording is not one pi's retry rules retry. A refusal naming a different model,
  * any other wording and every ordinary failure mark no seat unavailable. On a Token Harbor seat
  * its model-not-in-plan code keeps precedence over this classification, and its spent-allowance
  * check keeps its own, so such a refusal gains no unavailable mark.
@@ -668,6 +676,15 @@ const notInPlanSeats = new Set<string>();
 
 /** The not-in-plan seats already announced in this process, so the plain line shows once per model, not once per request or per Chains file change. */
 const notInPlanAnnounced = new Set<string>();
+
+/**
+ * The unavailable seats (login and model) already announced in this pi process, so the plain
+ * warning line shows once per marked seat per session: the first time seat choice skips the
+ * marked seat, claims its retry probe, or the session first marks it from a refusal. The set
+ * lives only in this process, so a fresh session announces again, while a seat cleared by a
+ * successful probe and marked again in the same session gets no second warning line.
+ */
+const unavailableAnnounced = new Set<string>();
 
 /** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
 const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
@@ -2062,8 +2079,12 @@ type SeatChoice = {
 	seatToStart: (entry: number) => number;
 };
 
-/** The seat the router chose, and the seat it climbed from when it climbed. */
-type SeatChosen = { chosen: SeatRef | undefined; climbFrom: SeatRef | undefined };
+/**
+ * The seat the router chose, the seat it climbed from when it climbed, and the seats it tested
+ * and rejected on the way (`passedOver`, never including the seat it chose): a marked seat among
+ * them was skipped by this choice, and a marked seat it never tested was not encountered at all.
+ */
+type SeatChosen = { chosen: SeatRef | undefined; climbFrom: SeatRef | undefined; passedOver: Array<SeatRef> };
 
 /**
  * The seat the router sends a request to, and the seat it climbed from when it climbed. On any
@@ -2082,10 +2103,27 @@ const chooseSeat = (choice: SeatChoice): SeatChosen => {
 	/** Whether this pi folder has the seat's model, whichever tier of the order names it. */
 	const runnable = (at: SeatRef): boolean => hasModel(registry, entries, at);
 
+	// The seats this choice tests and rejects, once each however many tiers test them: the caller
+	// announces a marked seat only when it is among them (or is the seat chosen as its probe), so
+	// a marked seat beyond the seat chosen here keeps its one showing for a choice that reaches it.
+	const passedOver: Array<SeatRef> = [];
+	const seenPassedOver = new Set<string>();
+
+	const tested = (at: SeatRef, ok: boolean): boolean => {
+		const key = `${at.entry}\u0000${at.seat}`;
+
+		if (!ok && !seenPassedOver.has(key)) {
+			seenPassedOver.add(key);
+			passedOver.push(at);
+		}
+
+		return ok;
+	};
+
 	// A seat can be taken only when this folder has its model, whichever tier of the order names it.
-	const takeable = (at: SeatRef): boolean => runnable(at) && mayTake(at);
-	const climbable = (at: SeatRef): boolean => runnable(at) && mayClimb(at);
-	const usable = (at: SeatRef): boolean => runnable(at) && hasUsage(at);
+	const takeable = (at: SeatRef): boolean => tested(at, runnable(at) && mayTake(at));
+	const climbable = (at: SeatRef): boolean => tested(at, runnable(at) && mayClimb(at));
+	const usable = (at: SeatRef): boolean => tested(at, runnable(at) && hasUsage(at));
 
 	let chosen: SeatRef | undefined;
 	let climbFrom: SeatRef | undefined;
@@ -2117,7 +2155,13 @@ const chooseSeat = (choice: SeatChoice): SeatChosen => {
 		chosen = firstSeatInOrder(order, takeable, usable, cooling);
 	}
 
-	return { chosen, climbFrom };
+	// A seat an earlier test rejected may still be the seat chosen by a later tier: it was taken,
+	// not passed over, so the caller hears about it only as the chosen seat itself.
+	return {
+		chosen,
+		climbFrom,
+		passedOver: chosen === undefined ? passedOver : passedOver.filter((at) => at.entry !== chosen.entry || at.seat !== chosen.seat),
+	};
 };
 
 /** The session a log line names, when the context names one. */
@@ -2482,6 +2526,62 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return claim;
 };
 
+/**
+ * The one plain warning line for a marked seat at the moment seat choice encounters it: the
+ * role, the unavailable login and model, that its provider refused it as does-not-exist or
+ * lack-access, and what takes over. `probing` is when the seat itself takes the request as its
+ * retry probe; no `chosenKey` is when every seat in the role is unavailable. The wording uses none
+ * of the phrases pi's own retry rules retry.
+ */
+const unavailableWarningLine = (role: string, key: string, chosenKey: string | undefined, probing: boolean): string =>
+	probing
+		? `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model. This request tries that seat again as a retry probe, and the session continues on ${chosenKey}.`
+		: chosenKey === undefined
+			? `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. Every seat in chain/${role} is unavailable, so no seat can take this request.`
+			: `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. The session continues on ${chosenKey}.`;
+
+/** Show the unavailable warning for one marked seat, unless this pi process already showed it. */
+const announceUnavailableSeat = (ctx: ExtensionContext, role: string, entries: Chain, at: SeatRef, chosenKey: string | undefined, probing: boolean): void => {
+	const key = seatKey(entries, at);
+
+	if (unavailableAnnounced.has(key)) {return;}
+
+	unavailableAnnounced.add(key);
+	reportWarning(unavailableWarningLine(role, key, chosenKey, probing), ctx);
+};
+
+/**
+ * Announce the marked seats this process has not announced yet, naming the seat seat choice chose (`chosen`): the seat taking over, or the marked
+ * seat itself when it takes the request as its retry probe. With a seat chosen, only the seats its choice tested and passed over, and the chosen
+ * seat itself when it is marked and taking the request as its retry probe, count as encountered:
+ * a marked seat beyond the chosen one was never skipped by this request, so announcing it here
+ * would spend its one showing naming the wrong seat taking over. With no seat chosen, every
+ * marked seat in the role is announced instead, saying every seat in the role is unavailable.
+ * A seat this folder cannot run is not announced: no request of this session could take it,
+ * marked or not, and the missing-model warning already names it.
+ */
+const announceMarkedUnavailableSeats = (
+	ctx: ExtensionContext,
+	role: string,
+	entries: Chain,
+	unavailable: UnavailableMarks,
+	chosen: SeatRef | undefined,
+	passedOver: Array<SeatRef> = [],
+): void => {
+	const chosenKey = chosen === undefined ? undefined : seatKey(entries, chosen);
+
+	const encountered =
+		chosen === undefined
+			? entries.flatMap((item, entry) => item.seats.map((_, seat): SeatRef => ({ entry, seat })))
+			: [...passedOver, chosen];
+
+	for (const at of encountered) {
+		if (!isUnavailableSeat(unavailable, entries, at) || !hasModel(ctx.modelRegistry, entries, at)) {continue;}
+
+		announceUnavailableSeat(ctx, role, entries, at, chosenKey, chosen !== undefined && at.entry === chosen.entry && at.seat === chosen.seat);
+	}
+};
+
 const register = (live: LiveChains, role: string, holder: ChainHolder): void => {
 	const usedUpMessage = (registry: ModelLookup, entries: Chain, marks: Marks, planned: PlannedMarks, unavailable: UnavailableMarks, now: number): string => {
 		// A seat whose model this folder lacks is never named as used up: it can take no request.
@@ -2676,7 +2776,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 						!isUsedUp(marks, limitAt(ctx.modelRegistry, entries, at), now) &&
 						!plannedBlocked(at));
 
-			const { chosen, climbFrom } = chooseSeat({
+			const { chosen, climbFrom, passedOver } = chooseSeat({
 				entries,
 				registry: ctx.modelRegistry,
 				reason: request.reason,
@@ -2689,6 +2789,7 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			});
 
 			if (chosen === undefined) {
+				announceMarkedUnavailableSeats(ctx, role, entries, unavailable, undefined);
 				const seats = entries.flatMap((entry, index) => entry.seats.map((_, seat): SeatRef => ({ entry: index, seat })));
 				const firstMissing = seats.find((at) => !runnable(at));
 
@@ -2788,6 +2889,8 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 					serviceTier,
 				});
 			}
+
+			announceMarkedUnavailableSeats(ctx, role, entries, unavailable, chosen, passedOver);
 
 			// Store the turn and the claim only when this request takes them: every later request of the session
 			// reads them back from the branch, and a request that already had them leaves the state alone.
@@ -2935,6 +3038,11 @@ const fallFromError = (
 	const next = chosenNext && !failedThisTurn.has(seatKey(entries, chosenNext)) && seatKey(entries, chosenNext) !== failedSeatKey ? chosenNext : undefined;
 
 	if (next === undefined) {
+		// No continuation request follows for the router to announce a marked seat at, so a
+		// marked seat this fall could not take is announced here, once per process, beside the
+		// turn-ending line below (which names why each seat is unavailable but not the refusal).
+		announceMarkedUnavailableSeats(ctx, model.id, entries, unavailable, undefined);
+
 		const failedWith = (account: string, thisSeatKey: string): string | undefined =>
 			failedThisTurn.has(thisSeatKey) ? `${account} failed with: ${thisSeatKey === failedSeatKey ? errorText : failedThisTurn.get(thisSeatKey)}` : undefined;
 
@@ -3038,13 +3146,31 @@ const skipNotInPlanSeat = (
 	return result;
 };
 
-/** The lines for a fall from a seat its provider refused as does-not-exist or lack-access. The provider's original refusal text is kept only in the routing log beside the mark, never in the pane line. */
-const unavailableNotice = (key: string, role: string): FallNotice => ({
-	session: (next) =>
-		`chain/${role}: ${key} is unavailable: its provider refused that model, so the seat is marked unavailable for this login and model and skipped. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
-	stderr: (next) =>
-		`chains: ${key} is unavailable: its provider refused that model; marking it unavailable for this login and model and continuing on chain/${role} at ${next}`,
-});
+/**
+ * The lines for a fall from a seat its provider refused as does-not-exist or lack-access. The
+ * first refusal in a pi process shows the once-per-session warning: the role, the unavailable
+ * login and model, the refusal, and the seat taking over. A later refusal of the same seat in
+ * the same process (after a successful probe cleared it and a fresh refusal marked it again)
+ * stays silent about that seat: its fall notice is a generic continuation naming no seat, in
+ * either channel, because the one warning line for the seat already showed in this session.
+ * The provider's original refusal text is kept only
+ * in the routing log beside the mark, never in either pane line. Neither line uses a wording
+ * pi's own retry rules retry.
+ */
+const unavailableNotice = (key: string, role: string, first: boolean): FallNotice =>
+	first
+		? {
+				session: (next) =>
+					`chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
+				stderr: (next) =>
+					`chains: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access; marking it unavailable for this login and model and skipping it, continuing on chain/${role} at ${next}`,
+			}
+		: {
+				session: () =>
+					`chain/${role}: a seat marked unavailable earlier in this session was marked again, so it stays skipped. This is a notice, not a new task: the session continues and answers the message the user sent.`,
+				stderr: () =>
+					`chains: a seat marked unavailable earlier in this session was marked again and stays skipped; continuing on chain/${role}`,
+			};
 
 /**
  * Mark one seat unavailable in the shared file, log the provider's original refusal text beside
@@ -3070,7 +3196,15 @@ const skipUnavailableSeat = (
 		reportOnce(`chains: cannot mark ${key} unavailable in ${accountsPath()}: ${errorMessage(error_)}`, ctx.mode);
 	}
 
-	return fallFromError(event, ctx, entries, seat, error, { cool: false, notice: unavailableNotice(key, role) });
+	const announced = unavailableAnnounced.has(key);
+
+	const result = fallFromError(event, ctx, entries, seat, error, { cool: false, notice: unavailableNotice(key, role, !announced) });
+
+	// The fall notice (or the turn-ending line, when no seat is left) is this session's one
+	// showing for the seat: a clear by a successful probe and a later re-mark stay silent.
+	unavailableAnnounced.add(key);
+
+	return result;
 };
 
 /** Fall from an ordinary failure, or mark the seat unavailable and fall without its cooldown when the refusal is the observed does-not-exist wording for that seat's own model. */

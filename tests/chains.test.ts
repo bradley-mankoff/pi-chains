@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 
 const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
@@ -3316,6 +3317,327 @@ test("a planned move never lands on a marked seat due its probe and does not cla
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+/** The wording every unavailable-seat warning line carries, whatever channel shows it (pi-chains-okq.21.3). */
+const UNAVAILABLE_WARNING = "is unavailable: its provider refused that model as does-not-exist or lack-access";
+
+/** Whether pi's own retry rules would retry a failed assistant message carrying this exact line, as pi's classifier decides it. */
+const piWouldRetry = (line: string): boolean =>
+	isRetryableAssistantError({
+		role: "assistant",
+		content: [],
+		api: "chains-test",
+		provider: "test",
+		model: "alpha",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "error",
+		errorMessage: line,
+		timestamp: 0,
+	});
+
+/** The unavailable warning lines in a run's stderr (pi-chains-okq.21.3). */
+const stderrUnavailableWarnings = (run: PiOutput): Array<string> => run.stderr.split("\n").filter((line) => line.includes(UNAVAILABLE_WARNING));
+
+/** The unavailable warning lines a run left as session messages (pi-chains-okq.21.3). */
+const sessionUnavailableWarnings = (run: PiOutput): Array<string> =>
+	run.session
+		.filter((entry) => entry.type === "custom_message")
+		.map((entry) => entry.content ?? "")
+		.filter((line) => line.includes(UNAVAILABLE_WARNING));
+
+test("a session that first marks a refused seat shows the unavailable warning once, naming the role, the seat and the seat taking over, in wording pi does not retry (pi-chains-okq.21.3)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
+
+	const sessionWarnings = sessionUnavailableWarnings(run);
+
+	const stderrWarnings = stderrUnavailableWarnings(run);
+
+	assert.equal(sessionWarnings.length, 1, JSON.stringify(run.session));
+	assert.equal(stderrWarnings.length, 1, run.stderr);
+
+	for (const line of [...sessionWarnings, ...stderrWarnings]) {
+		assert.match(line, /chain\/work|chain\/work at/);
+		assert.match(line, /test\/alpha/);
+		assert.match(line, /test\/beta/);
+		assert.equal(piWouldRetry(line), false, line);
+	}
+});
+
+test("a session that skips a marked seat shows the unavailable warning once, repeats in the same session stay silent, and a fresh session shows it again (pi-chains-okq.21.3)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+
+		assertReached(first, [
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+		const firstWarnings = stderrUnavailableWarnings(first);
+
+		assert.equal(firstWarnings.length, 1, first.stderr);
+		assert.match(firstWarnings[0], /chain\/work/);
+		assert.match(firstWarnings[0], /test\/alpha/);
+		assert.match(firstWarnings[0], /test\/beta/);
+		assert.equal(piWouldRetry(firstWarnings[0]), false, firstWarnings[0]);
+		const fresh = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(fresh, [["test", "beta", "max"]]);
+		assert.equal(stderrUnavailableWarnings(fresh).length, 1, fresh.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session that claims a marked seat's retry probe shows the unavailable warning once, naming that seat as the probe (pi-chains-okq.21.3)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+		assert.deepEqual(run.unavailableMarks, {});
+		const warnings = stderrUnavailableWarnings(run);
+
+		assert.equal(warnings.length, 1, run.stderr);
+		assert.match(warnings[0], /chain\/work/);
+		assert.match(warnings[0], /test\/alpha/);
+		assert.match(warnings[0], /retry probe/);
+		assert.equal(piWouldRetry(warnings[0]), false, warnings[0]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a seat cleared by a successful probe and marked again in the same session does not show the unavailable warning twice (pi-chains-okq.21.3)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		// The probe answers (clearing the mark); the next request to alpha is refused again.
+		failures: { "test/alpha": { message: MODEL_DOES_NOT_EXIST_REFUSAL, after: 1 } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
+		assert.equal(stderrUnavailableWarnings(run).length, 1, run.stderr);
+		assert.equal(
+			sessionUnavailableWarnings(run).length,
+			0,
+			JSON.stringify(run.session),
+		);
+
+		// The re-mark's own fall notice is a generic continuation naming no seat in either
+		// channel: alpha's one showing was the probe warning, and the seat taking over is not
+		// named either, so the repeat adds no second line about that seat. Its exact wording
+		// is not one pi's retry rules retry.
+		const sessionRepeats = run.session
+			.filter((entry) => entry.type === "custom_message")
+			.map((entry) => entry.content ?? "")
+			.filter((line) => line.includes("marked unavailable earlier in this session"));
+
+		const stderrRepeats = run.stderr.split("\n").filter((line) => line.includes("marked unavailable earlier in this session"));
+
+		assert.equal(sessionRepeats.length, 1, JSON.stringify(run.session));
+		assert.equal(stderrRepeats.length, 1, run.stderr);
+
+		for (const line of [...sessionRepeats, ...stderrRepeats]) {
+			assert.doesNotMatch(line, /test\/alpha|test\/beta/);
+			assert.equal(piWouldRetry(line), false, line);
+		}
+
+		assert.equal(run.stderr.split("\n").filter((line) => line.includes("test/alpha")).length, 1, run.stderr);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a role whose every seat is marked shows the unavailable warning saying every seat is unavailable and sends no request (pi-chains-okq.21.3)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, []);
+	const warnings = stderrUnavailableWarnings(run);
+
+	assert.equal(warnings.length, 1, run.stderr);
+	assert.match(warnings[0], /chain\/work/);
+	assert.match(warnings[0], /test\/alpha/);
+	assert.match(warnings[0], /Every seat in chain\/work is unavailable/);
+	assert.equal(piWouldRetry(warnings[0]), false, warnings[0]);
+});
+
+test("a first refusal with no seat left shows the unavailable warning saying every seat is unavailable as the turn ends (pi-chains-okq.21.3)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["test", "alpha", "high"]]);
+	assert.deepEqual(Object.keys(run.unavailableMarks), ["test/alpha"]);
+	const warnings = stderrUnavailableWarnings(run);
+
+	assert.equal(warnings.length, 1, run.stderr);
+	assert.match(warnings[0], /test\/alpha/);
+	assert.match(warnings[0], /Every seat in chain\/work is unavailable/);
+	assert.equal(piWouldRetry(warnings[0]), false, warnings[0]);
+	assert.match(run.stderr, /every model of the Chain is unavailable right now/);
+});
+
+test("two marked seats in a role each show their own unavailable warning once, naming the same seat taking over (pi-chains-okq.21.3)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+				{ model: "test-a/alpha", thinking: "high" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) }, "test/beta": { triedAt: minutesAgo(1) } },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test-a", "alpha", "high"],
+		["test-a", "alpha", "high"],
+	]);
+	const warnings = stderrUnavailableWarnings(run);
+
+	assert.equal(warnings.length, 2, run.stderr);
+	assert.equal(warnings.filter((line) => line.includes("test/alpha")).length, 1, run.stderr);
+	assert.equal(warnings.filter((line) => line.includes("test/beta")).length, 1, run.stderr);
+
+	for (const line of warnings) {
+		assert.match(line, /test-a\/alpha/);
+		assert.equal(piWouldRetry(line), false, line);
+	}
+});
+
+test("a marked seat seat choice never reaches stays silent and keeps its showing for a later request in the same session that skips it (pi-chains-okq.21.3)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/beta", thinking: "high" },
+				{ model: "test/alpha", thinking: "max" },
+				{ model: "test-b/beta", thinking: "high" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(1) } },
+		// The first request answers on beta, which seat choice reaches without ever testing alpha;
+		// the second request to beta fails ordinarily, so seat choice then skips alpha for test-b/beta.
+		failures: { "test/beta": { message: "connection reset by peer", after: 1 } },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["test", "beta", "high"],
+			["test", "beta", "high"],
+			["test-b", "beta", "high"],
+		]);
+		const warnings = stderrUnavailableWarnings(run);
+		const alphaWarnings = warnings.filter((line) => line.includes("test/alpha"));
+
+		// Alpha's one showing comes only from the second request, which actually skipped it for
+		// test-b/beta: the first request reached beta without encountering alpha, so it neither warned
+		// about alpha nor spent alpha's showing naming beta as the seat taking over.
+		assert.equal(warnings.length, 1, run.stderr);
+		assert.equal(alphaWarnings.length, 1, run.stderr);
+		assert.match(alphaWarnings[0], /continues on test-b\/beta/);
+		assert.doesNotMatch(alphaWarnings[0], /continues on test\/beta/);
+		assert.equal(piWouldRetry(alphaWarnings[0]), false, alphaWarnings[0]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an ordinary failure shows no unavailable warning and keeps its five-minute line (pi-chains-okq.21.3)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": "connection reset by peer" },
+		settings: { retry: { enabled: false } },
+	});
+
+	assertReached(run, [
+		["test", "alpha", "high"],
+		["test", "beta", "max"],
+	]);
+	assert.deepEqual(run.unavailableMarks, {});
+	assert.match(run.stderr, /skipping it for 5 minutes/);
+	assert.deepEqual(stderrUnavailableWarnings(run), [], run.stderr);
+	assert.equal(
+		sessionUnavailableWarnings(run).length,
+		0,
+		JSON.stringify(run.session),
+	);
 });
 
 test("a used-up account's notice stays on stderr in print mode, beside the chat message", () => {
