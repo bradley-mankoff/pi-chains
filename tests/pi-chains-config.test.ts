@@ -1752,3 +1752,143 @@ test("set --project changing another role writes no project entry for a Mac role
 	assert.deepEqual(readProjectFile(workspace, "example/app"), { pm: [{ model: "codex-a/terra", thinking: "low" }] });
 	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
 });
+
+/** A workspace whose Mac Chains file names a watchdog role beside pm and work. */
+const makeWatchdogWorkspace = (): Workspace => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(
+		workspace.chainsFile,
+		`${JSON.stringify(
+			{
+				...initialChains,
+				watchdog: [
+					{ model: "codex-a/terra", thinking: "max" },
+					{ model: "claude-bridge/opus-5-5", thinking: "high" },
+				],
+			},
+			null,
+			2,
+		)}\n`,
+	);
+
+	return workspace;
+};
+
+test("get for a Mac Chains file naming a watchdog role lists watchdog and carries its entries", () => {
+	const workspace = makeWatchdogWorkspace();
+
+	const document = getDocument(workspace);
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "work" }, { name: "watchdog" }]);
+	assert.deepEqual(fieldOf(document, "chain.watchdog").value, [
+		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+		{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("sending a get document naming watchdog straight back as set writes the watchdog entries unchanged", () => {
+	const workspace = makeWatchdogWorkspace();
+
+	const document = getDocument(workspace);
+	const values: JsonObject = {};
+
+	for (const field of document.fields) {
+		assert.ok(isJsonValue(field.value), `${field.id} shows a value that is not JSON`);
+		values[field.id] = field.value;
+	}
+
+	const run = runConfig(workspace, ["set"], setInput(values));
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.watchdog, [
+		{ model: "codex-a/terra", thinking: "max" },
+		{ model: "claude-bridge/opus-5-5", thinking: "high" },
+	]);
+	assert.deepEqual(written.pm, initialChains.pm);
+	assert.deepEqual(written.work, initialChains.work);
+});
+
+test("setting new entries for chain.watchdog writes the new entries for the watchdog role alone", () => {
+	const workspace = makeWatchdogWorkspace();
+
+	const run = runConfig(
+		workspace,
+		["set"],
+		setInput({ "chain.watchdog": [{ model: "codex-a/sol", thinking: "max", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.watchdog, [{ model: "codex-a/sol", thinking: "max" }]);
+	assert.deepEqual(written.pm, initialChains.pm);
+	assert.deepEqual(written.work, initialChains.work);
+});
+
+test("get --project shows the Mac's watchdog role until a project file says otherwise", () => {
+	const workspace = makeWatchdogWorkspace();
+
+	const document = getProjectDocument(workspace, "example/app");
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "work" }, { name: "watchdog" }]);
+	assert.deepEqual(fieldOf(document, "chain.watchdog").value, [
+		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+		{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("set --project overrides the watchdog role for one project in place of the Mac's entries", () => {
+	const workspace = makeWatchdogWorkspace();
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ "chain.watchdog": [{ model: "claude-bridge/opus-5-5", thinking: "max", seats: [], fast: false }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), {
+		watchdog: [{ model: "claude-bridge/opus-5-5", thinking: "max" }],
+	});
+	assert.deepEqual(fieldOf(getProjectDocument(workspace, "example/app"), "chain.watchdog").value, [
+		{ model: "claude-bridge/opus-5-5", thinking: "max", seats: [], fast: false },
+	]);
+	assert.deepEqual(fieldOf(getDocument(workspace), "chain.watchdog").value, [
+		{ model: "codex-a/terra", thinking: "max", seats: [], fast: false },
+		{ model: "claude-bridge/opus-5-5", thinking: "high", seats: [], fast: false },
+	]);
+});
+
+test("set --project removes the watchdog role for one project", () => {
+	const workspace = makeWatchdogWorkspace();
+	const macBefore = readFileSync(workspace.chainsFile, "utf8");
+
+	const run = runProjectConfig(
+		workspace,
+		["set"],
+		"example/app",
+		setInput({ roles: [{ name: "pm" }, { name: "work" }] }),
+	);
+
+	assert.equal(run.status, 0, run.stdout);
+	assert.equal(readFileSync(workspace.chainsFile, "utf8"), macBefore);
+	assert.deepEqual(readProjectFile(workspace, "example/app"), { watchdog: [] });
+
+	const document = asRecord<GetDocument>(run.stdout);
+
+	assert.deepEqual(fieldOf(document, "roles").value, [{ name: "pm" }, { name: "work" }]);
+	assert.deepEqual(
+		document.fields.map((field) => field.id),
+		["roles", "chain.pm", "chain.work"],
+	);
+});

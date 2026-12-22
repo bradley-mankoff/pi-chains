@@ -1712,6 +1712,139 @@ test("every role in the Chains file is a selectable model under chain/", () => {
 	assert.deepEqual(listedRoles(run.stdout).sort(), Object.keys(chains).sort());
 });
 
+test("a Chains file naming a watchdog role beside other roles offers chain/watchdog in the model list", () => {
+	const run = runPi(["--list-models", "chain"], {
+		chainsFile: JSON.stringify({ ...chains, watchdog: [{ model: "test/alpha", thinking: "max" }] }),
+	});
+
+	assert.deepEqual(listedRoles(run.stdout).sort(), [...Object.keys(chains), "watchdog"].sort());
+});
+
+test("a session on chain/watchdog runs on the watchdog Chain's first entry, at that entry's thinking level", () => {
+	const run = runPi(["-p", "--model", "chain/watchdog", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			watchdog: [
+				{ model: "test/alpha", thinking: "max" },
+				{ model: "test/beta", thinking: "high" },
+			],
+		}),
+	});
+
+	assertReached(run, [["test", "alpha", "max"]]);
+	const answered = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "assistant");
+	assert.equal(answered.length, 1);
+	assert.equal(answered[0].message?.thinkingLevel, "max");
+});
+
+test("when the watchdog Chain's first entry fails, a request to chain/watchdog falls through to the next entry", () => {
+	const run = runPi(["-p", "--model", "chain/watchdog", "say hello"], {
+		chainsFile: JSON.stringify({
+			watchdog: [
+				{ model: "test/alpha", thinking: "max" },
+				{ model: "test/beta", thinking: "high" },
+			],
+		}),
+		failures: { "test/alpha": "fetch failed: socket reset" },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	// pi retries the failure on the same model; then the session moves to the next entry.
+	assertReached(run, [
+		["test", "alpha", "max"],
+		["test", "alpha", "max"],
+		["test", "beta", "high"],
+	]);
+	assert.match(run.stdout, /answered by beta/);
+	assert.deepEqual(run.accounts, {});
+});
+
+test("when the watchdog Chain's first entry's account is marked used up, a request to chain/watchdog falls through to the next entry", () => {
+	const limit = limitFor("codex-a");
+
+	const run = runPi(["-p", "--model", "chain/watchdog", "say hello"], {
+		chainsFile: JSON.stringify({
+			watchdog: [
+				{ model: `${limit.account}/${limit.model}`, thinking: "max" },
+				{ model: "test/beta", thinking: "high" },
+			],
+		}),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	assertReached(run, [
+		[limit.account, limit.model, "max"],
+		["test", "beta", "high"],
+	]);
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until`));
+});
+
+test("a watchdog role removed from the Chains file disappears from the running session's model list while kept roles keep working", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			watchdog: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+			{ availableModels: true },
+		]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "alpha", "high"],
+		]);
+		assert.deepEqual(chainRoleIdsIn(run.stdout), ["work"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session already on chain/watchdog fails its next request with a message naming watchdog when the role is removed", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test/alpha", thinking: "high" }],
+			watchdog: [{ model: "test/beta", thinking: "max" }],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "watchdog" } },
+			{
+				prompt: "say hello",
+				after: () =>
+					rewriteChainsFile(
+						workspace,
+						JSON.stringify({
+							work: [{ model: "test/alpha", thinking: "high" }],
+						}),
+					),
+			},
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [["test", "beta", "max"]]);
+
+		assert.match(failedRequestMessageOf(run), /watchdog/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("the session records the physical model that answered each request", () => {
 	const run = runPi(["-p", "--model", "chain/work", "say hello"]);
 	const selection = run.session.find((entry) => entry.type === "model_change");
