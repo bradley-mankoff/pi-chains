@@ -386,18 +386,24 @@ const readCachedTrace = (workspace: Workspace): Array<CachedTrace> =>
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
 	typeof setup === "string" ? { resetsAt: setup, triedAt: new Date().toISOString() } : setup;
 
-const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, seatTurns?: number, planned?: Record<string, PlannedMark>, unavailable?: Record<string, UnavailableMark>): void => {
+type WriteAccountsOptions = {
+	seatTurns?: number;
+	planned?: Record<string, PlannedMark>;
+	unavailable?: Record<string, UnavailableMark>;
+};
+
+const writeAccounts = (path: string, accounts: Record<string, MarkSetup>, options: WriteAccountsOptions = {}): void => {
 	mkdirSync(dirname(path), { recursive: true });
 
 	const marks = Object.fromEntries(Object.entries(accounts).map(([account, setup]) => [account, markFile(setup)]));
 
 	const body: AccountsBody = { accounts: marks };
 
-	if (seatTurns !== undefined) {body.seatTurns = seatTurns;}
+	if (options.seatTurns !== undefined) {body.seatTurns = options.seatTurns;}
 
-	if (planned !== undefined) {body.planned = planned;}
+	if (options.planned !== undefined) {body.planned = options.planned;}
 
-	if (unavailable !== undefined) {body.unavailable = unavailable;}
+	if (options.unavailable !== undefined) {body.unavailable = options.unavailable;}
 
 	writeFileSync(path, JSON.stringify(body));
 };
@@ -478,7 +484,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	}
 
 	if (options.accounts || options.seatTurns !== undefined || options.plannedAccounts || options.unavailableAccounts) {
-		writeAccounts(accountsPath(workspace), options.accounts ?? {}, options.seatTurns, options.plannedAccounts, options.unavailableAccounts);
+		writeAccounts(accountsPath(workspace), options.accounts ?? {}, {
+			seatTurns: options.seatTurns,
+			planned: options.plannedAccounts,
+			unavailable: options.unavailableAccounts,
+		});
 	}
 
 	if (options.usageBar !== undefined && stateHome) {
@@ -3334,7 +3344,7 @@ test("a session on the fallback climbs onto a marked seat due its probe on the p
 		assertReached(first, [["test", "beta", "max"]]);
 		const session = firstSessionFile(workspace);
 
-		writeAccounts(accountsPath(workspace), {}, undefined, undefined, { "test/alpha": { triedAt: minutesAgo(20) } });
+		writeAccounts(accountsPath(workspace), {}, { unavailable: { "test/alpha": { triedAt: minutesAgo(20) } } });
 		const startedAt = Date.now();
 		const second = runPiIn(workspace, ["-p", "--session", session, "--model", "chain/work", "say again"]);
 
@@ -3636,7 +3646,7 @@ test("two marked seats in a role each show their own unavailable warning once, n
 	}
 });
 
-test("a marked seat seat choice never reaches stays silent and keeps its showing for a later request in the same session that skips it (pi-chains-okq.21.3)", () => {
+test("a marked seat that seat choice never reaches stays silent and keeps its showing for a later request in the same session that skips it (pi-chains-okq.21.3)", () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
 			work: [
@@ -3888,7 +3898,7 @@ test("a continuation does not climb back onto a marked seat due its probe (pi-ch
 		const run = await runPiRpcIn(workspace, [
 			{
 				prompt: "say hello",
-				after: () => writeAccounts(accountsPath(workspace), {}, undefined, undefined, { "test/alpha": { triedAt: dueAt } }),
+				after: () => writeAccounts(accountsPath(workspace), {}, { unavailable: { "test/alpha": { triedAt: dueAt } } }),
 			},
 			{ prompt: "/notice" },
 		], { notice: true });

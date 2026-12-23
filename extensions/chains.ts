@@ -160,10 +160,12 @@
  * allowance is spent, exhausted the separate free allowance for models whose id ends in
  * ":free", and reset_at when both come back. If the allowance the failed model draws on is
  * spent, that allowance alone is marked used up until reset_at and the Chain falls to its next
- * seat or entry as for any usage limit; otherwise, or when the check cannot be read, the
- * failure stays an ordinary one. The check is made only after a failed request, never for the
- * footer or on a timer: the footer reads Token Harbor's weekly use from usage-bar's file, as it
- * does for every login usage-bar covers. A refusal whose code is model_not_in_plan marks
+ * seat or entry as for any usage limit; otherwise, or when the check cannot be read, a refusal
+ * in the observed does-not-exist or lack-access wording marks that login and model unavailable
+ * (below), and any other failure stays an ordinary one. The check is made only after a failed
+ * request, never for the footer or on a timer: the footer reads Token Harbor's weekly use from
+ * usage-bar's file, as it does for every login usage-bar covers. A refusal whose code
+ * model_not_in_plan marks
  * nothing, because the Pass is fine: the Chain falls to its next seat or entry, one plain line
  * says the model is not included in the person's Token Harbor plan (once per model per
  * process), and that model on that login is skipped for the rest of the process, until the
@@ -273,9 +275,9 @@
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present, is
  * no ordinary failure: this extension marks that one login and model unavailable in the same
- * shared accounts file, in its own map beside the used-up marks and with the time the seat was
- * last tried, writes the provider's original refusal text only as the reason on its routing-log
- * line beside the mark, and continues the session on the next seat or entry without the
+ * shared accounts file, in its own "unavailable" map beside the used-up marks and with the time
+ * the seat was last tried, writes the provider's original refusal text only as the reason on its
+ * routing-log line beside the mark, and continues the session on the next seat or entry without the
  * five-minute cooldown for that seat. If that mark cannot be written, the failure is reported
  * once and the refusal falls as an ordinary failure instead, with the cooldown, so the
  * continuation cannot reselect the refused seat. Every session on this Mac then skips that seat when
@@ -376,9 +378,12 @@
  * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
  * and when it was last tried, { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } },
  * whose "planned" holds each account past its 5-hour threshold, when that window resets and the
- * reading that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } }, and
- * whose "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt
- * was written before triedAt existed, and counts as tried long ago.
+ * reading that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } },
+ * whose "unavailable" holds each login and model its provider refused as does-not-exist or
+ * lack-access, with when the seat was last tried,
+ * { "unavailable": { "test/alpha": { "triedAt": "..." } } }, and whose "seatTurns" counts the
+ * sessions that have started on a seat. A mark with no triedAt was written before triedAt
+ * existed, and counts as tried long ago.
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -2543,6 +2548,18 @@ const claimOf = (state: unknown): Claim | undefined => {
 	return claim;
 };
 
+/** The refusal wording every unavailable-seat line shares: the login and model, and how its provider refused it. */
+const unavailableRefusal = (key: string): string =>
+	`${key} is unavailable: its provider refused that model as does-not-exist or lack-access`;
+
+/**
+ * The warning wording for a seat marked unavailable, adding whether it is skipped, without the
+ * sentence that follows. The once-per-session warning and the fall notice both build from here,
+ * so their repeated branches cannot drift apart.
+ */
+const unavailableWording = (key: string, skipped: boolean): string =>
+	`${unavailableRefusal(key)}, so the seat is marked unavailable for this login and model${skipped ? " and skipped" : ""}`;
+
 /**
  * The one plain warning line for a marked seat at the moment seat choice encounters it: the
  * role, the unavailable login and model, that its provider refused it as does-not-exist or
@@ -2550,12 +2567,19 @@ const claimOf = (state: unknown): Claim | undefined => {
  * retry probe; no `chosenKey` is when every seat in the role is unavailable. The wording uses none
  * of the phrases pi's own retry rules retry.
  */
-const unavailableWarningLine = (role: string, key: string, chosenKey: string | undefined, probing: boolean): string =>
-	probing
-		? `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model. This request tries that seat again as a retry probe, and the session continues on ${chosenKey}.`
-		: chosenKey === undefined
-			? `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. Every seat in chain/${role} is unavailable, so no seat can take this request.`
-			: `chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. The session continues on ${chosenKey}.`;
+const unavailableWarningLine = (role: string, key: string, chosenKey: string | undefined, probing: boolean): string => {
+	const opening = `chain/${role}: ${unavailableWording(key, !probing)}`;
+
+	if (probing) {
+		return `${opening}. This request tries that seat again as a retry probe, and the session continues on ${chosenKey}.`;
+	}
+
+	if (chosenKey === undefined) {
+		return `${opening}. Every seat in chain/${role} is unavailable, so no seat can take this request.`;
+	}
+
+	return `${opening}. The session continues on ${chosenKey}.`;
+};
 
 /** Show the unavailable warning for one marked seat, unless this pi process already showed it. */
 const announceUnavailableSeat = (ctx: ExtensionContext, role: string, entries: Chain, at: SeatRef, chosenKey: string | undefined, probing: boolean): void => {
@@ -2953,8 +2977,10 @@ type FallNotice = {
 type FallOptions = {
 	notice?: FallNotice;
 	/**
-	 * False for a seat skipped by its own record (not in its Token Harbor login's plan), which a
-	 * Chains file change clears: a cooldown would outlive that change and keep it skipped.
+	 * False for a seat skipped by its own record: a model outside its Token Harbor login's plan,
+	 * which a Chains file change clears, or a seat marked unavailable in the shared file, which a
+	 * Chains edit does not clear. For the plan skip a cooldown would outlive the change; for the
+	 * unavailable mark the durable mark already replaces the cooldown for that seat.
 	 */
 	cool?: boolean;
 };
@@ -3178,9 +3204,9 @@ const unavailableNotice = (key: string, role: string, first: boolean): FallNotic
 	first
 		? {
 				session: (next) =>
-					`chain/${role}: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access, so the seat is marked unavailable for this login and model and skipped. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
+					`chain/${role}: ${unavailableWording(key, true)}. This is a notice, not a new task: the session continues on ${next} and answers the message the user sent.`,
 				stderr: (next) =>
-					`chains: ${key} is unavailable: its provider refused that model as does-not-exist or lack-access; marking it unavailable for this login and model and skipping it, continuing on chain/${role} at ${next}`,
+					`chains: ${unavailableRefusal(key)}; marking it unavailable for this login and model and skipping it, continuing on chain/${role} at ${next}`,
 			}
 		: {
 				session: () =>
