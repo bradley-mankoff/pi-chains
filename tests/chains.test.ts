@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -926,9 +926,12 @@ const runPiTuiIn = async (
 	return outputOfLaunch(workspace, launch, null, output, "");
 };
 
+/** Whether the shared file stands as a readable file: a directory at its path, which makes it unwritable, reads as no marks, as the extension reads it. */
+const sharedFileIsFile = (path: string): boolean => existsSync(path) && statSync(path).isFile();
+
 /** The Mac's count of sessions that started on a seat, kept in the shared file with the marks. */
 const readSeatTurns = (path: string): number | undefined => {
-	if (!existsSync(path)) {return undefined;}
+	if (!sharedFileIsFile(path)) {return undefined;}
 
 	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
 
@@ -938,7 +941,7 @@ const readSeatTurns = (path: string): number | undefined => {
 };
 
 const readMarks = (path: string): SharedMarks => {
-	if (!existsSync(path)) {return {};}
+	if (!sharedFileIsFile(path)) {return {};}
 
 	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
 
@@ -963,7 +966,7 @@ const readMarks = (path: string): SharedMarks => {
 
 /** The Mac's planned marks in the shared file, as written: each account's reset time and reading. */
 const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
-	if (!existsSync(path)) {return {};}
+	if (!sharedFileIsFile(path)) {return {};}
 
 	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
 
@@ -984,7 +987,7 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 
 /** The Mac's unavailable marks in the shared file, as written: each login and model to when its seat was last tried. */
 const readUnavailableMarks = (path: string): Record<string, UnavailableMark> => {
-	if (!existsSync(path)) {return {};}
+	if (!sharedFileIsFile(path)) {return {};}
 
 	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
 
@@ -3121,6 +3124,65 @@ test("a failed probe refreshes the marked seat's try time and a second session k
 
 		assertReached(second, [["test", "beta", "max"]]);
 		assert.deepEqual(second.unavailableMarks, first.unavailableMarks);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a does-not-exist refusal whose mark cannot be written falls as an ordinary failure to the next seat and never reselects the refused seat (pi-chains-okq.21.5)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		// The shared accounts file as a directory: no mark can be written over it.
+		mkdirSync(accountsPath(workspace), { recursive: true });
+
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.match(run.stderr, /cannot mark test\/alpha unavailable/);
+		assert.match(run.stderr, /skipping it for 5 minutes/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a probe that fails with the same does-not-exist wording leaves the seat marked with the claimed try time (pi-chains-okq.21.5)", () => {
+	const startedAt = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		unavailableAccounts: { "test/alpha": { triedAt: minutesAgo(20) } },
+		failures: { "test/alpha": MODEL_DOES_NOT_EXIST_REFUSAL },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		const claimedAt = assertProbeClaimedBefore(run.requests[0], "test/alpha", startedAt);
+
+		assert.equal(run.unavailableMarks["test/alpha"]?.triedAt, claimedAt);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

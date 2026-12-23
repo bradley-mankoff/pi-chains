@@ -105,8 +105,11 @@
  * session's model is still chain/<role>, arms the timer again from the shared file's
  * marks. On that re-arm, a Chain account with no mark counts as due now and wins over a
  * marked account: at the stop every account carried a mark, so a missing one means
- * another pane answered on that account and cleared it. The resume fires at once
- * naming that account instead of waiting for a later reset or never resuming at all.
+ * another pane answered on that account and cleared it. A seat marked unavailable with
+ * no used-up mark is the exception: it never carried a used-up mark to be cleared, so
+ * its missing mark says nothing about usage coming back and never counts as due now.
+ * The resume fires at once naming that account instead of waiting for a later reset or
+ * never resuming at all.
  * One narrow gap is accepted, and nothing is persisted for it. A stop the person aborted
  * at the settle boundary, or cancelled by a shell command or a thinking-level change,
  * still leaves the used-up error as the branch's last assistant message. A later
@@ -273,8 +276,10 @@
  * shared accounts file, in its own map beside the used-up marks and with the time the seat was
  * last tried, writes the provider's original refusal text only as the reason on its routing-log
  * line beside the mark, and continues the session on the next seat or entry without the
- * five-minute cooldown for that seat. Every session on this Mac then skips that seat when choosing
- * where a request goes — at the first routing of a request, in the fall after an error, on a
+ * five-minute cooldown for that seat. If that mark cannot be written, the failure is reported
+ * once and the refusal falls as an ordinary failure instead, with the cooldown, so the
+ * continuation cannot reselect the refused seat. Every session on this Mac then skips that seat when
+ * choosing where a request goes — at the first routing of a request, in the fall after an error, on a
  * planned move, on a climb back and in the footer's next-account preview — while the same login's
  * other models and the same model's other seats stay usable. Fifteen minutes after the seat was last
  * tried it comes back through the same retry shape a used-up account uses: the first request that
@@ -1240,12 +1245,20 @@ const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionMode): vo
 	writeSharedFile({ ...file, accounts });
 };
 
-/** Mark one seat unavailable, keeping the other marks and fields. The request that was refused was a try, so the mark's triedAt is now. */
+/**
+ * Mark one seat unavailable, keeping the other marks and fields. A seat with no mark, or with a
+ * mark carrying no readable try time, gets the time its refusal settled as its triedAt: that
+ * request was a try. A seat already marked with a try time keeps that triedAt, because a probe
+ * claim wrote that time before the probe request went out, and a probe that fails with the same
+ * refusal wording must leave the claimed try time standing: the seat is due again RETRY_AFTER
+ * after the claim, not after its settlement.
+ */
 const markUnavailable = (key: string, mode?: ExtensionMode): void => {
 	const file = readAccountsFile(mode);
 	const unavailable = isObject(file.unavailable) ? { ...file.unavailable } : {};
+	const existing = readUnavailableMark(unavailable[key]);
 
-	unavailable[key] = { triedAt: new Date().toISOString() };
+	unavailable[key] = { triedAt: new Date(existing?.triedAt ?? Date.now()).toISOString() };
 	writeSharedFile({ ...file, unavailable });
 };
 
@@ -3180,8 +3193,10 @@ const unavailableNotice = (key: string, role: string, first: boolean): FallNotic
  * Mark one seat unavailable in the shared file, log the provider's original refusal text beside
  * the mark, and fall to the next seat or entry as for a refusal today, without the five-minute
  * cooldown: the durable mark replaces it for that seat. A mark that cannot be written is reported
- * once and the turn still falls through. Nothing is marked used up: the login's other models
- * still work, and the same model on another login still works.
+ * once and the failure falls as an ordinary one instead, cooldown included, so the continuation
+ * cannot reselect the refused seat in a loop when no mark, cooldown or exclusion would stop it.
+ * Nothing is marked used up: the login's other models still work, and the same model on another
+ * login still works.
  */
 const skipUnavailableSeat = (
 	event: AgentBeforeSettleEvent,
@@ -3198,6 +3213,10 @@ const skipUnavailableSeat = (
 		logRoutingEvent({ event: "unavailable_mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, reason: error });
 	} catch (error_) {
 		reportOnce(`chains: cannot mark ${key} unavailable in ${accountsPath()}: ${errorMessage(error_)}`, ctx.mode);
+
+		// No mark was written, so no durable skip replaces the cooldown: fall as an ordinary failure,
+		// and leave the seat unannounced, so a later mark that is written still gets its one warning.
+		return fallFromError(event, ctx, entries, seat, error);
 	}
 
 	const announced = unavailableAnnounced.has(key);
