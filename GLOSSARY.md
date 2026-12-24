@@ -8,6 +8,7 @@ The words pi-chains uses in its code, its README and its Beads.
 - **Usage reader**: the bottom layer of pi-chains, and the only code that asks a provider how much of a login is used. It is a module and a command. It needs no pi session and knows nothing of Chains.
 - **Chain extension**: the top layer of pi-chains, the pi extension that chooses the seat, compacts and moves down the Chain. It asks the usage reader for numbers.
 - **Reading**: one number the usage reader holds for a login: how much of one window is used, when that window resets and when the number was checked.
+- **Usage history**: the file of past readings the usage reader only ever adds to, one line for each change, so that the true cost of a subscription can be worked out later. The saved readings beside it hold only the latest.
 - **Window**: the period a limit covers: five hours, a week or a month.
 - **Check**: asking a provider for a login's readings.
 - **Early move**: leaving a login on purpose because its window is nearly used, compacting first when the conversation is large enough. The code calls the mark behind it a planned mark.
