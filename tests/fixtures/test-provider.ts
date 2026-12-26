@@ -45,6 +45,12 @@
  * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
  * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
  *
+ * CHAINS_TEST_SUMMARY_HANG=1 makes a compaction summary request — the one whose leading system
+ * message carries pi's summarization prompt — wait until its request is aborted and then take
+ * a short while to unwind, as a summary request to a stalled service does when it is stopped,
+ * so a test can see a compaction that never ends stopped from outside, and a caller that moves
+ * on without waiting for the unwind while pi still counts the compaction as running.
+ *
  * CHAINS_TEST_PROBE_DELAY_MS is how long the probe tool waits, in real time, when it runs: a test
  * whose run compacts through pi gives the add-on's post-compaction card its moment to land while
  * the session is still active, which print mode would otherwise exit past.
@@ -182,8 +188,20 @@ const ageSharedMark = (account: string): void =>
 /** A test setting read as a number of tokens or milliseconds, or 0 when it names none that parses. */
 const testSettingNumber = (name: string): number => Number(process.env[name] ?? 0) || 0;
 
-/** The messages a request carries, as pi's provider hands them over. */
+/** The messages a request carries, as pi's provider hands them over. Pi folds a request's system prompt into a leading system message before a provider sees it, so a request carries no separate system prompt field. */
 type RequestContext = { messages: { role: string; content: unknown }[] };
+
+/** The text of a message's content, whether it is carried as one string or as text parts. */
+const messageText = (content: unknown): string => {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+
+	return content.map((part) => (typeof part === "object" && part !== null && "text" in part && typeof part.text === "string" ? part.text : "")).join("");
+};
+
+/** Whether a request is a compaction summary request: a system message carries pi's summarization prompt. */
+const isSummaryRequest = (context: RequestContext): boolean =>
+	context.messages.some((message) => message.role === "system" && messageText(message.content).startsWith("You are a context summarization assistant"));
 
 /** A turn asks for the probe tool when its user message says "probe" and no tool result has come back yet. */
 const asksForProbe = (context: RequestContext): boolean => {
@@ -406,6 +424,21 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// after_provider_response event fires for each one; an answer with no headers carries
 			// no header reading.
 			await options?.onResponse?.({ status: 200, headers }, requested);
+			// A summary request carries pi's summarization prompt as its leading system message.
+			// Hanging one waits for its own abort signal and then takes a short while to unwind,
+			// as a stalled service's summary request does when it is stopped: pi counts the
+			// compaction as running until the request has unwound and this answer has ended.
+			if (process.env.CHAINS_TEST_SUMMARY_HANG && isSummaryRequest(context)) {
+				await new Promise<void>((resolve) => {
+					const signal = options?.signal;
+
+					if (!signal || signal.aborted) {resolve();}
+					else {signal.addEventListener("abort", () => resolve(), { once: true });}
+				});
+				await new Promise((resolve) => setTimeout(resolve, 250));
+				stream.push({ type: "error", reason: "aborted", error: message(requested, { stopReason: "aborted", errorMessage: "Request aborted" }) });
+				return;
+			}
 			if (errorMessage !== undefined) {
 				const accountToClear = process.env.CHAINS_TEST_FAILURE_CLEARS_ACCOUNT;
 
