@@ -22,6 +22,7 @@ const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
+const directRequestExtension = join(root, "tests", "fixtures", "direct-request.ts");
 const registrationConflictExtension = join(root, "tests", "fixtures", "registration-conflict.ts");
 
 /**
@@ -267,6 +268,8 @@ type Options = {
 	routingLog?: string;
 	/** The headers the test provider reports with each response, by "provider/model"; a list gives one set per response. */
 	headers?: Record<string, { headers: Record<string, string> } | Array<{ headers: Record<string, string> }>>;
+	/** Logins whose provider never reports a response, as the Muse Code and Antigravity bridges do not. */
+	silentLogins?: Array<string>;
 	/** Planned marks to put in the shared file before the session starts. */
 	plannedAccounts?: Record<string, PlannedMark>;
 	/** Unavailable marks to put in the shared file before the session starts, by login and model. */
@@ -307,6 +310,8 @@ type Options = {
 	pickModel?: string;
 	/** The thinking level the model-switch fixture's /pickthinking command picks by hand, as a person picking a thinking level would. */
 	pickThinking?: string;
+	/** The "chain/<role>" the direct-request fixture's /direct command requests directly, as another add-on would. */
+	directModel?: string;
 	/** Load the fixture whose physical chain/extra model makes pi throw when a re-read tries to register role "extra" after start-up, as a stale runtime does. */
 	registrationConflicts?: boolean;
 };
@@ -353,6 +358,8 @@ type Workspace = {
 	pickModel?: string;
 	/** The thinking level the /pickthinking command picks, when a test sets one. */
 	pickThinking?: string;
+	/** The Chain role the /direct command requests, when a test sets one. */
+	directModel?: string;
 	/** The file the recording interface stub appends each published footer status to, when a test records them. */
 	statusLog?: string;
 	runs: number;
@@ -473,6 +480,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 		pickModel: options.pickModel,
 		pickThinking: options.pickThinking,
+		directModel: options.directModel,
 	};
 
 	mkdirSync(agentDir, { recursive: true });
@@ -504,6 +512,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	if (options.failures) {writeFileSync(join(dir, "failures.json"), JSON.stringify(options.failures));}
 
 	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
+
+	if (options.silentLogins) {writeFileSync(join(dir, "silent-logins.json"), JSON.stringify(options.silentLogins));}
 
 	if (options.recordStatus) {workspace.statusLog = join(dir, "statuses.jsonl");}
 
@@ -545,6 +555,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		extensions.push("-e", modelSwitchExtension);
 	}
 
+	if (workspace.directModel) {
+		extensions.push("-e", directRequestExtension);
+	}
+
 	if (options.registrationConflicts) {
 		extensions.push("-e", registrationConflictExtension);
 	}
@@ -571,6 +585,7 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		CHAINS_TEST_LOG: requestLog,
 		CHAINS_TEST_FAILURES: join(workspace.dir, "failures.json"),
 		CHAINS_TEST_HEADERS: join(workspace.dir, "headers.json"),
+		CHAINS_TEST_SILENT_LOGINS: join(workspace.dir, "silent-logins.json"),
 	};
 
 	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
@@ -628,6 +643,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.pickThinking !== undefined) {env.CHAINS_TEST_PICK_THINKING = workspace.pickThinking;}
 	else {delete env.CHAINS_TEST_PICK_THINKING;}
+
+	if (workspace.directModel !== undefined) {env.CHAINS_TEST_DIRECT_MODEL = workspace.directModel;}
+	else {delete env.CHAINS_TEST_DIRECT_MODEL;}
 
 	if (workspace.statusLog !== undefined) {env.CHAINS_TEST_STATUS_LOG = workspace.statusLog;}
 	else {delete env.CHAINS_TEST_STATUS_LOG;}
@@ -902,27 +920,32 @@ const makeGitRepo = (dir: string, origin?: string): string => {
 };
 
 /**
- * Run one pi session in a TUI, under the pseudo-terminal the fixture driver opens for it,
- * typing its prompt once pi is ready. The driver stops pi once the answer it waits for is on
- * screen: the routing log is written before the answering request is sent, so the log is
- * complete by then. The TUI's stdout and stderr both land on the terminal, so the returned
- * stdout holds anything said on either.
+ * Run one pi TUI session, under the pseudo-terminal the fixture driver opens for it, through
+ * one or several prompts in a single process: the first is typed once pi is ready, each later
+ * one once the previous step's answering text is on screen, and the driver stops pi after the
+ * last step's answer (plus the settle). The routing log is written before the answering request
+ * is sent, so the log is complete by then. The TUI's stdout and stderr both land on the
+ * terminal, so the returned stdout holds anything said on either. A test that picks another
+ * model or makes a direct request after an answer, in the same session a person would, drives
+ * its steps this way.
  */
-const runPiTuiIn = async (
+const runPiTuiStepsIn = async (
 	workspace: Workspace,
 	args: Array<string>,
-	prompt: string,
-	answeredBy: string,
+	steps: Array<{ prompt: string; answeredBy: string }>,
 	options: Options = {},
 ): Promise<PiOutput> => {
 	const launch = launchPiIn(workspace, args, options);
 	const env = { ...launch.env, TERM: launch.env.TERM || "xterm-256color" };
+	const [first, ...later] = steps;
 
 	if (options.tuiSettleMs !== undefined) {env.CHAINS_TEST_TUI_SETTLE_MS = String(options.tuiSettleMs);}
 
+	env.CHAINS_TEST_TUI_STEPS = JSON.stringify(later.map((step) => [step.prompt, step.answeredBy]));
+
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
 
-	const child = spawn("python3", [driver, prompt, answeredBy, ...launch.commandArgs], {
+	const child = spawn("python3", [driver, first.prompt, first.answeredBy, ...launch.commandArgs], {
 		cwd: launch.cwd,
 		env,
 		stdio: ["ignore", "pipe", "pipe"],
@@ -930,11 +953,21 @@ const runPiTuiIn = async (
 
 	const { status, stdout, stderr } = await runChildToCompletion(child);
 	const output = stdout + stderr;
+	const prompts = steps.map((step) => step.prompt).join('", "');
 
-	assert.equal(status, 0, `the TUI session never answered "${prompt}"; its output ended: ${output.slice(-500)}`);
+	assert.equal(status, 0, `the TUI session never answered "${prompts}"; its output ended: ${output.slice(-500)}`);
 
 	return outputOfLaunch(workspace, launch, null, output, "");
 };
+
+/** Run one pi TUI session for a single prompt, stopped once the text it waits for is on screen. */
+const runPiTuiIn = async (
+	workspace: Workspace,
+	args: Array<string>,
+	prompt: string,
+	answeredBy: string,
+	options: Options = {},
+): Promise<PiOutput> => runPiTuiStepsIn(workspace, args, [{ prompt, answeredBy }], options);
 
 /** Whether the shared file stands as a readable file: a directory at its path, which makes it unwritable, reads as no marks, as the extension reads it. */
 const sharedFileIsFile = (path: string): boolean => existsSync(path) && statSync(path).isFile();
@@ -1039,6 +1072,17 @@ const modelStatusRecordsOf = (run: PiOutput): Array<StatusRecord> => statusRecor
 
 /** The last footer status published under the chains-model key, as the person would see it, or undefined when none was published or it was cleared. */
 const modelStatusOf = (run: PiOutput): string | undefined => lastStatusOf(run, "chains-model");
+
+/** The texts of records with consecutive duplicates collapsed, so a seat published again at turn end reads once. */
+const collapsedStatusTextsOf = (records: Array<StatusRecord>): Array<string | null> => {
+	const texts: Array<string | null> = [];
+
+	for (const record of records) {
+		if (texts.at(-1) !== record.text) {texts.push(record.text);}
+	}
+
+	return texts;
+};
 
 /** The roles `pi --list-models chain` offers, read from its table of models. */
 const listedRoles = (stdout: string): Array<string> =>
@@ -7923,6 +7967,252 @@ test("when a request falls back to another seat, the chains-usage text names the
 			["codex-a", "terra", "high"],
 			["codex-b", "sol", "max"],
 		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a turn falls onto a login that reports no response, the footer chains-usage text names that login", async () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "max" },
+			],
+		}),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		silentLogins: [MUSE_LOGIN],
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			[MUSE_LOGIN, "muse-ember-1.1", "max"],
+		]);
+		assert.equal(usageStatusOf(run), `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m`);
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a turn falls through two seats, the middle one on a login that reports no response, both footer texts name each seat in turn (chains-model and chains-usage)", async () => {
+	const limit = limitFor("codex-a");
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "max" },
+				{ model: "codex-b/sol", thinking: "low" },
+			],
+		}),
+		failures: {
+			[`${limit.account}/${limit.model}`]: limit.message,
+			[`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal(),
+		},
+		silentLogins: [MUSE_LOGIN],
+		settings: { retry: { enabled: false } },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			[MUSE_LOGIN, "muse-ember-1.1", "max"],
+			["codex-b", "sol", "low"],
+		]);
+		// In order, both keys together: the fresh pane's texts, then each seat's model and
+		// usage texts as a pair at the moment the router sends that request — the first seat,
+		// the silent middle seat it falls to, and the seat it falls to next — and only then
+		// turn end republishing the last model. The two texts never settle on different seats.
+		assert.deepEqual(run.statuses, [
+			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
+			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
+			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the next message climbs back to a login that reports no response, both footer texts name that seat (chains-model and chains-usage)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		accounts: { [MUSE_LOGIN]: inAnHour() },
+		silentLogins: [MUSE_LOGIN],
+		recordStatus: true,
+	});
+
+	try {
+		const first = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by sol", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(first, [["codex-b", "sol", "max"]]);
+		// The top entry has usage again, as when its used-up mark is removed between messages.
+		writeAccounts(accountsPath(workspace), {});
+		const priorRecords = first.statuses.length;
+		const second = await runPiTuiIn(workspace, ["--session", firstSessionFile(workspace), "--model", "chain/work"], "say again", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(second, [[MUSE_LOGIN, "muse-ember-1.1", "high"]]);
+		// In order: the reopened pane's texts before any request (the last answer's model, the
+		// next login previewed), then the pair the router publishes from the serving seat when
+		// the climb request goes out, then turn end republishing the model from the same record.
+		assert.deepEqual(second.statuses.slice(priorRecords), [
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
+			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
+			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
+			{ key: "chains-model", text: `\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 high\u001b[0m` },
+			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
+			{ key: "chains-model", text: `\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 high\u001b[0m` },
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when every seat of the Chain fails, both footer texts stay on the last seat tried (chains-model and chains-usage)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+			"codex-b/sol": limitFor("codex-b").message,
+		},
+		silentLogins: ["codex-b"],
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "chain/work is used up", { recordStatus: true, tuiSettleMs: 500 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+		assert.deepEqual(collapsedStatusTextsOf(modelStatusRecordsOf(run)), [
+			"\u001b[90m(chain) work\u001b[0m",
+			"\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m",
+			"\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m",
+		]);
+		assert.deepEqual(collapsedStatusTextsOf(statusRecordsOf(run, "chains-usage")), [
+			"\u001b[90mcodex-a 5h usage unknown\u001b[0m",
+			"\u001b[90mcodex-b 5h usage unknown\u001b[0m",
+		]);
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m");
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-b 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when an extension sends a direct request for a Chain role the pane is not on, the footer texts stay on the hand-picked model (chains-model and chains-usage)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		recordStatus: true,
+		directModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "anthropic/opus"], "/direct", "direct answered by codex-a/terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.equal(modelStatusOf(run), "\u001b[90m(anthropic) opus \u2022 medium\u001b[0m");
+		assert.equal(usageStatusOf(run), "\u001b[90manthropic 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.statuses.filter((record) => record.text?.includes("codex-a") || record.text?.includes("terra")), []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when an extension sends a direct request for another Chain role, the footer texts stay on the role the pane is on (chains-model and chains-usage)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "codex-a/terra", thinking: "high" }],
+			other: [{ model: "codex-b/sol", thinking: "low" }],
+		}),
+		recordStatus: true,
+		directModel: "chain/other",
+	});
+
+	try {
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "say hello", answeredBy: "answered by terra" },
+				{ prompt: "/direct", answeredBy: "direct answered by codex-b/sol" },
+			],
+			{ recordStatus: true, tuiSettleMs: 300 },
+		);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "low"],
+		]);
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m");
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.statuses.filter((record) => record.text?.includes("codex-b") || record.text?.includes("sol")), []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when a role has answered, a hand-picked model answers and the role is picked again, the footer texts no longer name the seat from before the switch (chains-model and chains-usage)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		recordStatus: true,
+		pickModel: "anthropic/opus",
+	});
+
+	try {
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "say hello", answeredBy: "answered by terra" },
+				{ prompt: "/pickmodel", answeredBy: "picked anthropic/opus" },
+				{ prompt: "say hello", answeredBy: "answered by opus" },
+				{ prompt: "/pickmodel chain/work", answeredBy: "picked chain/work" },
+			],
+			{ recordStatus: true, tuiSettleMs: 300 },
+		);
+
+		assert.deepEqual(
+			run.requests.map((request) => [request.provider, request.model]),
+			[
+				["codex-a", "terra"],
+				["anthropic", "opus"],
+			],
+		);
+		// The model text names the latest successful answer (the hand-picked opus), not the seat
+		// from before the switch, and the usage text previews the seat the next request on the
+		// role would go to. The earlier seat returns only when a routed request on the role
+		// writes it again.
+		assert.equal(modelStatusOf(run), "\u001b[90m(chain) work \u2192 opus \u2022 off\u001b[0m");
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

@@ -186,18 +186,33 @@
  * file (its weekly item) while the file is current, otherwise the 7-day headers of a Claude
  * answer, the 10,080-minute window of a Codex answer, or OpenCode Go's weekly meter. Planned
  * moves keep following the five-hour window alone; a weekly reading never writes a planned
- * mark. The account follows the model in use: on a Chain role it is the account the latest
- * routed request went to — a fallback's or a climb's answer included — and before the first
- * request the account the Chain would send that request to, by the same choice the router
- * makes for a new
- * message from the person, skipping used-up and planned accounts. It is set at session start
- * and on a model switch, before any request goes out. For a model picked by hand the account
- * is the model's provider, when pi-chains can map the model to an account: a Claude or Codex
- * API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
- * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
- * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such
- * a hand-picked model records its reading exactly as a
- * routed answer does — Claude or Codex headers, or the OpenCode Go usage check — into the
+ * mark. The account follows the model in use. On a Chain role the two footer texts change
+ * together at the moment the router sends a request to a seat: where the router chooses the
+ * seat, before the request goes out, it records the session's serving seat — role, login,
+ * model and thinking level, keyed by session id so sessions sharing a process never show each
+ * other's seat. That one record is written on every routed request for the Chain role the
+ * session is on, in every mode (terminal, print, JSON and RPC), though only a terminal session
+ * publishes the texts. A direct request an extension makes for a role the session is not on —
+ * the pane is on another role or on a hand-picked model — leaves the record and both texts
+ * untouched. Both texts are then published from the record, on a first request, a fall to
+ * another seat in the middle of a turn and a climb back up the Chain alike, whether or not the
+ * login's provider reports its response, which the Muse Code and Antigravity bridges never do.
+ * Between requests both texts keep naming the last seat used, and when every seat of a Chain
+ * fails both keep naming the last one tried, until another model or role is selected.
+ * Selecting one clears the record, so picking the earlier role again shows the latest
+ * successful answer's model and previews the next seat until the next routed request writes a
+ * new serving seat. A usage reading is credited to the login whose answer carried it, and a
+ * late reading for an earlier login never changes the login shown; a login with no reading
+ * shows usage unknown, as below. Before the first routed request the account is the one the
+ * Chain would send that request to, by the same choice the router makes for a new message from
+ * the person, skipping used-up and planned accounts; it is set at session start and on a model
+ * switch, before any request goes out. For a model picked by hand the account is the model's
+ * provider, when pi-chains can map the model to an account: a Claude or Codex API, a Muse Code
+ * API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no usage pi-chains can
+ * read (Meta offers no usage endpoint), so its footer reads usage unknown in gray; Antigravity
+ * shows usage unknown until a later reading covers it. An answer on such a hand-picked model
+ * records its reading exactly as a routed answer does — Claude or Codex headers, or the
+ * OpenCode Go usage check — into the
  * same per-account readings, so it shows its percent after it answers and its five-hour
  * reading feeds the planned marks below. A model pi-chains cannot map to an account, no
  * model, and a Chain with no account that may take the next request clear the status rather
@@ -214,12 +229,16 @@
  *
  * Beside it, the pane publishes a second footer status under the key chains-model: the whole
  * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role before
- * its first answer, "(chain) pm → claude-opus-5-5 • high" after an answer from that model at
- * that thinking level (the arrow names the model and level the latest answer came from, so a
- * fallback or a climb replaces it), and "(provider) model • <level>" for a model picked by hand,
- * with "• thinking off" for a reasoning model at the off level. It updates at session start,
- * on a model switch and a thinking-level change, before each run and at each turn's end. With
- * no model it clears the status, and only a TUI session publishes it, as the usage status does.
+ * its first routed request, "(chain) pm → claude-opus-5-5 • high" once a request has gone to
+ * that seat (the arrow names the serving seat's model and thinking level, published from the
+ * same record as the usage text at the moment the router sends the request, so a fallback or
+ * a climb replaces it then, in the middle of a turn as much as at its end, and the last seat
+ * tried stays named when every seat fails), and "(provider) model • <level>" for a model picked
+ * by hand, with "• thinking off" for a reasoning model at the off level. It updates at session
+ * start, on a model switch and a thinking-level change, when the router sends a request to a
+ * seat, before each run and at each turn's end — the last two publishing from the serving seat
+ * record once the session has routed, rather than from the latest successful answer. With no
+ * model it clears the status, and only a TUI session publishes it, as the usage status does.
  * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
  *
  * An account's
@@ -557,6 +576,26 @@ type RoutedRequest = { role: string; account: string; model: string; api: string
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
+
+/**
+ * The seat a session's latest routed request went to: its role, the login (the seat's provider
+ * name as the Chains file writes it), the model (its id, with no provider) and the Chain entry's
+ * thinking level. The router records it when it chooses the seat, before the request goes out,
+ * and both footer texts are published from it from then on, so they name the same seat whether
+ * or not the login's provider reports its response. One value per session, keyed by session id,
+ * so sessions sharing a process never show each other's seat.
+ */
+type ServingSeat = { role: string; login: string; model: string; thinking: ThinkingLevel };
+
+/** Each session's serving seat, by session id: written only where the router chooses a seat for the role the session is on, and cleared when another model or role is selected. */
+const servingSeats = new Map<string, ServingSeat>();
+
+/** The session's serving seat, when `model` is the Chain role it was recorded for. */
+const servingSeatOf = (sessionKey: string, model: { provider: string; id: string }): ServingSeat | undefined => {
+	const serving = servingSeats.get(sessionKey);
+
+	return serving && model.provider === "chain" && model.id === serving.role ? serving : undefined;
+};
 
 /**
  * One usage window's reading: how much of the window is spent, in percent, and when it resets.
@@ -2195,6 +2234,15 @@ const sessionIdOf = (ctx: ExtensionContext): string | null => {
 	}
 };
 
+/** The model a handler's ctx names, or undefined when none is selected or the ctx has gone stale. */
+const selectedModelOf = (ctx: ExtensionContext): ExtensionContext["model"] => {
+	try {
+		return ctx.model;
+	} catch {
+		return undefined;
+	}
+};
+
 /**
  * The mode a handler's ctx names, read while it is live: once pi has disposed the session the
  * same access throws its stale-ctx error, so anything that runs after that (a late usage
@@ -2869,6 +2917,24 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// and its models' base URL, which is how an OpenCode Go account is known.
 			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
+			// The one place a session's serving seat is written: the router has chosen the seat and
+			// the request has not gone out, so both footer texts change now, whether or not the
+			// login's provider ever reports its response. The record is written in every mode; only
+			// the publishing is terminal-only. A direct request an extension makes for a role the
+			// session is not on leaves the record and both texts untouched, so the footer keeps
+			// describing the pane's own model. Neither publishing function throws, so a status that
+			// cannot be published never stops the request.
+			const selected = selectedModelOf(ctx);
+
+			if (selected?.provider === "chain" && selected.id === role) {
+				const sessionKey = sessionKeyOf(ctx);
+
+				servingSeats.set(sessionKey, { role, login: account, model: entry.model, thinking: entry.thinking });
+				publishModelStatus(ctx);
+				registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, capturedOf(ctx)));
+				publishUsageStatus(sessionKey);
+			}
+
 			// A climb back to a higher entry, where this route chose to go.
 			if (climbFrom) {
 				logRoutingEvent({ event: "climb_back", role, ...capturedOf(ctx), from: routingSeatOf(entries, climbFrom), to: routingSeatOf(entries, chosen), reason: request.reason, serviceTier });
@@ -3501,11 +3567,16 @@ const onProviderResponse = (
 	const captured: CapturedContext = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	// This answer came from this account, so it is the account the session's footer status now
-	// describes. The publisher is captured while the ctx is live and publishes only in TUI
-	// mode: a session with no interface (print or RPC) publishes no status, and an OpenCode Go
-	// reading applied after the handler returns publishes through the same captured publisher.
-	registerUsageStatusPublisher(sessionKey, routed.account, usageStatusPublisherOf(ctx, captured));
+	// This answer came from this account, so its reading is credited to routed.account below.
+	// The login shown is the serving seat's once the session has routed: a late reading for an
+	// earlier login (an OpenCode Go fetch arriving after a fall, say) never changes the login
+	// the footer names, and sessions sharing a process never show each other's seat. The
+	// publisher is captured while the ctx is live and publishes only in TUI mode: a session
+	// with no interface (print or RPC) publishes no status, and an OpenCode Go reading applied
+	// after the handler returns publishes through the same captured publisher.
+	const shownAccount = servingSeatOf(sessionKey, model)?.login ?? routed.account;
+
+	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
 
 	// usage-bar's file is read first. While it is current and covers this login, its five-hour
 	// reading is the one this answer's headers and OpenCode Go's usage check would supply, so
@@ -3646,9 +3717,10 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	const { message } = event;
 	const answered = message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
 
-	// The turn has appended its answer, so a Chain role's chains-model status now names the
-	// model and thinking level that answered — a fallback's or a climb's answer included.
-	// A failed or aborted answer leaves the previous successful one named, as pi's footer does.
+	// The turn has appended its answer. Once the session has routed, a Chain role's chains-model
+	// status publishes from its serving seat — the last seat tried, a fallback's or a climb's
+	// included, and the last one tried when every seat failed — not from the latest successful
+	// answer. Before any routed request it still reads that answer, as pi's footer does.
 	publishModelStatus(ctx);
 
 	// A turn that answered ends any pending timed resume, on whatever model it answered: the
@@ -3744,18 +3816,16 @@ const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefi
  * named a level. Pi shows the provider only when several are available and the line fits;
  * the status always shows it, so a footer add-on can place the display whole. Its thinking
  * level is the level the handler was called for when it names one (a thinking-level
- * change), else the ctx's. The text is gray, in pi-chains' own ANSI, as the usage status is.
- * Undefined when no model is selected, or the ctx has gone stale, so publishing becomes a
- * clear that never throws.
+ * change), else the ctx's. Once the session has routed a request on a Chain role, the model
+ * and level named after the arrow are the serving seat's, not the latest successful answer's:
+ * the end of a turn and the start of a run publish from that record, so a seat that failed
+ * stays named until another request is routed or another model or role is selected, which
+ * clears the record and the latest successful answer is named again. The text is gray, in
+ * pi-chains' own ANSI, as the usage status is. Undefined when no model is selected, or the
+ * ctx has gone stale, so publishing becomes a clear that never throws.
  */
 const modelStatusTextOf = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): string | undefined => {
-	let model: ExtensionContext["model"];
-
-	try {
-		model = ctx.model;
-	} catch {
-		return undefined;
-	}
+	const model = selectedModelOf(ctx);
 
 	if (!model) {return undefined;}
 
@@ -3776,11 +3846,17 @@ const modelStatusTextOf = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel)
 	}
 
 	if (model.provider === "chain") {
-		const branch = branchOf(ctx);
-		const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
+		const serving = servingSeatOf(sessionKeyOf(ctx), model);
 
-		if (answered) {
-			text += ` → ${answered.model}${answered.thinkingLevel ? ` • ${answered.thinkingLevel}` : ""}`;
+		if (serving) {
+			text += ` → ${serving.model} • ${serving.thinking}`;
+		} else {
+			const branch = branchOf(ctx);
+			const answered = branch ? latestSuccessfulAnswerOf(branch) : undefined;
+
+			if (answered) {
+				text += ` → ${answered.model}${answered.thinkingLevel ? ` • ${answered.thinkingLevel}` : ""}`;
+			}
 		}
 	}
 
@@ -3881,7 +3957,7 @@ const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: s
  * send the request — the router still takes its own turn, and stores it on the branch, when
  * it routes. A session that starts between this peek and that route takes the intervening
  * turn instead, so the preview can name the other seat; the text corrects itself when the
- * answer comes back from the account that actually answered.
+ * router sends the request, to the seat it chose.
  */
 const peekSeatTurn = (mode: ExtensionMode | undefined): number => readTurn(readAccountsFile(mode).seatTurns) ?? 0;
 
@@ -3934,15 +4010,7 @@ const nextChainAccount = (
  * OpenCode Go fetch) still finds the session's current account. It never throws.
  */
 const publishCurrentUsageStatus = (ctx: ExtensionContext, live: LiveChains, selectedModel?: ExtensionContext["model"]): void => {
-	let model = selectedModel;
-
-	if (model === undefined) {
-		try {
-			model = ctx.model;
-		} catch {
-			model = undefined;
-		}
-	}
+	const model = selectedModel ?? selectedModelOf(ctx);
 
 	const captured = capturedOf(ctx);
 
@@ -4500,7 +4568,10 @@ const onAgentSettled = async (
  * When pi selects a new model — the /model command, model cycling, or a restore — cancel
  * this session's pending resume timer unless the model selected is still the Chain role
  * the timer waits for. pi shows these commands as model_select, never as input, so input
- * alone cannot cancel for them.
+ * alone cannot cancel for them. Selecting another model or role also clears the session's
+ * serving seat, so when the person later picks the earlier role again its texts name the
+ * latest successful answer's model and preview the next seat until the next routed request
+ * writes a new serving seat. Re-selecting the serving role itself keeps the value.
  */
 const onModelSelect = (
 	event: ModelSelectEvent,
@@ -4508,13 +4579,16 @@ const onModelSelect = (
 	resumes: ResumeState,
 	live: LiveChains,
 ): void => {
+	const sessionKey = sessionKeyOf(ctx);
+
+	if (!servingSeatOf(sessionKey, event.model)) {servingSeats.delete(sessionKey);}
+
 	// The displays follow the selection at once: a hand-picked model, or another role.
 	// The usage text switches to the new model's account before any request goes out on
 	// it, and clears when the new model maps to no account.
 	publishModelStatus(ctx);
 	publishCurrentUsageStatus(ctx, live, event.model);
 
-	const sessionKey = sessionKeyOf(ctx);
 	const pending = resumes.timers.get(sessionKey);
 
 	if (!pending) {return;}
@@ -4826,6 +4900,7 @@ export default function chains(pi: ExtensionAPI): void {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+		servingSeats.delete(sessionKey);
 		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);
 		clearResumeTimer(resumes.timers, sessionKey);

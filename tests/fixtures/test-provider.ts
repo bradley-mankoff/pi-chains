@@ -14,6 +14,11 @@
  * first `times` requests fail, for a transient error pi retries; {message, after} lets the
  * first `after` requests answer, for an account that runs out mid-session.
  *
+ * CHAINS_TEST_SILENT_LOGINS names a JSON list of logins (provider names) whose providers never
+ * report a response: no onResponse call, so pi's after_provider_response event never fires for
+ * their answers, as with the Muse Code and Antigravity bridges. Every other login reports each
+ * response, headers or not.
+ *
  * CHAINS_TEST_HEADERS names a JSON object from "provider/model" to the HTTP headers that model
  * reports with a response, through the same onResponse callback a real provider uses, so
  * pi's after_provider_response event carries them: a value is one header set for every
@@ -321,6 +326,18 @@ const failureFor = (requested: Model<Api>, attempt: number): string | undefined 
 	return attempt >= first && attempt < first + (failure.times ?? Number.POSITIVE_INFINITY) ? failure.message : undefined;
 };
 
+/** The logins that never report a response, from CHAINS_TEST_SILENT_LOGINS, as the Muse Code and Antigravity bridges do not. */
+const silentLogins: Set<string> = (() => {
+	const path = process.env.CHAINS_TEST_SILENT_LOGINS;
+	if (!path) return new Set();
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		return new Set(Array.isArray(parsed) ? parsed.filter((login): login is string => typeof login === "string") : []);
+	} catch {
+		return new Set();
+	}
+})();
+
 /** The headers this attempt at a model reports, if the test file names any for it. */
 const headersFor = (requested: Model<Api>, attempt: number): Record<string, string> => {
 	const spec = responseHeaders[`${requested.provider}/${requested.id}`];
@@ -404,8 +421,9 @@ export default function testProvider(pi: ExtensionAPI): void {
 			);
 			// Every answer reports its response, headers or not, as a real provider does, so pi's
 			// after_provider_response event fires for each one; an answer with no headers carries
-			// no header reading.
-			await options?.onResponse?.({ status: 200, headers }, requested);
+			// no header reading. A login named silent never reports, as the Muse Code and
+			// Antigravity bridges do not, so no response event fires for its answers at all.
+			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: 200, headers }, requested);}
 			if (errorMessage !== undefined) {
 				const accountToClear = process.env.CHAINS_TEST_FAILURE_CLEARS_ACCOUNT;
 
