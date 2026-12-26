@@ -75,7 +75,9 @@ export default function beforeModelChange(pi: ExtensionAPI): void {
 	pi.on("agent_start", (_event, ctx) => {liveCtx = ctx;});
 	pi.on("input", (_event, ctx) => {liveCtx = ctx;});
 
-	if (modeOf() === "hang" || modeOf() === "never") {
+	const mode = modeOf();
+
+	if (mode === "hang" || mode === "never") {
 		// Stand in for time, from outside the Chains extension: a timer of five minutes or more
 		// fires after 100 milliseconds instead, and one of exactly ten seconds after one second,
 		// so the limit a planned move waits and the wait after it are shortened without the
@@ -88,7 +90,6 @@ export default function beforeModelChange(pi: ExtensionAPI): void {
 
 	pi.events.on(CHANNEL, (data) => {
 		const event = data as BeforeModelChangeEvent;
-		const mode = modeOf();
 
 		record({
 			kind: "event",

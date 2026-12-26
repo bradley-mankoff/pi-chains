@@ -404,6 +404,10 @@ const beforeModelChangeLogIn = (workspace: Workspace): string => join(workspace.
 const readBeforeModelChangeLog = (workspace: Workspace): Array<BeforeModelChangeRecord> =>
 	readJsonLines<BeforeModelChangeRecord>(beforeModelChangeLogIn(workspace));
 
+/** The planned-move events the stand-in listener heard in the workspace, oldest first. */
+const eventsHeardIn = (workspace: Workspace): Array<BeforeModelChangeRecord> =>
+	readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event");
+
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
 	typeof setup === "string" ? { resetsAt: setup, triedAt: new Date().toISOString() } : setup;
@@ -6653,7 +6657,7 @@ test("a planned move announces itself once on pi's event bus with the models it 
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
-		const events = readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event");
+		const events = eventsHeardIn(workspace);
 		assert.equal(events.length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
 		const sessionId = run.session.find((entry) => entry.type === "session")?.id;
 		assert.ok(sessionId, "the session file names no session id");
@@ -6680,8 +6684,8 @@ test("with no listener on pi's event bus, a conversation of 150,000 tokens past 
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
 		cacheRead: 150_000,
 		// Pi's own automatic compaction is off, so only pi-chains could compact this conversation
-		// before the move: at 150,000 tokens it is past the size rule pi-chains used to apply
-		// itself, and the test provider's window is smaller than the conversation.
+		// before the move: at 150,000 tokens it is over 140,000, pi-cached-compaction's default
+		// minimum, and over the test provider's 100,000-token window.
 		settings: { compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 100 } },
 	});
 
@@ -6722,11 +6726,11 @@ test("a stand-in listener whose compaction runs until it is aborted and takes a 
 			["opencode-go", "flash", "max"],
 		]);
 		const records = readBeforeModelChangeLog(workspace);
-		assert.equal(records.filter((line) => line.kind === "event").length, 1, JSON.stringify(records));
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(records));
 		// The compaction ended because it was cancelled at the limit, not by failing on its own:
 		// the record's reason is pi's cancellation, which only an abort produces.
 		assert.deepEqual(records.filter((line) => line.kind === "compaction").map((line) => [line.outcome, line.reason]), [["failed", "Compaction cancelled"]], JSON.stringify(records));
-		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assertMovedWithoutCompacting(run);
 		assert.match(run.stdout, /answered by flash/);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
@@ -6748,7 +6752,7 @@ test("a stand-in listener whose promise never settles lets the planned move happ
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
-		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
 		assertMovedWithoutCompacting(run);
 		assert.match(run.stdout, /answered by flash/);
 	} finally {
@@ -6768,7 +6772,7 @@ test("a stand-in listener whose promise rejects lets the planned move happen wit
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
-		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
 		assertMovedWithoutCompacting(run);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
@@ -6787,7 +6791,7 @@ test("a stand-in listener answering in another shape lets the planned move happe
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
-		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
 		assertMovedWithoutCompacting(run);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
@@ -6810,15 +6814,15 @@ test("a session idle on an account when another session's reading set its planne
 		const session = firstSessionFile(workspace);
 
 		// Another session on the same account answers at 95 percent: its reading sets the planned
-		// mark the idle session now carries. Its own conversation is under the default minimum,
-		// so it does not compact on settling.
+		// mark the idle session now carries. No add-on is loaded in this run, so nothing is
+		// compacted when its turn settles.
 		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) }));
 		const other = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		assertReached(other, [["claude-bridge", "opus", "high"]]);
 		assert.deepEqual(Object.keys(other.plannedMarks), ["claude-bridge"]);
 
-		// Resuming the idle session and sending its next message compacts through pi first:
-		// the settings keep only the last exchange verbatim, so pi has something to compact,
+		// Resuming the idle session and sending its next message asks the add-on first, which
+		// compacts through pi: the settings keep only the last exchange verbatim, so pi has something to compact,
 		// and put the conversation over the add-on's minimum. The summary request goes to the
 		// account that answered last, then the message is answered by the next entry. A resumed
 		// process has made no request for the add-on to capture, so pi's own compaction runs

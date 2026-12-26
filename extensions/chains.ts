@@ -4151,11 +4151,11 @@ const askCachedCompactionBeforePlannedMove = async (
 };
 
 /**
- * Prepare a planned move an idle session owes on the person's next message: ask pi-cached-
- * compaction whether to compact on the account that answered last, then hold the move for the
- * note and routing line that run starts with. Undefined when this is not the moment to prepare
- * one — the session is not idle, a move is already prepared, or no seat or entry can take the
- * request.
+ * Prepare a planned move an idle session owes on the person's next message: ask
+ * pi-cached-compaction whether to compact on the account that answered last, then hold the move
+ * for the note and routing line that run starts with. Undefined when this is not the moment to
+ * prepare one — the session is not idle, a move is already prepared, or no seat or entry can take
+ * the request.
  */
 const preparePlannedMove = async (
 	pi: ExtensionAPI,
@@ -4551,9 +4551,9 @@ const onModelSelect = (
  * mark set by another session's reading, so no settled moment of this session's followed it —
  * ask pi-cached-compaction first and wait for its answer, so any compaction it makes on the account
  * that answered last is done before this message's request goes out. A move already prepared when
- * this session's own turn ended (onAgentSettled) is not asked about again. The move's note and routing line
- * wait for the run to start, in onBeforeAgentStart. A message that arrives while the session is
- * streaming is left alone: asking then would interrupt the running turn, and the request routes
+ * this session's own turn ended (onAgentSettled) is not asked about again. The move's note and
+ * routing line wait for the run to start, in onBeforeAgentStart. A message that arrives while the
+ * session is streaming is left alone: asking then would interrupt the running turn, and the request routes
  * past the planned account by the router's own rules. Anything the person types also cancels a
  * pending resume timer, in onInput below, before any planned move is prepared.
  */
