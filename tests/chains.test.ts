@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+import type { BeforeModelChangeMode } from "./fixtures/before-model-change.ts";
 
 const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
@@ -23,6 +24,7 @@ const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 const registrationConflictExtension = join(root, "tests", "fixtures", "registration-conflict.ts");
+const beforeModelChangeExtension = join(root, "tests", "fixtures", "before-model-change.ts");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -273,6 +275,8 @@ type Options = {
 	unavailableAccounts?: Record<string, UnavailableMark>;
 	/** Load the cached-compaction add-on beside the Chains extension, as every pi folder on this Mac has it. */
 	cachedCompaction?: boolean;
+	/** Load the stand-in before-model-change listener in this mode: record the event, start a compaction that never ends until stopped, reject its answer, answer in the wrong shape, or never answer at all. */
+	beforeModelChange?: BeforeModelChangeMode;
 	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
 	notice?: boolean;
 	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
@@ -381,6 +385,24 @@ type CachedTrace = { event: string; outcome?: string; model?: string };
 /** The cached-compaction add-on's trace lines in the workspace's agent folder, oldest first. */
 const readCachedTrace = (workspace: Workspace): Array<CachedTrace> =>
 	readJsonLines<CachedTrace>(join(workspace.agentDir, "cached-compaction.jsonl"));
+
+/** One line the stand-in before-model-change listener recorded: an event it heard, or the outcome of a compaction it started. */
+type BeforeModelChangeRecord = {
+	kind: string;
+	sessionId?: string;
+	from?: { provider: string; id: string };
+	to?: { provider: string; id: string };
+	lastAnswer?: { provider: string; model: string };
+	outcome?: string;
+	reason?: string;
+};
+
+/** The file the stand-in before-model-change listener appends its lines to. */
+const beforeModelChangeLogIn = (workspace: Workspace): string => join(workspace.dir, "before-model-change.jsonl");
+
+/** The stand-in listener's lines in the workspace, oldest first. */
+const readBeforeModelChangeLog = (workspace: Workspace): Array<BeforeModelChangeRecord> =>
+	readJsonLines<BeforeModelChangeRecord>(beforeModelChangeLogIn(workspace));
 
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
@@ -554,6 +576,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		extensions.push("-e", cachedCompactionExtension);
 	}
 
+	if (options.beforeModelChange) {
+		extensions.push("-e", beforeModelChangeExtension);
+	}
+
 	if (options.fromPiFolder) {
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		const link = join(agentDir, "extensions", "chains.ts");
@@ -631,6 +657,17 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.statusLog !== undefined) {env.CHAINS_TEST_STATUS_LOG = workspace.statusLog;}
 	else {delete env.CHAINS_TEST_STATUS_LOG;}
+
+	if (options.beforeModelChange) {
+		env.CHAINS_TEST_BEFORE_MODEL_CHANGE_MODE = options.beforeModelChange;
+		env.CHAINS_TEST_BEFORE_MODEL_CHANGE_LOG = beforeModelChangeLogIn(workspace);
+	} else {
+		delete env.CHAINS_TEST_BEFORE_MODEL_CHANGE_MODE;
+		delete env.CHAINS_TEST_BEFORE_MODEL_CHANGE_LOG;
+	}
+
+	if (options.beforeModelChange === "hang") {env.CHAINS_TEST_SUMMARY_HANG = "1";}
+	else {delete env.CHAINS_TEST_SUMMARY_HANG;}
 
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: options.cwd ?? workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
@@ -6566,7 +6603,8 @@ test("a turn that ends past its threshold compacts on settling, with no next mes
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { cachedCompaction: true });
 		// No next message prompts this compaction: the turn settling past the threshold is what
-		// asks pi to compact, on the account that answered last, before the process goes idle.
+		// announces the planned move, and the add-on compacts on the account that answered last
+		// before the process goes idle.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
@@ -6590,9 +6628,8 @@ test("with the cached-compaction add-on loaded, a conversation under its minCont
 
 	try {
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { cachedCompaction: true });
-		// No summary request: pi-chains applies the add-on's minimum itself before asking pi to
-		// compact, finds this short conversation under it, and nothing is compacted, but the
-		// move still happens.
+		// No summary request: pi-chains asks the add-on, which alone decides and finds this short
+		// conversation under its own minimum, so nothing is compacted, but the move still happens.
 		assertReached(run, [
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
@@ -6604,14 +6641,48 @@ test("with the cached-compaction add-on loaded, a conversation under its minCont
 	}
 });
 
-test("a bad cachedCompaction.minContextTokens is reported once and the default minimum used, so a short conversation just moves", () => {
+test("a planned move announces itself once on pi's event bus with the models it moves between, while the session still sits on the model that answered last", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
-		cacheRead: 5000,
-		// The add-on itself refuses a bad minimum, so it is not loaded here: pi-chains reads the
-		// setting before asking pi to compact, reports the bad value, and uses its default.
-		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 }, cachedCompaction: { minContextTokens: "lots" } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { beforeModelChange: "record" });
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		const events = readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event");
+		assert.equal(events.length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		const sessionId = run.session.find((entry) => entry.type === "session")?.id;
+		assert.ok(sessionId, "the session file names no session id");
+		assert.equal(events[0].sessionId, sessionId);
+		assert.deepEqual(events[0].from, { provider: "claude-bridge", id: "opus" });
+		assert.deepEqual(events[0].to, { provider: "opencode-go", id: "flash" });
+		assert.deepEqual(events[0].lastAnswer, { provider: "claude-bridge", model: "opus" });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** Assert that a planned move compacted nothing: no compaction entry in the session, and one note that says so. */
+const assertMovedWithoutCompacting = (run: ReturnType<typeof runPiIn>): void => {
+	assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+	const notes = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(notes.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+	assert.match(notes[0].content ?? "", /without compacting/);
+};
+
+test("with no listener on pi's event bus, a conversation of 150,000 tokens past its threshold moves on the next message without compacting", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 150_000,
+		// Pi's own automatic compaction is off, so only pi-chains could compact this conversation
+		// before the move: at 150,000 tokens it is past the size rule pi-chains used to apply
+		// itself, and the test provider's window is smaller than the conversation.
+		settings: { compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 100 } },
 	});
 
 	try {
@@ -6620,8 +6691,104 @@ test("a bad cachedCompaction.minContextTokens is reported once and the default m
 			["claude-bridge", "opus", "high"],
 			["opencode-go", "flash", "max"],
 		]);
-		assert.match(run.stderr, /cachedCompaction\.minContextTokens in .*settings\.json must be a whole number of tokens; using the default 140000 tokens/);
+		assertMovedWithoutCompacting(run);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in listener whose compaction runs until it is aborted and takes a moment to unwind is stopped at the limit, and the person's next message is answered by the next entry", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+		cacheRead: 5000,
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		// The listener starts a compaction through pi when the planned move is announced; the
+		// test provider hangs its summary request until it is aborted and then takes a short
+		// while to unwind, so the compaction ends only when it is stopped, and pi still counts
+		// it as running for a moment after the abort. The listener fixture shortens the
+		// five-minute limit and the wait after it from outside pi-chains.
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], { beforeModelChange: "hang" });
+		// The third request is the hanging summary, on the account that answered last; the
+		// person's next message is then answered by the next entry, not refused while a
+		// compaction runs.
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		const records = readBeforeModelChangeLog(workspace);
+		assert.equal(records.filter((line) => line.kind === "event").length, 1, JSON.stringify(records));
+		// The compaction ended because it was cancelled at the limit, not by failing on its own:
+		// the record's reason is pi's cancellation, which only an abort produces.
+		assert.deepEqual(records.filter((line) => line.kind === "compaction").map((line) => [line.outcome, line.reason]), [["failed", "Compaction cancelled"]], JSON.stringify(records));
 		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(run.stdout, /answered by flash/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in listener whose promise never settles lets the planned move happen without compacting", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		// The listener answers nothing, ever: at the shortened limit pi-chains stops whatever
+		// compaction it believes is running, waits only the shortened post-abort wait for a
+		// settlement that never comes, and moves anyway.
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { beforeModelChange: "never" });
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assertMovedWithoutCompacting(run);
+		assert.match(run.stdout, /answered by flash/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in listener whose promise rejects lets the planned move happen without compacting", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { beforeModelChange: "reject" });
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assertMovedWithoutCompacting(run);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in listener answering in another shape lets the planned move happen without compacting", () => {
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		headers: { "claude-bridge/opus": claudeFiveHour(0.95, plannedResetSeconds()) },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { beforeModelChange: "bad-shape" });
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event").length, 1, JSON.stringify(readBeforeModelChangeLog(workspace)));
+		assertMovedWithoutCompacting(run);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

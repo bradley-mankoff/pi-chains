@@ -240,24 +240,32 @@
  * retry probe, and a used-up mark on the same account takes precedence over it. Weekly and
  * monthly windows are never read here, and accounts on other APIs keep today's behaviour.
  *
- * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), the session
- * asks pi to compact with ctx.compact(), while the answering model's cache is still warm. Pi
- * awaits the settled handlers. The compaction finishes before the session goes idle for the
- * person's next message, whose request then routes past the planned account by the router's rules.
- * A session that was already idle on the account when another session's reading set the mark has no
- * settled moment of its own, so its next message compacts the same way from the input event,
- * waiting for the compaction to finish. Either way the cached-compaction add-on answers through
- * session_before_compact with its warm-cache compaction on the model that answered last. pi-chains
- * builds no compaction or summary request of its own and adds no fallback compaction of its own
- * (whether the add-on itself falls back to pi's compaction when it cannot take its cached path is
- * the add-on project's decision).
- * The add-on checks its minimum conversation size (cachedCompaction.minContextTokens in the agent
- * folder's settings.json, 140,000 tokens when absent) only on its before-expiry timer path, never
- * in session_before_compact. Pi-chains applies that size rule itself before every ctx.compact().
- * Below the minimum, or when the context size is unknown, nothing is compacted, and the session
- * moves anyway. The run the person's message starts then leaves a note naming the account, its
- * 5-hour reading and the seat or entry it continues on, and writes one planned-move line to the
- * shared routing log.
+ * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), pi-chains
+ * asks pi-cached-compaction alone whether the conversation is compacted before the move, while
+ * the answering model's cache is still warm. Pi awaits the settled handlers, so any compaction
+ * the add-on makes finishes before the session goes idle for the person's next message, whose
+ * request then routes past the planned account by the router's rules. A session that was already
+ * idle on the account when another session's reading set the mark has no settled moment of its
+ * own, so its next message asks the same way from the input event, waiting for the answer. The
+ * ask is an event on pi's event bus, cached-compaction:before-model-change, carrying the session
+ * id and the real models either side of the move as { provider, id } each — never the provider
+ * named chain or a role's name — with a waitFor the listener calls once, before the emit returns,
+ * with a promise of { compacted, reason? }. When waitFor was not called by the time emit returns
+ * nobody is listening, so pi-chains compacts nothing itself and moves at once, leaving compaction
+ * to pi at pi's own limit. Otherwise pi-chains waits for the answer at most five minutes and moves
+ * whatever it is: a rejected promise, or an answer of another shape, counts as not compacted, and
+ * with no readable session id nothing is announced and the session just moves. When the five
+ * minutes run out pi-chains stops the compaction still running with ctx.abort() before it goes on,
+ * because pi refuses a person's message while a compaction runs. ctx.abort() only signals: pi
+ * counts the compaction as running until its request has unwound, so after the abort pi-chains
+ * keeps waiting until the listener's promise settles, at most ten seconds more, and then goes on.
+ * An answer that arrives after the five minutes still counts as not compacted, and the limit's
+ * timer is cleared as soon as an answer arrives so it never keeps a finished process open.
+ * Pi-chains reads none of the add-on's settings, holds no size rule of its own, and starts no
+ * compaction or summary request of its own. The run the person's message starts then leaves a note
+ * naming the account, its 5-hour reading and the seat or entry it continues on, saying whether the
+ * conversation was compacted as the add-on answered, and writes one planned-move line to the shared
+ * routing log.
  *
  * Every routing decision is also written to one routing log shared by every pi session on the
  * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
@@ -336,9 +344,9 @@
  * no model until entries appear. A role the edit empties leaves the same way as a removed one. A file
  * that fails validation keeps the last good entries for every role and is reported once per
  * change, as a malformed file is at load. A validated re-read that changed the role list
- * records that in its chains_reloaded routing line. The session handlers ask pi to compact
- * through the ctx they were handed. The one pi.* call a re-read makes is the (un)registration
- * above, and the timed resume is sent by its timer callback, not by a handler.
+ * records that in its chains_reloaded routing line. The session handlers announce a planned
+ * move on pi's event bus through the pi they were handed. The one pi.* call a re-read makes is the
+ * (un)registration above, and the timed resume is sent by its timer callback, not by a handler.
  *
  * A broken file never stops a session: the extension reports it and the session keeps the
  * model it was going to use. A Mac with no file has no role to select until one is there.
@@ -807,12 +815,22 @@ const WEEK_MS = WEEKLY_WINDOW_MINUTES * 60 * 1000;
 /** One day in milliseconds: a reset further than this away names its weekday in the footer status. */
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
+/** The channel on pi's event bus a planned move announces itself on, asking pi-cached-compaction whether to compact first. */
+const BEFORE_MODEL_CHANGE_CHANNEL = "cached-compaction:before-model-change";
+
 /**
- * The cached-compaction add-on's default minimum conversation size, in tokens: the size below
- * which a short conversation just moves without compacting (Epic story 10). It is the value the
- * add-on itself defaults to when settings.json names no cachedCompaction.minContextTokens.
+ * How long a planned move waits for pi-cached-compaction's answer before it stops the compaction
+ * still running: five minutes. The longest of 240 logged summary requests on this Mac took 271
+ * seconds.
  */
-const DEFAULT_MIN_CONTEXT_TOKENS = 140_000;
+const PLANNED_MOVE_COMPACTION_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * How much longer a planned move waits, after stopping that compaction, for the listener's promise
+ * to settle: ten seconds. ctx.abort() only signals, and pi refuses a person's message until the
+ * compaction has unwound. The bound lets a listener that never settles still see the move happen.
+ */
+const PLANNED_MOVE_POST_ABORT_WAIT_MS = 10 * 1000;
 
 /**
  * How long one git command that finds a session's project may run before its answer is dropped
@@ -4053,93 +4071,94 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	return move;
 };
 
+/** Pi-cached-compaction's answer to a planned move announced before it: whether it compacted, and why not when it did not. */
+type BeforeModelChangeResult = { compacted: boolean; reason?: string };
+
+/** Whether a value has the answer shape a listener hands back through waitFor: a compacted flag, and a reason in words when there is one. */
+const isBeforeModelChangeResult = (value: unknown): value is BeforeModelChangeResult => {
+	if (!isObject(value)) {return false;}
+
+	if (typeof value.compacted !== "boolean") {return false;}
+
+	return value.reason === undefined || typeof value.reason === "string";
+};
+
+/** Stands for a wait that ran out before its promise settled. */
+const TIMED_OUT = Symbol("timed out");
+
 /**
- * Ask pi to compact and wait for the answer, through the ctx this handler was handed.
- * ctx.compact() reports through its callbacks and never returns a promise, so this wraps them:
- * true when a compaction completed, false when pi or the add-on declined or failed. The caller
- * has checked the session is idle, the one state where compacting does not abort a running turn.
+ * Wait at most ms milliseconds for a promise: what it fulfilled with, undefined when it rejected,
+ * or TIMED_OUT when it had not settled by then. The timer is cleared as soon as the wait ends, so
+ * it never keeps a finished process open.
  */
-const compactThroughPi = (ctx: ExtensionContext): Promise<boolean> =>
-	new Promise((resolve) => {
-		let settled = false;
+const settledWithin = async <Value>(promise: Promise<Value>, ms: number): Promise<Value | typeof TIMED_OUT | undefined> => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
 
-		const done = (compacted: boolean): void => {
-			if (settled) {return;}
-
-			settled = true;
-			resolve(compacted);
-		};
-
-		try {
-			ctx.compact({ onComplete: () => done(true), onError: () => done(false) });
-		} catch {
-			done(false);
-		}
+	const timedOut = new Promise<typeof TIMED_OUT>((resolve) => {
+		timer = setTimeout(() => resolve(TIMED_OUT), ms);
 	});
 
-/**
- * The cached-compaction add-on's minimum conversation size: cachedCompaction.minContextTokens in
- * the agent folder's settings.json, the file the add-on reads through getAgentDir() (which follows
- * PI_CODING_AGENT_DIR when set). Absent means the add-on's own default, DEFAULT_MIN_CONTEXT_TOKENS.
- * A bad value is reported once and the default used, as a malformed Chain is.
- */
-const minContextTokensFor = (mode?: ExtensionMode): number => {
-	const path = join(getAgentDir(), "settings.json");
-	const read = readJsonObject(path);
-
-	if ("problem" in read) {
-		reportOnce(`chains: cannot read the cached-compaction minimum in ${path}: ${read.problem}; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
-
-		return DEFAULT_MIN_CONTEXT_TOKENS;
+	try {
+		return await Promise.race([promise, timedOut]);
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
 	}
-
-	const settings = read.file.cachedCompaction;
-
-	if (settings === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
-
-	if (!isObject(settings)) {
-		reportOnce(`chains: cachedCompaction in ${path} must be an object; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
-
-		return DEFAULT_MIN_CONTEXT_TOKENS;
-	}
-
-	const value = settings.minContextTokens;
-
-	if (value === undefined) {return DEFAULT_MIN_CONTEXT_TOKENS;}
-
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-		reportOnce(`chains: cachedCompaction.minContextTokens in ${path} must be a whole number of tokens; using the default ${DEFAULT_MIN_CONTEXT_TOKENS} tokens`, mode);
-
-		return DEFAULT_MIN_CONTEXT_TOKENS;
-	}
-
-	return value;
 };
 
 /**
- * Compact for a planned move, when the conversation is big enough to be worth it, and wait for the
- * answer. The add-on checks minContextTokens only on its before-expiry timer path, never in
- * session_before_compact, so a manual ctx.compact() would compact a conversation of any size:
- * pi-chains applies the size rule itself here, before every ctx.compact(). Below the minimum, or
- * when the context size is unknown, nothing is compacted and the session just moves.
+ * Ask pi-cached-compaction whether to compact this conversation before a planned move: emit the
+ * event on pi's event bus and wait for the answer, within the two limits above. True only when the
+ * answer says it compacted before the first limit ran out; the move goes on whatever this returns.
+ * The extension's header comment describes the event and the limits. The caller has checked that
+ * the session is idle with no queued message and has not already prepared this move.
  */
-const compactPlannedThroughPi = async (ctx: ExtensionContext): Promise<boolean> => {
-	const tokens = ctx.getContextUsage()?.tokens;
+const askCachedCompactionBeforePlannedMove = async (
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	move: Omit<PlannedMove, "compacted">,
+): Promise<boolean> => {
+	const sessionId = sessionIdOf(ctx);
 
-	if (tokens === null || tokens === undefined) {return false;}
+	if (!sessionId) {return false;}
 
-	if (tokens < minContextTokensFor(ctx.mode)) {return false;}
+	let waiting: Promise<BeforeModelChangeResult> | undefined;
 
-	return compactThroughPi(ctx);
+	pi.events.emit(BEFORE_MODEL_CHANGE_CHANNEL, {
+		sessionId,
+		from: { provider: move.from.account, id: move.from.model },
+		to: { provider: move.to.account, id: move.to.model },
+		waitFor: (promise: Promise<BeforeModelChangeResult>) => {waiting = promise;},
+	});
+
+	if (!waiting) {return false;}
+
+	const answer = await settledWithin(waiting, PLANNED_MOVE_COMPACTION_TIMEOUT_MS);
+
+	if (answer !== TIMED_OUT) {return isBeforeModelChangeResult(answer) && answer.compacted;}
+
+	try {
+		ctx.abort();
+	} catch {
+		// Stopping the compaction is best effort at the limit: the move goes on either way.
+	}
+
+	// Whatever settles now arrived after the limit, so only the settling matters, not the answer.
+	await settledWithin(waiting, PLANNED_MOVE_POST_ABORT_WAIT_MS);
+
+	return false;
 };
 
 /**
- * Prepare a planned move an idle session owes on the person's next message: compact through pi
- * on the account that answered last, then hold the move for the note and routing line that run
- * starts with. Undefined when this is not the moment to prepare one — the session is not idle,
- * a move is already prepared, or no seat or entry can take the request.
+ * Prepare a planned move an idle session owes on the person's next message: ask pi-cached-
+ * compaction whether to compact on the account that answered last, then hold the move for the
+ * note and routing line that run starts with. Undefined when this is not the moment to prepare
+ * one — the session is not idle, a move is already prepared, or no seat or entry can take the
+ * request.
  */
 const preparePlannedMove = async (
+	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	live: LiveChains,
 	pending: PendingPlannedMoves,
@@ -4154,7 +4173,7 @@ const preparePlannedMove = async (
 
 	if (!move) {return undefined;}
 
-	const compacted = await compactPlannedThroughPi(ctx);
+	const compacted = await askCachedCompactionBeforePlannedMove(pi, ctx, move);
 	const prepared: PlannedMove = { ...move, compacted };
 
 	pending.set(key, prepared);
@@ -4461,12 +4480,12 @@ const onSessionStart = (
 };
 
 /**
- * When a turn ends and the session has settled idle, compact for a planned move while the answering
- * model's cache is still warm. This is the session whose own turn crossed the threshold: pi awaits
- * settled handlers before the session goes idle, so this compaction runs before the person's next
- * message, not after it. The move's note and routing line wait for that message's run, in
- * onBeforeAgentStart. A move already prepared at the input event is left alone, so the compaction
- * is asked only once per move.
+ * When a turn ends and the session has settled idle, ask pi-cached-compaction about a planned move
+ * while the answering model's cache is still warm. This is the session whose own turn crossed the
+ * threshold: pi awaits settled handlers before the session goes idle, so any compaction the
+ * add-on makes runs before the person's next message, not after it. The move's note and routing
+ * line wait for that message's run, in onBeforeAgentStart. A move already prepared at the input
+ * event is left alone, so the add-on is asked only once per move.
  */
 const onAgentSettled = async (
 	event: AgentSettledEvent,
@@ -4486,7 +4505,7 @@ const onAgentSettled = async (
 	// sets no timer.
 	if (pendingStop && !event.aborted) {scheduleResumeTimer(pi, resumes, live, ctx, pendingStop.role, "when marked");}
 
-	const prepared = await preparePlannedMove(ctx, live, pending);
+	const prepared = await preparePlannedMove(pi, ctx, live, pending);
 
 	if (prepared?.compacted) {
 		// The add-on lands its post-compaction card on a timer scheduled at compaction. Give that
@@ -4530,17 +4549,18 @@ const onModelSelect = (
 /**
  * At a new message from the person, when the session was idle on an account past its threshold — the
  * mark set by another session's reading, so no settled moment of this session's followed it —
- * compact through pi first and wait for it, so the add-on's warm-cache compaction on the account that
- * answered last is done before this message's request goes out. A move already prepared when this
- * session's own turn ended (onAgentSettled) is not compacted again. The move's note and routing
- * line wait for the run to start, in onBeforeAgentStart. A message that arrives while the session
- * is streaming is left alone: compacting then would abort the running turn, and the request routes
- * past the planned account by the router's own rules. Anything the person types also cancels
- * a pending resume timer, in onInput below, before any planned move is prepared.
+ * ask pi-cached-compaction first and wait for its answer, so any compaction it makes on the account
+ * that answered last is done before this message's request goes out. A move already prepared when
+ * this session's own turn ended (onAgentSettled) is not asked about again. The move's note and routing line
+ * wait for the run to start, in onBeforeAgentStart. A message that arrives while the session is
+ * streaming is left alone: asking then would interrupt the running turn, and the request routes
+ * past the planned account by the router's own rules. Anything the person types also cancels a
+ * pending resume timer, in onInput below, before any planned move is prepared.
  */
 const onInput = async (
 	event: InputEvent,
 	ctx: ExtensionContext,
+	pi: ExtensionAPI,
 	live: LiveChains,
 	pending: PendingPlannedMoves,
 	resumes: ResumeState,
@@ -4555,7 +4575,7 @@ const onInput = async (
 	applyUsageBarFile(captured, live.moveThresholds, Date.now());
 	publishUsageStatus(captured.session ?? "");
 
-	const prepared = await preparePlannedMove(ctx, live, pending);
+	const prepared = await preparePlannedMove(pi, ctx, live, pending);
 
 	return prepared ? { action: "continue" } : undefined;
 };
@@ -4810,7 +4830,7 @@ export default function chains(pi: ExtensionAPI): void {
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
 	pi.on("before_provider_request", (event, ctx) => onBeforeProviderRequest(event, ctx, lastRouted));
-	pi.on("input", (event, ctx) => onInput(event, ctx, live, pendingMoves, resumes));
+	pi.on("input", (event, ctx) => onInput(event, ctx, pi, live, pendingMoves, resumes));
 	// The person typing a command pi never shows as input cancels a pending resume timer
 	// too: a model switch (above), a shell command typed with !, and a thinking-level
 	// change (the /think command, or cycling levels) all mean the pane is theirs again.
