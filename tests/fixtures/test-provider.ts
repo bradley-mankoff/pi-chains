@@ -47,6 +47,10 @@
  * file at each new message, so a test can see the mark cleared (by another session's reading, or by the
  * reset passing) between one turn settling and the person's next message arriving.
  *
+ * CHAINS_TEST_INPUT_CLEARS_ACCOUNT names a login whose used-up mark the provider removes from the shared
+ * file at each new message, so a test can see that mark cleared between one turn settling and the
+ * person's next message arriving, and the next message climb back to it in the same live session.
+ *
  * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
  * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
  *
@@ -359,13 +363,19 @@ export default function testProvider(pi: ExtensionAPI): void {
 		}
 	});
 
-	// At each new message, remove the named login's planned mark from the shared file, as another
-	// session's lower reading or the passing of the reset would while this session sits idle. The
-	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
+	// At each new message, remove the named logins' planned and used-up marks from the shared file, as
+	// another session's lower reading, the passing of the reset, or an upgrade would while this session
+	// sits idle. The first message removes them too, so a mark a test seeds before launch is gone before
+	// that message's request. A test that needs a mark to steer the first message lets that message's own
+	// turn set it, as the next-message climb test does with its quota refusal.
 	pi.on("input", () => {
-		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
+		const plannedAccountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
 
-		if (accountToClear) {removeSharedMark("planned", accountToClear);}
+		if (plannedAccountToClear) {removeSharedMark("planned", plannedAccountToClear);}
+
+		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_ACCOUNT;
+
+		if (accountToClear) {removeSharedMark("accounts", accountToClear);}
 	});
 
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
