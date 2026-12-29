@@ -26,6 +26,10 @@ const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 const directRequestExtension = join(root, "tests", "fixtures", "direct-request.ts");
 const registrationConflictExtension = join(root, "tests", "fixtures", "registration-conflict.ts");
 const beforeModelChangeExtension = join(root, "tests", "fixtures", "before-model-change.ts");
+const loopingExtension = join(root, "tests", "fixtures", "looping.ts");
+
+/** The preload every test pi carries so it stops itself when its test run ends, even stuck in a loop (pi-chains-okq.26.1). */
+const strayPiWatch = join(root, "tests", "fixtures", "stray-pi-watch.cjs");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -320,6 +324,10 @@ type Options = {
 	directModel?: string;
 	/** Load the fixture whose physical chain/extra model makes pi throw when a re-read tries to register role "extra" after start-up, as a stale runtime does. */
 	registrationConflicts?: boolean;
+	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
+	loopReadyFile?: string;
+	/** How long the single-pi helper waits for pi before stopping it, in milliseconds; 60_000 when absent. */
+	timeoutMs?: number;
 };
 
 /** One temporary Mac: a HOME, an agent folder, and the files the test provider and the Chains read. */
@@ -565,6 +573,17 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 /** How one pi process is launched: its arguments, its environment, and where its requests and session go. */
 type PiLaunch = { commandArgs: Array<string>; cwd: string; env: NodeJS.ProcessEnv; requestLog: string; agentDir: string; sessionsBefore: Set<string> };
 
+/**
+ * The pids no pi started here may outlive: this test process, the runner that started it
+ * when Node's test runner did, and then those of the outer run when a test started this
+ * run. Only a process Node's test runner started has NODE_TEST_CONTEXT set.
+ */
+const testRunPids = (): Array<number> => [
+	process.pid,
+	...(process.env.NODE_TEST_CONTEXT ? [process.ppid] : []),
+	...(process.env.CHAINS_TEST_RUN_PIDS ?? "").split(",").filter(Boolean).map(Number),
+];
+
 /** How one pi process is launched: the command, its working folder and environment, and where its requests and session go. */
 const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options = {}): PiLaunch => {
 	const requestLog = join(workspace.dir, `requests-${workspace.runs++}.jsonl`);
@@ -603,6 +622,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		extensions.push("-e", beforeModelChangeExtension);
 	}
 
+	if (options.loopReadyFile) {
+		extensions.push("-e", loopingExtension);
+	}
+
 	if (options.fromPiFolder) {
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		const link = join(agentDir, "extensions", "chains.ts");
@@ -622,6 +645,14 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		CHAINS_TEST_HEADERS: join(workspace.dir, "headers.json"),
 		CHAINS_TEST_SILENT_LOGINS: join(workspace.dir, "silent-logins.json"),
 	};
+
+	// Every pi these helpers start carries the watcher, which Node loads before pi's own
+	// code and which stops pi once any of these pids is gone (pi-chains-okq.26.1).
+	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"`.trim();
+	env.CHAINS_TEST_RUN_PIDS = testRunPids().join(",");
+
+	if (options.loopReadyFile) {env.CHAINS_TEST_LOOP_READY_FILE = options.loopReadyFile;}
+	else {delete env.CHAINS_TEST_LOOP_READY_FILE;}
 
 	if (options.useDefaultAgentDir) {delete env.PI_CODING_AGENT_DIR;}
 	else {env.PI_CODING_AGENT_DIR = agentDir;}
@@ -730,7 +761,10 @@ const runPiIn = (workspace: Workspace, args: Array<string>, options: Options = {
 		stdio: ["ignore", "pipe", "pipe"],
 		env: launch.env,
 		// A session that loops on a failing seat never exits; the timeout turns that into a failed test.
-		timeout: 60_000,
+		// SIGKILL, not the default SIGTERM: a pi stuck in a tight loop never gets back to
+		// handling SIGTERM, so only SIGKILL stops it and lets this helper return.
+		timeout: options.timeoutMs ?? 60_000,
+		killSignal: "SIGKILL",
 	});
 
 	if (!options.expectFailure) {assert.equal(result.status, 0, result.stderr || result.stdout);}
@@ -9045,6 +9079,311 @@ test("usage-bar's file wins over an answer's headers for the planned move: its r
 			["claude-bridge", "opus", "high"],
 			["claude-bridge", "opus", "high"],
 		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** One looping pi as the looping fixture recorded it: its own pid and its parent's. */
+type LoopingPi = { pid: number; ppid: number };
+
+/** Whether a pid still names a live process. */
+const pidAlive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+/** Stop one process for certain, when it is still there to stop. */
+const killPid = (pid: number): void => {
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {
+		// Already gone; the caller checks what is left by polling.
+	}
+};
+
+test("a looping pi that reaches its time limit is stopped with SIGKILL and the single-pi helper reports the failure instead of hanging (pi-chains-okq.26.1)", () => {
+	const workspace = makeWorkspace();
+	const readyFile = join(workspace.dir, "looping.jsonl");
+
+	try {
+		const startedAt = Date.now();
+
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], {
+			loopReadyFile: readyFile,
+			// 10s, not 5s: the limit starts at spawn, so pi must have its start-up (loading
+			// the looping fixture included) well inside it even on a loaded Mac.
+			timeoutMs: 10_000,
+			expectFailure: true,
+		});
+
+		const elapsedMs = Date.now() - startedAt;
+		const [looping] = readJsonLines<LoopingPi>(readyFile);
+
+		assert.ok(looping, "the looping pi never recorded its pid");
+		assert.notEqual(run.status, 0, run.stderr || run.stdout || "the single-pi helper reported success for a pi stopped at its time limit");
+		assert.ok(elapsedMs >= 9000 && elapsedMs < 30_000, `the single-pi helper returned after ${elapsedMs}ms, not at its shortened 10s limit`);
+		assert.equal(pidAlive(looping.pid), false, `looping pi ${looping.pid} is still running after its time limit`);
+	} finally {
+		for (const looping of readJsonLines<LoopingPi>(readyFile)) {killPid(looping.pid);}
+
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** What an inner test records before it starts pi: its pid, its runner's, the pids of the outer runs it belongs to, nearest first, and its workspace. */
+type InnerTest = { pid: number; ppid: number; outerPids: Array<number>; workspaceDir: string };
+
+/** One separate Node test runner an outer test started, which it can kill, and the folder that run records its processes in. */
+type LoopingRun = {
+	dir: string;
+	runner: ReturnType<typeof spawn>;
+	output: string;
+};
+
+/** The inner test of a run, once it has recorded itself. */
+const innerTestIn = (dir: string): InnerTest | undefined => readJsonLines<InnerTest>(join(dir, "inner-test.jsonl"))[0];
+
+/** The file each looping pi of a run records itself in. */
+const loopReadyFileIn = (dir: string): string => join(dir, "looping.jsonl");
+
+/** The looping pis of a run that have recorded themselves, oldest first. */
+const loopingPisIn = (dir: string): Array<LoopingPi> => readJsonLines<LoopingPi>(loopReadyFileIn(dir));
+
+/**
+ * Run one test of this file, named by a pattern only it matches, in a separate Node test
+ * runner that the calling test can kill. CHAINS_TEST_LOOP_DIR hands the run its folder. A
+ * test that is itself in such a run passes the same folder on, so the outermost test sees
+ * what the innermost one records.
+ */
+const startLoopingRun = (testNamePattern: string): LoopingRun => {
+	const dir = process.env.CHAINS_TEST_LOOP_DIR ?? mkdtempSync(join(tmpdir(), "pi-chains-loop-"));
+	const env: NodeJS.ProcessEnv = { ...process.env, CHAINS_TEST_LOOP_DIR: dir, CHAINS_TEST_RUN_PIDS: testRunPids().join(",") };
+
+	// This test process carries NODE_TEST_CONTEXT from the runner that started it; a runner
+	// inheriting it acts as that runner's child and runs no test of its own.
+	delete env.NODE_TEST_CONTEXT;
+
+	const runner = spawn(
+		process.execPath,
+		["--experimental-strip-types", "--no-warnings", "--test", `--test-name-pattern=${testNamePattern}`, join(root, "tests", "chains.test.ts")],
+		{ cwd: root, env, stdio: ["ignore", "pipe", "pipe"] },
+	);
+
+	const run: LoopingRun = { dir, runner, output: "" };
+
+	for (const stream of [runner.stdout, runner.stderr]) {
+		stream.on("data", (chunk: Buffer) => {
+			run.output += chunk.toString();
+		});
+	}
+
+	return run;
+};
+
+/** Wait until a run's inner test and the expected number of looping pis have recorded themselves, failing at once when the runner ends first. */
+const waitForLoopingRun = async (run: LoopingRun, expectedPis: number): Promise<{ inner: InnerTest; pis: Array<LoopingPi> }> => {
+	const deadline = Date.now() + 30_000;
+
+	while (Date.now() < deadline && run.runner.exitCode === null && run.runner.signalCode === null) {
+		const inner = innerTestIn(run.dir);
+		const pis = loopingPisIn(run.dir);
+
+		if (inner && pis.length >= expectedPis) {return { inner, pis };}
+
+		await sleep(10);
+	}
+
+	throw new Error(`the run ended, or 30s passed, before its inner test and ${expectedPis} looping pi(s) recorded themselves; its output ended: ${run.output.slice(-1000)}`);
+};
+
+/** Whether every pid is gone, waiting a few seconds for processes that stop themselves to do so. */
+const waitForPidsGone = async (pids: Array<number>): Promise<boolean> => {
+	const deadline = Date.now() + 5000;
+
+	while (pids.some(pidAlive) && Date.now() < deadline) {await sleep(50);}
+
+	return !pids.some(pidAlive);
+};
+
+/** Stop every process a looping run started, even when no pi recorded itself, and remove every folder it made. */
+const stopLoopingRun = async (run: LoopingRun): Promise<void> => {
+	const inner = innerTestIn(run.dir);
+
+	const pids = [
+		...(run.runner.pid === undefined ? [] : [run.runner.pid]),
+		...(inner ? [inner.pid, inner.ppid] : []),
+		...loopingPisIn(run.dir).flatMap((pi) => [pi.pid, pi.ppid]),
+	];
+
+	for (const pid of pids) {killPid(pid);}
+
+	await waitForPidsGone(pids);
+
+	if (inner) {rmSync(inner.workspaceDir, { recursive: true, force: true });}
+
+	rmSync(run.dir, { recursive: true, force: true });
+};
+
+test("killing the process that started a looping pi leaves no pi behind through the single-pi helper (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the single helper");
+
+	try {
+		const { inner, pis: [looping] } = await waitForLoopingRun(run, 1);
+		killPid(inner.pid);
+		assert.ok(await waitForPidsGone([looping.pid]), `looping pi ${looping.pid} is still running after the process that started it was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing the process that started looping pis leaves no pi behind through the together helper (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the together helper");
+
+	try {
+		const { inner, pis } = await waitForLoopingRun(run, 2);
+		const piPids = pis.map((pi) => pi.pid);
+		killPid(inner.pid);
+		assert.ok(await waitForPidsGone(piPids), `one of the looping pis ${piPids.join(", ")} is still running after the process that started them was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing the process that started a looping pi leaves no pi behind through the RPC helper (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the RPC helper");
+
+	try {
+		const { inner, pis: [looping] } = await waitForLoopingRun(run, 1);
+		killPid(inner.pid);
+		assert.ok(await waitForPidsGone([looping.pid]), `looping pi ${looping.pid} is still running after the process that started it was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing the process that started a looping pi leaves no pi or driver behind through the pseudo-terminal helper (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the pseudo-terminal helper");
+
+	try {
+		const { inner, pis: [looping] } = await waitForLoopingRun(run, 1);
+		killPid(inner.pid);
+		assert.ok(await waitForPidsGone([looping.pid, looping.ppid]), `looping pi ${looping.pid} or its driver ${looping.ppid} is still running after the process that started it was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing only Node's test runner leaves no looping pi behind (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the single helper");
+
+	try {
+		const { inner, pis: [looping] } = await waitForLoopingRun(run, 1);
+		assert.equal(inner.ppid, run.runner.pid, "the inner test's parent is not the test runner this test started");
+		killPid(inner.ppid);
+		assert.ok(await waitForPidsGone([looping.pid]), `looping pi ${looping.pid} is still running after only the test runner was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing only the pseudo-terminal driver leaves no looping pi behind (pi-chains-okq.26.1)", async () => {
+	const run = startLoopingRun("inner looping pi through the pseudo-terminal helper");
+
+	try {
+		const { pis: [looping] } = await waitForLoopingRun(run, 1);
+		killPid(looping.ppid);
+		assert.ok(await waitForPidsGone([looping.pid]), `looping pi ${looping.pid} is still running after only its pseudo-terminal driver was killed`);
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+test("killing the outer test run while its inner run is starting leaves no looping pi behind (pi-chains-okq.26.1)", async () => {
+	// The outer run is the single-pi test above, which starts an inner run of its own.
+	const run = startLoopingRun("leaves no pi behind through the single-pi helper");
+
+	try {
+		// No pi is waited for: the inner test records itself just before it starts one.
+		const { inner } = await waitForLoopingRun(run, 0);
+		const [outerTestPid, outerRunnerPid] = inner.outerPids;
+		assert.equal(outerRunnerPid, run.runner.pid, "the inner test does not belong to the outer run this test started");
+		killPid(outerRunnerPid);
+		killPid(outerTestPid);
+		// The inner test waits for its pi, so it ends only once that pi has stopped.
+		assert.ok(await waitForPidsGone([inner.pid, inner.ppid]), `inner test process ${inner.pid} or its runner ${inner.ppid} is still running after the outer run was killed`);
+		assert.ok(await waitForPidsGone(loopingPisIn(run.dir).map((pi) => pi.pid)), "a looping pi is still running after the outer run was killed");
+	} finally {
+		await stopLoopingRun(run);
+	}
+});
+
+/**
+ * The folder the outer test handed the inner tests below. Each inner test starts a looping
+ * pi through one launch helper and waits for it. In a normal run they are skipped, because
+ * no outer test is there to kill anything and pi would loop until its helper's time limit.
+ */
+const loopDir = process.env.CHAINS_TEST_LOOP_DIR;
+
+/**
+ * A workspace for an inner test, and the options that make its pi loop. The inner test
+ * records itself before pi starts, for two uses: stopLoopingRun can stop it and remove its
+ * workspace even when no pi ever records itself, and the test that kills an outer run
+ * learns from it when to kill and which outer test process to kill.
+ */
+const prepareInnerTest = () => {
+	assert.ok(loopDir, "the inner test has no folder from its outer test");
+	const workspace = makeWorkspace();
+	const [, , ...outerPids] = testRunPids();
+	const inner: InnerTest = { pid: process.pid, ppid: process.ppid, outerPids, workspaceDir: workspace.dir };
+	writeFileSync(join(loopDir, "inner-test.jsonl"), `${JSON.stringify(inner)}\n`);
+
+	return { workspace, options: { loopReadyFile: loopReadyFileIn(loopDir), expectFailure: true } };
+};
+
+test("inner looping pi through the single helper", { skip: !loopDir }, () => {
+	const { workspace, options } = prepareInnerTest();
+
+	try {
+		runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], options);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("inner looping pi through the together helper", { skip: !loopDir }, async () => {
+	const { workspace, options } = prepareInnerTest();
+
+	try {
+		await runPiTogetherIn(workspace, [
+			{ args: ["-p", "--model", "chain/work", "say hello"], options },
+			{ args: ["-p", "--model", "chain/scout", "say hello"], options },
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("inner looping pi through the RPC helper", { skip: !loopDir }, async () => {
+	const { workspace, options } = prepareInnerTest();
+
+	try {
+		await runPiRpcIn(workspace, [{ prompt: "say hello" }], options);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("inner looping pi through the pseudo-terminal helper", { skip: !loopDir }, async () => {
+	const { workspace, options } = prepareInnerTest();
+
+	try {
+		await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by alpha", options);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

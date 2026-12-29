@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 
 const root = join(import.meta.dirname, "..");
 const configProgram = join(root, "bin", "pi-chains-config.mjs");
@@ -112,9 +112,21 @@ const writeAgentFolder = (
 	writeFileSync(join(dir, "auth.json"), JSON.stringify(accounts));
 };
 
+/** Every workspace folder made in the test now running: makeWorkspace adds its folder as soon as mkdtemp creates it, so a folder from a half-built workspace is removed too, and the hook below removes them all when the test ends, pass or fail. Tests in this file run one at a time, so one set serves every test. */
+const liveWorkspaceDirs = new Set<string>();
+
+afterEach(() => {
+	for (const dir of liveWorkspaceDirs) {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	liveWorkspaceDirs.clear();
+});
+
 /** Make the temporary Mac: two pi folders that agree on most models, and one Chains file. */
 const makeWorkspace = (): Workspace => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-chains-config-"));
+	liveWorkspaceDirs.add(dir);
 	const chainsFile = join(dir, "chains.json");
 	const agentA = join(dir, "agent-a");
 	const agentB = join(dir, "agent-b");
@@ -374,6 +386,18 @@ const writeRegisteredListsForEveryFolder = (workspace: Workspace): void => {
 /** The model choices a get document offers for one role. */
 const modelChoicesOf = (document: GetDocument, role: string): Array<string> =>
 	(fieldOf(document, `chain.${role}`).entryFields?.find((entryField) => entryField.id === "model")?.choices ?? []).map((choice) => choice.id);
+
+test("a workspace folder is removed when the test that made it ends", async (t) => {
+	let dir = "";
+
+	await t.test("makes a workspace", () => {
+		dir = makeWorkspace().dir;
+
+		assert.ok(existsSync(dir));
+	});
+
+	assert.ok(!existsSync(dir), `workspace folder still exists: ${dir}`);
+});
 
 test("get prints a bar-config/1 document from pi-chains with one field per role and one move-at field per signed-in account, in order", () => {
 	const workspace = makeWorkspace();

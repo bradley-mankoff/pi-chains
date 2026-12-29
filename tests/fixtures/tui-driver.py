@@ -3,9 +3,11 @@
 Usage: python3 tui-driver.py <prompt> <answered-by> <pi args...>
 
 Forks pi under a pseudo-terminal, types the prompt once pi's footer shows the
-editor is ready, and stops pi once the answering text is on screen. Everything
-the terminal showed, stdout and stderr together, is written to stdout. Exits 0
-when the answer was seen, 1 when pi never answered within 30 seconds.
+editor is ready, and stops pi once the answering text is on screen. It also stops
+as soon as pi is gone, rather than spinning on pi's closed terminal until its own
+deadline. Everything the terminal showed, stdout and stderr together, is written
+to stdout. Exits 0 when the answer was seen, 1 when pi never answered within
+30 seconds.
 
 CHAINS_TEST_TUI_STEPS may name a JSON list of further [prompt, answering text]
 pairs to type in the same session after the first, each once the previous step's
@@ -37,6 +39,17 @@ pid, fd = pty.fork()
 if pid == 0:
     os.execvpe("pi", ["pi", *pi_args], os.environ)
 
+
+def pi_gone():
+    try:
+        waited_pid, _status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        # An earlier call already collected pi's exit.
+        return True
+
+    return waited_pid == pid
+
+
 output = b""
 step = 0
 sent = False
@@ -49,16 +62,24 @@ deadline = time.time() + 30
 
 while time.time() < deadline:
     ready, _, _ = select.select([fd], [], [], 0.2)
+    data = b""
 
     if ready:
         try:
             data = os.read(fd, 65536)
         except OSError:
-            data = b""
+            pass
 
-        if data:
-            output += data
-            last_data_at = time.time()
+    if data:
+        output += data
+        last_data_at = time.time()
+    elif pi_gone():
+        # Checked only once nothing is left to read, so pi's last words are kept.
+        break
+    elif ready:
+        # The terminal is at its end but pi has not exited: wait instead of
+        # spinning on a select that keeps reporting the closed terminal ready.
+        time.sleep(0.2)
 
     step_prompt, step_answered_by = steps[step]
 
@@ -87,15 +108,9 @@ while time.time() < deadline:
                 if time.time() >= settle_deadline:
                     break
 
-try:
+if not pi_gone():
     os.kill(pid, signal.SIGKILL)
-except ProcessLookupError:
-    pass
-
-try:
     os.waitpid(pid, 0)
-except ChildProcessError:
-    pass
 
 sys.stdout.buffer.write(output)
 sys.stdout.buffer.flush()
