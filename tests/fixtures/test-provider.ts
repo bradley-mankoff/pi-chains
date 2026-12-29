@@ -14,6 +14,11 @@
  * first `times` requests fail, for a transient error pi retries; {message, after} lets the
  * first `after` requests answer, for an account that runs out mid-session.
  *
+ * CHAINS_TEST_SILENT_LOGINS names a JSON list of logins (provider names) whose providers never
+ * report a response: no onResponse call, so pi's after_provider_response event never fires for
+ * their answers, as with the Muse Code and Antigravity bridges. Every other login reports each
+ * response, headers or not.
+ *
  * CHAINS_TEST_HEADERS names a JSON object from "provider/model" to the HTTP headers that model
  * reports with a response, through the same onResponse callback a real provider uses, so
  * pi's after_provider_response event carries them: a value is one header set for every
@@ -41,6 +46,10 @@
  * CHAINS_TEST_INPUT_CLEARS_PLANNED names a login whose planned mark the provider removes from the shared
  * file at each new message, so a test can see the mark cleared (by another session's reading, or by the
  * reset passing) between one turn settling and the person's next message arriving.
+ *
+ * CHAINS_TEST_INPUT_CLEARS_ACCOUNT names a login whose used-up mark the provider removes from the shared
+ * file at each new message, so a test can see that mark cleared between one turn settling and the
+ * person's next message arriving, and the next message climb back to it in the same live session.
  *
  * CHAINS_TEST_CACHE_READ is the prompt-cache read, in tokens, every answer reports, as a warm cache
  * does: the cached-compaction add-on takes its cached path only for an answer that read its cache.
@@ -339,6 +348,18 @@ const failureFor = (requested: Model<Api>, attempt: number): string | undefined 
 	return attempt >= first && attempt < first + (failure.times ?? Number.POSITIVE_INFINITY) ? failure.message : undefined;
 };
 
+/** The logins that never report a response, from CHAINS_TEST_SILENT_LOGINS, as the Muse Code and Antigravity bridges do not. */
+const silentLogins: Set<string> = (() => {
+	const path = process.env.CHAINS_TEST_SILENT_LOGINS;
+	if (!path) return new Set();
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		return new Set(Array.isArray(parsed) ? parsed.filter((login): login is string => typeof login === "string") : []);
+	} catch {
+		return new Set();
+	}
+})();
+
 /** The headers this attempt at a model reports, if the test file names any for it. */
 const headersFor = (requested: Model<Api>, attempt: number): Record<string, string> => {
 	const spec = responseHeaders[`${requested.provider}/${requested.id}`];
@@ -360,13 +381,19 @@ export default function testProvider(pi: ExtensionAPI): void {
 		}
 	});
 
-	// At each new message, remove the named login's planned mark from the shared file, as another
-	// session's lower reading or the passing of the reset would while this session sits idle. The
-	// first message finds no mark to remove, so only a mark set by an earlier turn is cleared.
+	// At each new message, remove the named logins' planned and used-up marks from the shared file, as
+	// another session's lower reading, the passing of the reset, or an upgrade would while this session
+	// sits idle. The first message removes them too, so a mark a test seeds before launch is gone before
+	// that message's request. A test that needs a mark to steer the first message lets that message's own
+	// turn set it, as the next-message climb test does with its quota refusal.
 	pi.on("input", () => {
-		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
+		const plannedAccountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
 
-		if (accountToClear) {removeSharedMark("planned", accountToClear);}
+		if (plannedAccountToClear) {removeSharedMark("planned", plannedAccountToClear);}
+
+		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_ACCOUNT;
+
+		if (accountToClear) {removeSharedMark("accounts", accountToClear);}
 	});
 
 	const streamSimple = (requested: Model<Api>, context: RequestContext, options?: SimpleStreamOptions) => {
@@ -422,8 +449,9 @@ export default function testProvider(pi: ExtensionAPI): void {
 			);
 			// Every answer reports its response, headers or not, as a real provider does, so pi's
 			// after_provider_response event fires for each one; an answer with no headers carries
-			// no header reading.
-			await options?.onResponse?.({ status: 200, headers }, requested);
+			// no header reading. A login named silent never reports, as the Muse Code and
+			// Antigravity bridges do not, so no response event fires for its answers at all.
+			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: 200, headers }, requested);}
 			// A summary request carries pi's summarization prompt as its leading system message.
 			// Hanging one waits for its own abort signal and then takes a short while to unwind,
 			// as a stalled service's summary request does when it is stopped: pi counts the
