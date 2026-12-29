@@ -97,8 +97,10 @@
  * message is still this role's used-up error, which also means its model is still
  * chain/<role> — so a turn this extension cannot cancel for, or a command it cannot
  * observe, cannot leave an unrequested resume turn behind it. The timer then ends quietly,
- * with no resume_fired line. Sending from the timer's own callback,
- * outside any session handler, is the one place pi-chains calls pi.* after registration. The session handlers only record the stop and arm the timer. The stop itself needs no
+ * with no resume_fired line. The timer sends from its own callback,
+ * outside any session handler; the router's serving announcement and a re-read's role
+ * registration, both described below, are the other pi.* calls made outside one. The session
+ * handlers only record the stop and arm the timer. The stop itself needs no
  * record of its own. It already is the branch's last assistant message. When a session
  * starts again on that branch — a resumed session, or /reload, which the Factory's install
  * step does to Manager panes — session_start reads that last message and, while the
@@ -3013,9 +3015,11 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 							thinking: servingSeat.thinking,
 						});
 					} catch {
-						// Pi's event bus already catches a failing listener and reports it without
-						// letting it reach the emit; this guard keeps any failure of the emit
-						// itself from stopping the request, which goes out either way.
+						// Pi already catches a failing listener and reports it without letting it reach
+						// the emit. The emit itself throws once pi's runtime is invalidated, as when
+						// Archon shares one loaded extension between a Run's nodes and disposes an
+						// earlier node's session; pi has then dropped that runtime's listeners too, so
+						// the announcement is lost and the request goes out as usual.
 					}
 				}
 
