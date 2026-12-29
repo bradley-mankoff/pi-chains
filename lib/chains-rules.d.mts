@@ -1,3 +1,5 @@
+import type { JsonObject } from "./files.mjs";
+
 /** The Chains file's reserved top-level key: move thresholds by account, never a role. */
 export declare const ACCOUNTS_KEY: string;
 
@@ -50,26 +52,11 @@ export declare const FALLBACK_MOVE_AT: number;
 /** One account's default move-at percent, from the APIs and base URLs its models are known by. */
 export declare function defaultMoveAtPercent(apis: Iterable<string>, baseUrls: Iterable<string>): number;
 
-/** One JSON value: the files hold only JSON. */
-export type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
-
-/** One JSON object from a file: field values are JSON, never functions. */
-export type JsonObject = { [key: string]: JsonValue };
-
-/** Whether a value is a plain JSON object. */
-export declare function isObject(value: unknown): value is JsonObject;
-
 /** Whether a value is a move-at percent: a number from 1 to 100. */
 export declare function isPercent(value: unknown): value is number;
 
 /** Assign one own data property, even for a key named "__proto__". */
 export declare function setOwn<T>(object: Record<string, T>, key: string, value: T): void;
-
-/** What a caught value reports: an Error's message, else the value written out. */
-export declare function errorMessage(error: unknown): string;
-
-/** Read one JSON file as an object, or the reason it is not one. A missing file is an empty object. */
-export declare function readJsonObject(path: string): { file: JsonObject } | { problem: string };
 
 /** The folder a Chains file lives in, after resolving links. */
 export declare function chainsFileDir(path: string): string;
