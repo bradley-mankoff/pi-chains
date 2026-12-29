@@ -215,10 +215,11 @@
  * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
  * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such a
  * hand-picked model records its reading exactly as a routed answer does — Claude or Codex
- * headers, or the OpenCode Go usage check — into the same per-account readings, so it shows its percent after it answers and its five-hour
- * reading feeds the planned marks below. A model pi-chains cannot map to an account, no
- * model, and a Chain with no account that may take the next request clear the status rather
- * than leave a stale account showing. The planned move reads the account's five-hour reading,
+ * headers, or the OpenCode Go usage check — into the same per-account readings, so it shows its
+ * percent after it answers and its five-hour reading feeds the planned marks below. A model
+ * pi-chains cannot map to an account, no model, and a Chain with no account that may take the
+ * next request clear the status rather than leave a stale account showing. The planned move
+ * reads the account's five-hour reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
  * Publishing the status adds no provider request of its own. The numbers are the ones an
  * answer already carried (OpenCode Go's are the usage check this extension already makes).
