@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { BeforeModelChangeMode } from "./fixtures/before-model-change.ts";
+import type { ServingListenerMode } from "./fixtures/serving-recorder.ts";
 
 const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
@@ -26,6 +27,7 @@ const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 const directRequestExtension = join(root, "tests", "fixtures", "direct-request.ts");
 const registrationConflictExtension = join(root, "tests", "fixtures", "registration-conflict.ts");
 const beforeModelChangeExtension = join(root, "tests", "fixtures", "before-model-change.ts");
+const servingExtension = join(root, "tests", "fixtures", "serving-recorder.ts");
 const loopingExtension = join(root, "tests", "fixtures", "looping.ts");
 
 /** The preload every test pi carries so it stops itself when its test run ends, even stuck in a loop (pi-chains-okq.26.1). */
@@ -286,6 +288,8 @@ type Options = {
 	cachedCompaction?: boolean;
 	/** Load the stand-in before-model-change listener in this mode: record the event, start a compaction that never ends until stopped, reject its answer, answer in the wrong shape, or never answer at all. */
 	beforeModelChange?: BeforeModelChangeMode;
+	/** Load the stand-in pi-chains:serving listener in this mode: record each announcement, or record it and fail. */
+	serving?: ServingListenerMode;
 	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
 	notice?: boolean;
 	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
@@ -426,6 +430,41 @@ const readBeforeModelChangeLog = (workspace: Workspace): Array<BeforeModelChange
 /** The planned-move events the stand-in listener heard in the workspace, oldest first. */
 const eventsHeardIn = (workspace: Workspace): Array<BeforeModelChangeRecord> =>
 	readBeforeModelChangeLog(workspace).filter((line) => line.kind === "event");
+
+/** One line the stand-in serving listener recorded: a pi-chains:serving announcement's fields, and how many requests the fixture provider had logged when it arrived. */
+type ServingRecord = {
+	kind: string;
+	sessionId?: string;
+	role?: string;
+	login?: string;
+	model?: string;
+	thinking?: string;
+	requestsLogged?: number;
+};
+
+/** The file the stand-in serving listener appends its lines to. */
+const servingLogIn = (workspace: Workspace): string => join(workspace.dir, "serving.jsonl");
+
+/** The pi-chains:serving announcements the stand-in listener heard in the workspace, oldest first. */
+const servingEventsIn = (workspace: Workspace): Array<ServingRecord> =>
+	readJsonLines<ServingRecord>(servingLogIn(workspace)).filter((line) => line.kind === "event");
+
+/** The session id the session file names, as pi wrote it at the head of the branch. */
+const sessionIdOfRun = (run: PiOutput): string => {
+	const sessionId = run.session.find((entry) => entry.type === "session")?.id;
+	assert.ok(sessionId, "the session file names no session id");
+
+	return sessionId;
+};
+
+/** The five fields one pi-chains:serving announcement carries: the session, role, login, model (with no provider in front of it) and thinking level. */
+const servingPayloadOf = (record: ServingRecord) => ({
+	sessionId: record.sessionId,
+	role: record.role,
+	login: record.login,
+	model: record.model,
+	thinking: record.thinking,
+});
 
 /** Write the shared file's marks and turn count in the shape the extension reads, as an earlier session left it. */
 const markFile = (setup: MarkSetup): SharedMarks[string] =>
@@ -622,6 +661,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		extensions.push("-e", beforeModelChangeExtension);
 	}
 
+	if (options.serving) {
+		extensions.push("-e", servingExtension);
+	}
+
 	if (options.loopReadyFile) {
 		extensions.push("-e", loopingExtension);
 	}
@@ -727,6 +770,14 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (options.beforeModelChange === "hang") {env.CHAINS_TEST_SUMMARY_HANG = "1";}
 	else {delete env.CHAINS_TEST_SUMMARY_HANG;}
+
+	if (options.serving) {
+		env.CHAINS_TEST_SERVING_MODE = options.serving;
+		env.CHAINS_TEST_SERVING_LOG = servingLogIn(workspace);
+	} else {
+		delete env.CHAINS_TEST_SERVING_MODE;
+		delete env.CHAINS_TEST_SERVING_LOG;
+	}
 
 	return { commandArgs: ["-ns", ...extensions, ...args], cwd: options.cwd ?? workspace.dir, env, requestLog, agentDir, sessionsBefore };
 };
@@ -8720,6 +8771,322 @@ test("switching to a model pi-chains cannot map to an account clears the chains-
 			["\u001b[90mclaude-bridge 5h usage unknown\u001b[0m", null],
 		);
 		assert.deepEqual(run.requests, []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces a print-mode session's first request before its answer, with sessionId, role, login, model and thinking", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { serving: "record" });
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		const events = servingEventsIn(workspace);
+		assert.equal(events.length, 1, JSON.stringify(events));
+		// The announcement carries exactly five fields: beside the fixture's own kind and its
+		// request count, the record holds no field past sessionId, role, login, model and
+		// thinking, and the model names no provider in front of it.
+		assert.deepEqual(Object.keys(events[0]).sort(), ["kind", "login", "model", "requestsLogged", "role", "sessionId", "thinking"]);
+		assert.deepEqual(servingPayloadOf(events[0]), {
+			sessionId: sessionIdOfRun(run),
+			role: "work",
+			login: "codex-a",
+			model: "terra",
+			thinking: "high",
+		});
+		// Heard before the answer ended: when the announcement arrived, the provider had logged
+		// no request yet, so this seat's own request had not reached it. An announcement sent
+		// only at the answer's end would have counted that request.
+		assert.equal(events[0].requestsLogged, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces each seat as one turn falls through several seats, in order, before each seat's answer", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "max" },
+				{ model: "codex-b/sol", thinking: "low" },
+			],
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+			[`${MUSE_LOGIN}/muse-ember-1.1`]: museQuotaRefusal(),
+		},
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { serving: "record" });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			[MUSE_LOGIN, "muse-ember-1.1", "max"],
+			["codex-b", "sol", "low"],
+		]);
+		const events = servingEventsIn(workspace);
+		const sessionId = sessionIdOfRun(run);
+		// One announcement per seat, in the order the requests went out, each carrying that
+		// seat's login, model and thinking level.
+		assert.deepEqual(events.map(servingPayloadOf), [
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+			{ sessionId, role: "work", login: MUSE_LOGIN, model: "muse-ember-1.1", thinking: "max" },
+			{ sessionId, role: "work", login: "codex-b", model: "sol", thinking: "low" },
+		]);
+		// Each arrived as its request went out: when the first announcement arrived the provider
+		// had logged no request, when the second it had logged only the first seat's, and when
+		// the third only the first two seats'. An announcement sent only after a seat's answer
+		// had ended, answered or failed, would have counted that seat's request too.
+		assert.deepEqual(events.map((event) => event.requestsLogged), [0, 1, 2]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces a later climb back to a higher seat", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: `${MUSE_LOGIN}/muse-ember-1.1`, thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		// The top entry's first request is refused for quota, so the first message falls to the
+		// earlier login and that refusal marks the top login used up. At the next message the
+		// provider removes that mark, as another session or the reset would while idle.
+		failures: { [`${MUSE_LOGIN}/muse-ember-1.1`]: { message: museQuotaRefusal(), times: 1 } },
+		settings: { retry: { enabled: false } },
+		inputClearsAccount: MUSE_LOGIN,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say hello again"], { serving: "record" });
+		assertReached(run, [
+			[MUSE_LOGIN, "muse-ember-1.1", "high"],
+			["codex-b", "sol", "max"],
+			[MUSE_LOGIN, "muse-ember-1.1", "high"],
+		]);
+		const events = servingEventsIn(workspace);
+		const sessionId = sessionIdOfRun(run);
+		// The fall's two seats, then the climb back to the higher seat on the next message.
+		assert.deepEqual(events.map(servingPayloadOf), [
+			{ sessionId, role: "work", login: MUSE_LOGIN, model: "muse-ember-1.1", thinking: "high" },
+			{ sessionId, role: "work", login: "codex-b", model: "sol", thinking: "max" },
+			{ sessionId, role: "work", login: MUSE_LOGIN, model: "muse-ember-1.1", thinking: "high" },
+		]);
+		// Each announcement arrived as its request went out: the provider's logged-request
+		// count at each one trails the requests by that seat's own, including the climb's,
+		// whose request had not reached the provider when it was announced.
+		assert.deepEqual(events.map((event) => event.requestsLogged), [0, 1, 2]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving keeps the last seat tried as the last announcement when every seat fails", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+			"codex-b/sol": limitFor("codex-b").message,
+		},
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { serving: "record", expectFailure: true });
+		assert.notEqual(run.status, 0);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+		const sessionId = sessionIdOfRun(run);
+		const events = servingEventsIn(workspace);
+		assert.deepEqual(events.map(servingPayloadOf), [
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+			{ sessionId, role: "work", login: "codex-b", model: "sol", thinking: "max" },
+		]);
+		// Each announcement arrived as its request went out, before the provider had logged
+		// that seat's failed request.
+		assert.deepEqual(events.map((event) => event.requestsLogged), [0, 1]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces nothing for a retry or a second message on the same seat", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		failures: { "codex-a/terra": { message: "provider overloaded: the server is busy", times: 1 } },
+		settings: { retry: { enabled: true, maxRetries: 1, baseDelayMs: 100 } },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"], { serving: "record" });
+		// The second request is pi's retry of the first, on the same seat; the third is the
+		// second message, also on that seat.
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		const sessionId = sessionIdOfRun(run);
+		assert.deepEqual(servingEventsIn(workspace).map(servingPayloadOf), [
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces again on a resumed session's first request, on the same seat", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+	});
+
+	try {
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { serving: "record" });
+		assertReached(first, [["codex-a", "terra", "high"]]);
+		const second = runPiIn(workspace, ["-p", "--session", firstSessionFile(workspace), "--model", "chain/work", "say hello again"], { serving: "record" });
+		assertReached(second, [["codex-a", "terra", "high"]]);
+		const sessionId = sessionIdOfRun(first);
+		// The resumed session's first request announces the seat again, though it is the seat
+		// the session's earlier run last used.
+		assert.deepEqual(servingEventsIn(workspace).map(servingPayloadOf), [
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+		]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces nothing for a hand-picked model", () => {
+	const workspace = makeWorkspace();
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "anthropic/opus", "say hello"], { serving: "record" });
+		assert.deepEqual(
+			run.requests.map((request) => [request.provider, request.model]),
+			[["anthropic", "opus"]],
+		);
+		assert.deepEqual(servingEventsIn(workspace), []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces nothing for a pane opened or switched with no message sent", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		pickModel: "anthropic/opus",
+	});
+
+	try {
+		// The pane opens on the Chain role, which predicts the seat its next request would go
+		// to, then switches away to a hand-picked model and back to the role, predicting that
+		// seat again. No message goes out on the role at any point, so no predicted seat is
+		// ever announced.
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "/pickmodel", answeredBy: "picked anthropic/opus" },
+				{ prompt: "/pickmodel chain/work", answeredBy: "picked chain/work" },
+			],
+			{ serving: "record", tuiSettleMs: 300 },
+		);
+
+		assert.deepEqual(run.requests, []);
+		assert.deepEqual(servingEventsIn(workspace), []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces nothing for a direct request another extension makes for a role the session is not on", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		directModel: "chain/work",
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "anthropic/opus"], "/direct", "direct answered by codex-a/terra", { serving: "record", tuiSettleMs: 300 });
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.deepEqual(servingEventsIn(workspace), []);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving announces again when a session returns from a hand-picked model to a Chain role, on the same seat", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		pickModel: "anthropic/opus",
+	});
+
+	try {
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "say hello", answeredBy: "answered by terra" },
+				{ prompt: "/pickmodel", answeredBy: "picked anthropic/opus" },
+				{ prompt: "say hello", answeredBy: "answered by opus" },
+				{ prompt: "/pickmodel chain/work", answeredBy: "picked chain/work" },
+				{ prompt: "say hello again", answeredBy: "answered by terra" },
+			],
+			{ serving: "record", tuiSettleMs: 300 },
+		);
+
+		assert.deepEqual(
+			run.requests.map((request) => [request.provider, request.model]),
+			[
+				["codex-a", "terra"],
+				["anthropic", "opus"],
+				["codex-a", "terra"],
+			],
+		);
+		const events = servingEventsIn(workspace);
+		const sessionId = sessionIdOfRun(run);
+		// The hand-picked model's request announced nothing, and the return to the role
+		// announced the same seat again, because selecting the hand-picked model cleared the
+		// seat the serving-seat record held and the role's prediction took its place.
+		assert.deepEqual(events.map(servingPayloadOf), [
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+			{ sessionId, role: "work", login: "codex-a", model: "terra", thinking: "high" },
+		]);
+		// Each announcement arrived as its request went out: the first before the provider had
+		// logged any request, the return's after it had logged the first terra request and the
+		// hand-picked opus request but before it had logged the return's own terra request.
+		assert.deepEqual(events.map((event) => event.requestsLogged), [0, 2]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi-chains:serving still gets its answer when the listener throws", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { serving: "throw" });
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.match(run.stdout, /answered by terra/);
+		// The listener heard the announcement, recorded it, and then failed; the request went
+		// out and answered as usual anyway.
+		assert.equal(servingEventsIn(workspace).length, 1, JSON.stringify(servingEventsIn(workspace)));
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
