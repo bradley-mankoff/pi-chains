@@ -249,6 +249,27 @@
  * model it clears the status, and only a TUI session publishes it, as the usage status does.
  * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
  *
+ * Beside the footer texts, pi-chains announces the serving seat on pi's event bus, on the
+ * channel pi-chains:serving, at the moment the router sends a request to a seat and before
+ * the answer arrives, so another extension can know which login is serving a session while
+ * its answer is still being written. The announcement carries exactly five fields, all
+ * text: sessionId (pi's id for the session), role (the Chain role as the Chains file writes
+ * it), login (the seat's provider name as the Chains file writes it, such as claude-bridge),
+ * model (the model's id with no provider in front of it) and thinking (the thinking level
+ * of the Chain entry in use), read from the same serving-seat record the footer texts are
+ * published from. It goes out when that record was empty or a prediction, or when the role,
+ * login, model or thinking level differs from the seat it held: a session's first request,
+ * the first after a reload or a session switch, a fall to another seat in the middle of a
+ * turn, a climb back up the Chain and a return from a hand-picked model or another role
+ * each announce once, and a turn that falls through several seats announces each one as its
+ * request goes out, the last seat tried staying announced when every seat fails. A retry or
+ * another request on the same seat announces nothing. The seat predicted for a pane that has
+ * not sent a message yet is never announced, and neither is a hand-picked model nor a direct
+ * request another extension makes for a role the session is not on. Terminal, print, JSON
+ * and RPC sessions all announce, though the footer texts are published only in a terminal.
+ * With no readable session id nothing is announced, and a listener that fails never stops
+ * or changes a request.
+ *
  * An account's
  * move threshold is the percent its own entry under the Chains file's reserved "accounts" key
  * names, when it names one ("accounts": { "codex-a": 98 } lets that account run to 98 percent). Otherwise
@@ -867,6 +888,9 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The channel on pi's event bus a planned move announces itself on, asking pi-cached-compaction whether to compact first. */
 const BEFORE_MODEL_CHANGE_CHANNEL = "cached-compaction:before-model-change";
+
+/** The channel on pi's event bus a routed request announces its serving seat on, for another extension that needs the login, model and thinking level a session's request goes to while its answer is still arriving. */
+const SERVING_CHANNEL = "pi-chains:serving";
 
 /**
  * How long a planned move waits for pi-cached-compaction's answer before it stops the compaction
@@ -2953,12 +2977,48 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// extension makes for a role the session is not on leaves the record and both texts
 			// untouched, so the footer keeps describing the pane's own model. Neither publishing
 			// function throws, so a status that cannot be published never stops the request.
+			// The same write announces the seat on pi's event bus, before the request goes out,
+			// when it differs from the record it replaces: that record was empty, was a prediction
+			// (session start, a reload and every model or role selection leave one, or nothing),
+			// or names another role, login, model or thinking level. A retry or a further request
+			// on the seat already recorded therefore announces nothing, and a return from a
+			// hand-picked model or another role announces again even on the same seat. With no
+			// readable session id nothing is announced, and a listener that fails never stops or
+			// changes the request.
 			const selected = selectedModelOf(ctx);
 
 			if (selected?.provider === "chain" && selected.id === role) {
-				const sessionKey = sessionKeyOf(ctx);
+				const sessionId = sessionIdOf(ctx);
+				const sessionKey = sessionId ?? "";
+				const previousServing = servingSeats.get(sessionKey);
+				const servingSeat: ServingSeat = { role, login: account, model: entry.model, thinking: entry.thinking, predicted: false };
 
-				servingSeats.set(sessionKey, { role, login: account, model: entry.model, thinking: entry.thinking, predicted: false });
+				servingSeats.set(sessionKey, servingSeat);
+
+				if (
+					sessionId &&
+					(previousServing === undefined ||
+						previousServing.predicted ||
+						previousServing.role !== servingSeat.role ||
+						previousServing.login !== servingSeat.login ||
+						previousServing.model !== servingSeat.model ||
+						previousServing.thinking !== servingSeat.thinking)
+				) {
+					try {
+						live.pi.events.emit(SERVING_CHANNEL, {
+							sessionId,
+							role: servingSeat.role,
+							login: servingSeat.login,
+							model: servingSeat.model,
+							thinking: servingSeat.thinking,
+						});
+					} catch {
+						// Pi's event bus already catches a failing listener and reports it without
+						// letting it reach the emit; this guard keeps any failure of the emit
+						// itself from stopping the request, which goes out either way.
+					}
+				}
+
 				publishModelStatus(ctx);
 				registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, capturedOf(ctx)));
 				publishUsageStatus(sessionKey);
