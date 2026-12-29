@@ -1,7 +1,8 @@
 /**
  * A person picking a model or a thinking level by hand, as a test stands in for it: a
- * `/pickmodel` command that sets the session's model to the one CHAINS_TEST_PICK_MODEL names
- * ("provider/model"), as the /model command and model cycling do, and a `/pickthinking`
+ * `/pickmodel` command that sets the session's model to the one it is given as its argument
+ * ("provider/model"), or to the one CHAINS_TEST_PICK_MODEL names when given none, as the
+ * /model command and model cycling do, and a `/pickthinking`
  * command that sets the session's thinking level to the one CHAINS_TEST_PICK_THINKING names,
  * as the /think command and level cycling do; each then says so in a notice the TUI driver
  * can wait for. pi shows the switch this extension makes as model_select, and the level
@@ -19,8 +20,8 @@ const isThinkingLevel = (value: string): value is ThinkingLevel => THINKING_LEVE
 export default function modelSwitch(pi: ExtensionAPI): void {
 	pi.registerCommand("pickmodel", {
 		description: "Set the session's model to CHAINS_TEST_PICK_MODEL, as picking a model by hand does",
-		handler: async (_args, ctx) => {
-			const spec = process.env.CHAINS_TEST_PICK_MODEL ?? "";
+		handler: async (args, ctx) => {
+			const spec = args.trim() || (process.env.CHAINS_TEST_PICK_MODEL ?? "");
 			const slash = spec.indexOf("/");
 			const model = slash > 0 ? ctx.modelRegistry.find(spec.slice(0, slash), spec.slice(slash + 1)) : undefined;
 
