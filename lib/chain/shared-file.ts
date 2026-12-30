@@ -25,7 +25,10 @@
  * carries whether that time was given or guessed ("resetSource") and why the login was
  * refused ("reason": window, credits or spending_cap), when the refusal described them;
  * a mark without them reads as a given time, and an older pi-chains ignores them. An
- * expired mark is ignored.
+ * expired mark no longer holds its login back, but it stays in the file until a request
+ * answers on that login, so a planned mark — the refusal's own windows, an earlier
+ * answer's, or usage-bar's file, whenever written — cannot hold the login back past the
+ * time the refusal gave (pi-chains-okq.28.5).
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
@@ -225,7 +228,10 @@ const writeSharedFile = (file: SharedFile): void => {
 
 /**
  * Mark one account used up until one refusal description's reset time, keeping the other
- * accounts and fields and dropping expired marks. The request that ran out was a try, so
+ * accounts and fields and dropping only marks it cannot read. An expired mark stays in
+ * the file until a request answers on its login, whether or not a planned mark stands
+ * for it at this moment, so that login is still tried at the time its refusal gave even
+ * when a full reading arrives afterwards. The request that ran out was a try, so
  * the mark's triedAt is now and the next retry waits RETRY_AFTER. Whether the time was
  * given or guessed and why the login was refused ride on the mark when the description
  * carries them, so another pane words the held-back login the same way; an older
@@ -239,7 +245,7 @@ export const markUsedUp = (account: string, refusal: { resetsAt: number; resetSo
 	for (const [key, value] of Object.entries(accounts)) {
 		const mark = readMark(value);
 
-		if (mark === undefined || mark.resetsAt <= now) {delete accounts[key];}
+		if (mark === undefined) {delete accounts[key];}
 	}
 
 	const stored: StoredMark = {

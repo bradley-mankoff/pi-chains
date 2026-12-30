@@ -72,10 +72,14 @@
  * else the reset of a window it reports as full, else a time in the error text — and only
  * a refusal naming no time takes the twenty-minute guess, which every line about that
  * login then calls a guess. The refusal event's own login and model, never the last routed
- * seat, say which login it belongs to and which session's settle may use it. An expired
- * mark is ignored. On pi's normal Codex connection no HTTP response is reported at all:
- * beside a successful answer, a codex.rate_limits stream event carries the same windows,
- * and they are read through recordProviderResponse exactly as an HTTP answer's headers are
+ * seat, say which login it belongs to and which session's settle may use it. Once that
+ * time has passed the login is tried again, even when the same refusal or a later reading
+ * also left a planned mark whose window resets later: while the used-up mark still stands
+ * in the file, the planned mark does not hold the login back, and the answer that clears
+ * the used-up mark lets the planned move apply as before (pi-chains-okq.28.5). On pi's
+ * normal Codex connection no HTTP response is reported at all: beside a successful
+ * answer, a codex.rate_limits stream event carries the same windows, and they are read
+ * through recordProviderResponse exactly as an HTTP answer's headers are
  * (lib/chain/readings.ts), so the footer shows a Codex login's usage and a nearly spent
  * five-hour window moves the next message early, with no usage-bar file.
  * When no entry is left, the request fails with a message naming each account and its reset
@@ -156,7 +160,9 @@
  * (a continuation after a tool result, a retry, or a direct request) stays on the seat that
  * answered last even when that account carries a planned mark. The turn finishes on the account
  * that answered last. An account with nowhere else to go keeps working. A planned mark gets no
- * retry probe, and a used-up mark on the same account takes precedence over it.
+ * retry probe, and a used-up mark on the same account takes precedence over it while it
+ * stands in the file — a live mark for its retry probe, and a mark whose time has passed
+ * until a request answers on that account and clears it.
  *
  * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), pi-chains
  * asks pi-cached-compaction alone whether the conversation is compacted before the move, while
@@ -931,9 +937,9 @@ const isUnavailableDue = (unavailable: UnavailableMarks, entries: Chain, at: Sea
 	return mark !== undefined && isTriedLongAgo(mark.triedAt, now);
 };
 
-/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
+/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark still stands for it in the file — a live mark, so its retry probe is not held back, or a mark whose time has passed, so the login gets its try at the time its refusal gave and the planned mark that outlasts that time does not hold it back. The answer clears the mark, and the planned mark then applies as before (pi-chains-okq.28.5). This is the one place that rule lives. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
-	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
+	isPlanned(planned, account, now) && marks[account] === undefined;
 
 /**
  * Whether an account may take a request without leaning on a planned mark: it has usage and carries no
@@ -1511,9 +1517,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 			// An account with a live planned mark is skipped while any other seat or entry can take the
 			// request, by staying on a new message, by falling and by climbing back alike; a used-up
-			// mark on the same account takes precedence, so its retry probe is not held back by the
-			// planned one. When nothing else can take the request the planned account is used below,
-			// rather than failing. Staying inside a running turn is the one exception, below.
+			// mark still standing on the same account takes precedence, so neither its retry probe
+			// nor the try its time has come due is held back by the planned one. When nothing else
+			// can take the request the planned account is used below, rather than failing. Staying
+			// inside a running turn is the one exception, below.
 			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 
 			// The seat a planned move would continue this person's message on, when the seat that answered
@@ -1882,7 +1889,7 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 		return heldBackWording(limitKey, mark, "about");
 	}
 
-	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
+	if (isPlannedBlocked(planned, marks, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
 	return `${account} is unavailable`;
 };
@@ -2903,12 +2910,13 @@ type PlannedMove = {
 type PendingPlannedMoves = Map<string, PlannedMove>;
 
 /**
- * The planned move this session owes on the person's next message, when the seat that answered
- * last carries a live planned mark (and no used-up mark, which takes precedence) and another
- * seat or entry may take the request. The last successful answer on the branch names that seat,
- * so a session idle on the account when another session's reading set the mark is found the same
- * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
- * else to go.
+ * The planned move this session owes on the person's next message, when the seat that
+ * answered last is held back by a live planned mark (a used-up mark still standing
+ * takes precedence, as isPlannedBlocked says) and another seat or entry may take the
+ * request. The last successful answer on the branch names that seat, so a session idle
+ * on the account when another session's reading set the mark is found the same way as
+ * one whose own last turn set it. Undefined when the session has no such seat, or
+ * nowhere else to go.
  */
 const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMove, "compacted"> | undefined => {
 	const model = ctx.model;
@@ -2936,13 +2944,11 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	const file = readAccountsFile(ctx.mode);
 	const planned = plannedMarksOf(file);
 	const account = limitAt(ctx.modelRegistry, entries, seat);
-	const mark = planned[account];
-
-	if (!mark || mark.resetsAt <= now) {return undefined;}
-
 	const marks = marksOf(file);
 
-	if (isUsedUp(marks, account, now)) {return undefined;}
+	if (!isPlannedBlocked(planned, marks, account, now)) {return undefined;}
+
+	const mark = planned[account];
 
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
@@ -3238,15 +3244,21 @@ const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers
  * with no mark counts as due now and wins over a marked account's later reset time: at the
  * stop every account carried a mark, so a missing one means another pane answered on that
  * account and cleared it, and waiting for the remaining marks — or, when every mark was
- * cleared, for nothing at all — would leave the pane stopped while usage is back. A seat
- * marked unavailable is the exception: it never carried a used-up mark to be cleared, so
- * its missing mark says nothing about usage coming back, and it never counts as due now;
- * and a used-up reset time that has already passed contributes nothing from it either,
- * because usage being back does not unmark the seat — arming a timer for a past time
- * would fire at once, re-stop on the same mark, and fire again without end. An
- * unavailable mark carries no reset time and sets no timer of its own; a used-up mark
- * on another seat of the role still sets the timer at its reset time, as at the settle,
- * and so does a used-up mark with a reset time still ahead on the marked seat itself.
+ * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ * A seat the route cannot use is the exception: one marked unavailable, one outside
+ * its Token Harbor plan, or one whose model this folder does not have. Such a seat
+ * never counts as due now — for a marked seat its missing mark says nothing about usage
+ * coming back, and a seat outside the plan or without its model can take no request
+ * whatever its usage — and a used-up reset time that has already passed contributes
+ * nothing from it either, because that time coming does not make the seat usable:
+ * arming a timer for a past time would fire at once, re-stop on the same marks, and
+ * fire again without end. An expired mark now stays in the shared file until a request
+ * answers on its login (pi-chains-okq.28.5), so this guard is what keeps such a mark
+ * from arming that loop; a plan refusal does not clear it either, because it is not
+ * an answer. An unavailable mark carries no reset time and sets no timer of its own;
+ * a used-up mark on another seat of the role still sets the timer at its reset time,
+ * as at the settle, and so does a used-up mark with a reset time still ahead on such
+ * a seat itself.
  */
 const scheduleResumeTimer = (
 	pi: ExtensionAPI,
@@ -3272,13 +3284,13 @@ const scheduleResumeTimer = (
 		for (const [seat, seatAccount] of item.seats.entries()) {
 			const account = limitKeyOf(ctx.modelRegistry, seatAccount, item.model);
 			const at = { entry, seat };
-			const markedUnavailable = isUnavailableSeat(unavailable, entries, at);
+			const unusableSeat = isExcludedSeat(unavailable, entries, at) || !hasModel(ctx.modelRegistry, entries, at);
 			const markedReset = marks[account]?.resetsAt;
 			let resetsAt: number | undefined;
 
 			if (markedReset !== undefined) {
-				if (!(markedUnavailable && markedReset <= now)) {resetsAt = markedReset;}
-			} else if (missingMark === "due now" && !markedUnavailable) {
+				if (!(unusableSeat && markedReset <= now)) {resetsAt = markedReset;}
+			} else if (missingMark === "due now" && !unusableSeat) {
 				resetsAt = now;
 			}
 
@@ -3787,7 +3799,9 @@ export default function chains(pi: ExtensionAPI): void {
 	// nothing, so its login stays marked until a request answers on it.
 	pi.on("session_before_compact", (event, ctx) => onSessionBeforeCompact(event, ctx, holders));
 	pi.on("session_compact", (event, ctx) => onSessionCompact(event, ctx));
-	pi.on("session_compact_failed", (_event, ctx) => summarySeats.delete(sessionKeyOf(ctx)));
+	pi.on("session_compact_failed", (_event, ctx) => {
+		summarySeats.delete(sessionKeyOf(ctx));
+	});
 	pi.on("session_before_tree", (event, ctx) => onSessionBeforeTree(event, ctx, holders));
 	pi.on("session_tree", (event, ctx) => onSessionTree(event, ctx));
 	// A new turn drops every refusal this session still holds: one held at a turn's start

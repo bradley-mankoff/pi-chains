@@ -1269,6 +1269,13 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 	);
 };
 
+/** Let one used-up mark's reset time pass in the shared file, as it stands after its time has come and before any answer clears it, keeping the planned marks a test's earlier prompts wrote. */
+const expireMarkInSharedFile = (workspace: Workspace, account: string): void => {
+	writeAccounts(accountsPath(workspace), { [account]: { resetsAt: new Date(Date.now() - 60_000).toISOString(), triedAt: minutesAgo(25) } }, {
+		planned: readPlannedMarks(accountsPath(workspace)),
+	});
+};
+
 /** The Mac's unavailable marks in the shared file, as written: each login and model to when its seat was last tried. */
 const readUnavailableMarks = (path: string): Record<string, UnavailableMark> => {
 	if (!sharedFileIsFile(path)) {return {};}
@@ -3487,6 +3494,424 @@ test("on a login that reports no HTTP response, a workspace at its spending cap 
 	}
 });
 
+test("a credits refusal whose full five-hour window resets later is tried again at the guessed time, and leaves for the planned account once its answer clears the mark (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: windowResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+				// The refused login's answering try reports its five-hour window still past the move threshold.
+				codexRateLimitsEvent({ used_percent: 100, window_minutes: 300, reset_at: windowResetAt }, null),
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			// Still inside the twenty minutes: the second login answers.
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+				},
+			},
+			// The guessed time has passed, though the mark still stands in the file: the refused login is tried.
+			{ prompt: "say once more" },
+			// Its answer cleared the used-up mark, so the planned mark now holds it back as before.
+			{ prompt: "say goodbye" },
+		]);
+
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].rawReason, "workspace_owner_credits_depleted");
+		assert.equal(marks[0].resetSource, "guessed");
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		const plannedMoves = readRoutingLog(workspace).filter((line) => line.event === "planned_move");
+		assert.equal(plannedMoves.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(plannedMoves[0].from?.account, "codex-a");
+		assert.equal(plannedMoves[0].to?.account, "test");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a credits refusal over HTTP whose full five-hour window resets later is tried again at the guessed time (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = String(Math.floor((Date.now() + 2 * HOUR_MS) / 1000));
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		headers: {
+			"codex-a/terra": [
+				{
+					headers: {
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": "300",
+						"x-codex-primary-reset-at": windowResetAt,
+					},
+				},
+				{ headers: { "x-codex-primary-used-percent": "10", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": windowResetAt } },
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+				},
+			},
+			{ prompt: "say once more" },
+		]);
+
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].resetSource, "guessed");
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(Number(windowResetAt) * 1000).toISOString(), utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refusal that gives its own reset time is tried again at that time, though its full five-hour window resets later (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const givenResetAt = Math.floor((Date.now() + 20 * 60_000) / 1000);
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: givenResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "rate_limit_reached",
+					},
+				),
+			],
+		},
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].resetsAt, new Date(givenResetAt * 1000).toISOString());
+		assert.equal(marks[0].resetSource, "given");
+		assert.equal(marks[0].reason, "window");
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a credits refusal is tried again at the guessed time when usage-bar's file reports its five-hour window as full (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		// The refusal itself reports no window: usage-bar's file is the one that reports the login's five-hour window as full.
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: undefined },
+					{
+						"x-codex-primary-used-percent": undefined,
+						"x-codex-primary-window-minutes": undefined,
+						"x-codex-primary-reset-at": undefined,
+						"x-codex-secondary-used-percent": undefined,
+						"x-codex-secondary-window-minutes": undefined,
+						"x-codex-secondary-reset-at": undefined,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later usage-bar snapshot would bring it.
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => {
+					assert.ok(workspace.stateHome);
+					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
+						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
+					])));
+				},
+			},
+			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].resetSource, "guessed");
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: windowResetsAt, utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refused login whose time has come is still tried when another login is marked used up first (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+				// A third login that can answer, so the planned mark alone would send the last prompt there:
+				// only the refused login's mark surviving the second login's marking brings it back first.
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: windowResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					// The guessed time passes, then the second login is refused on its own and marked used up:
+					// that marking happens before the refused login is tried again.
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({
+						"codex-a/terra": { message: limit.message, times: 1 },
+						"test/beta": { message: limit.message, after: 2, times: 1 },
+					}));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.deepEqual(marks.map((line) => line.from?.account), ["codex-a", "test"], JSON.stringify(marks));
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		assert.ok(run.marks.test !== undefined, "the second login's mark was not left standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refused login whose time has come is still tried when another login is marked first and a full usage-bar reading arrives afterwards (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		// The refusal reports no window and usage-bar starts low, so no planned mark stands when its time passes.
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: undefined },
+					{
+						"x-codex-primary-used-percent": undefined,
+						"x-codex-primary-window-minutes": undefined,
+						"x-codex-primary-reset-at": undefined,
+						"x-codex-secondary-used-percent": undefined,
+						"x-codex-secondary-window-minutes": undefined,
+						"x-codex-secondary-reset-at": undefined,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
+		]),
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({
+						"codex-a/terra": { message: limit.message, times: 1 },
+						"test/beta": { message: limit.message, after: 2, times: 1 },
+					}));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{
+				prompt: "say hello",
+				after: () => {
+					// Only now does usage-bar report the refused login's five-hour window as full: its planned
+					// mark is written after the second login's marking, not before it.
+					assert.ok(workspace.stateHome);
+					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
+						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
+					])));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.deepEqual(marks.map((line) => line.from?.account), ["codex-a", "test"], JSON.stringify(marks));
+		assert.deepEqual(plannedBeforeRetry, {});
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: windowResetsAt, utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		assert.ok(run.marks.test !== undefined, "the second login's mark was not left standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a Token Harbor allowance reset_at already past takes the 20-minute guess (pi-chains-okq.28.1)", () => {
 	const before = Date.now();
 
@@ -5144,6 +5569,72 @@ test("a pane restarted after stopping with an unavailable seat and a used-up sea
 		assert.equal(timerSets[1].resetsAt, resetB);
 		assert.equal(fired.length, 1, JSON.stringify(lines));
 		assert.equal(fired[0].to?.account, "codex-b");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an expired mark on a seat outside its Token Harbor plan sets no resume timer for a past time, so a stopped pane does not resume without end (pi-chains-okq.28.5)", async () => {
+	const expiredAt = new Date(Date.now() - 60_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { tokenharbor: expiredAt },
+		failures: {
+			"tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL,
+			"codex-b/terra": limitFor("codex-b").message,
+		},
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }, { waitMs: 2000 }]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["codex-b", "terra", "max"],
+		]);
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.deepEqual(timerSets.map((line) => line.to?.account), ["codex-b", "codex-b"], JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		assert.equal(run.marks.tokenharbor?.resetsAt, expiredAt);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an expired mark on a seat whose model this folder does not have sets no resume timer for a past time, so a stopped pane does not resume without end (pi-chains-okq.28.5)", async () => {
+	const expiredAt = new Date(Date.now() - 60_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/not-in-this-folder", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": expiredAt },
+		failures: { "codex-b/terra": limitFor("codex-b").message },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }, { waitMs: 2000 }]);
+
+		assertReached(run, [["codex-b", "terra", "max"]]);
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.deepEqual(timerSets.map((line) => line.to?.account), ["codex-b", "codex-b"], JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		assert.equal(run.marks["codex-a"]?.resetsAt, expiredAt);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
