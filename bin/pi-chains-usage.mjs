@@ -1,0 +1,297 @@
+#!/usr/bin/env node
+/**
+ * pi-chains-usage: how much of each login is used, in plain words or as one JSON document.
+ *
+ *   pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]
+ *
+ * With no login named it answers for every login the reader finds — today Claude and
+ * OpenCode Go. A name may be a login's reader id, its provider, or any pi login name
+ * sharing it (`claude`, `anthropic` and `claude-bridge` all ask for Claude). The
+ * command waits for any check it starts unless `--no-wait` is given: then it prints
+ * the saved numbers at once and leaves the check to a detached copy of itself
+ * (`--check-only`, an internal spelling the detached copy runs under), because the
+ * process printing the saved answer is about to exit and would take an in-process
+ * check with it. `--refresh` asks for a check now even when the saved numbers are
+ * less than a minute old; a provider that answered "too many requests" is still
+ * left alone until the time it named, however it is asked. `--agent-dir` names the
+ * pi folder(s) holding logins and models files, repeatable; the default is pi's
+ * agent folder (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`), as the
+ * extension reads it.
+ *
+ * Plain output names each login, its windows with percent used and reset time, and
+ * when the numbers were checked; a failed or signed-out last check says so plainly
+ * beside the last good numbers it kept. `--json` prints the pi-chains-usage/1
+ * document instead (see README.md for every field). A check that fails is data in
+ * the answer, not a failure of the command: the command exits 0 whenever it could
+ * answer, and refuses only a name no login answers to or a login file that is not
+ * valid JSON.
+ *
+ * The saved numbers live in `${XDG_STATE_HOME:-~/.local/state}/pi-chains/usage.json`,
+ * readable only by the person and holding no key or token. Credentials are read at
+ * check time from pi's login file and Claude Code's Keychain item, and are never
+ * printed or saved.
+ */
+import { spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { readJsonObject } from "../lib/files.mjs";
+import { findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
+
+const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]`;
+
+/** The title each provider's login carries in plain words, by provider id. */
+const TITLES = { claude: "Claude", "opencode-go": "OpenCode Go" };
+
+/** The plain-words label of each window id, for ids the reader's providers report. */
+const WINDOW_LABELS = {
+	five_hour: "five-hour",
+	weekly: "weekly",
+	monthly: "monthly",
+	seven_day_opus: "weekly opus",
+	seven_day_sonnet: "weekly sonnet",
+};
+
+/**
+ * Parse the command line: the flags above, `--agent-dir` repeatable, and the login
+ * names asked for. Returns the print problem when a flag is not one of them.
+ */
+const parseArgs = (argv) => {
+	const parsed = { json: false, wait: true, refresh: false, checkOnly: false, agentDirs: [], logins: [] };
+
+	for (let index = 0; index < argv.length; index += 1) {
+		const arg = argv[index];
+
+		if (arg === "--json") {
+			parsed.json = true;
+		} else if (arg === "--no-wait") {
+			parsed.wait = false;
+		} else if (arg === "--refresh") {
+			parsed.refresh = true;
+		} else if (arg === "--check-only") {
+			parsed.checkOnly = true;
+		} else if (arg === "--help" || arg === "-h") {
+			parsed.help = true;
+		} else if (arg === "--agent-dir") {
+			const dir = argv[index + 1];
+
+			if (dir === undefined) {
+				return { problem: "--agent-dir needs a folder" };
+			}
+
+			parsed.agentDirs.push(dir);
+			index += 1;
+		} else if (arg.startsWith("--agent-dir=")) {
+			const dir = arg.slice("--agent-dir=".length);
+
+			if (dir.length === 0) {
+				return { problem: "--agent-dir needs a folder" };
+			}
+
+			parsed.agentDirs.push(dir);
+		} else if (arg.startsWith("-")) {
+			return { problem: `unknown option ${arg}` };
+		} else {
+			parsed.logins.push(arg);
+		}
+	}
+
+	return parsed;
+};
+
+/** The time a run is made at: the pinned test clock when one is set, else the real one. */
+const nowOf = () => {
+	const pinned = Number(process.env.PI_CHAINS_USAGE_TEST_NOW_MS);
+
+	return Number.isFinite(pinned) && pinned > 0 ? pinned : Date.now();
+};
+
+/** Leave a requested check to a detached copy of this command, which waits for it and saves its numbers. */
+const spawnBackgroundCheck = (parsed) => {
+	const args = [import.meta.filename, "--check-only"];
+
+	if (parsed.refresh) {
+		args.push("--refresh");
+	}
+
+	for (const dir of parsed.agentDirs) {
+		args.push("--agent-dir", dir);
+	}
+
+	args.push(...parsed.logins);
+
+	spawn(process.execPath, args, { detached: true, stdio: "ignore", env: process.env }).unref();
+};
+
+/** A two-digit field of a clock time. */
+const padTwo = (value) => String(value).padStart(2, "0");
+
+/** The weekday names a time more than a day away shows, by the day's number, as the footer names them. */
+const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** The month names a time more than a week away shows before its time, by the month's number. */
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** One day, for how far away a shown time is. */
+const DAY_MS = 24 * 3_600_000;
+
+/** One week: further than this, a weekday alone no longer says which week, so the date shows. */
+const WEEK_MS = 7 * DAY_MS;
+
+/**
+ * A time as plain words, against the run's own time: HH:MM within a day, its weekday and
+ * time further away (the footer's rule for a reset), and day, month and time further than
+ * a week away, where a weekday alone would be ambiguous -- a monthly reset, or numbers
+ * kept for days after a long sign-out, must not read as tonight's.
+ */
+const labelOf = (ms, nowMs) => {
+	const date = new Date(ms);
+	const time = `${padTwo(date.getHours())}:${padTwo(date.getMinutes())}`;
+	const distance = Math.abs(ms - nowMs);
+
+	if (distance > WEEK_MS) {
+		return `${date.getDate()} ${MONTH_NAMES[date.getMonth()]} ${time}`;
+	}
+
+	return distance > DAY_MS ? `${WEEKDAY_NAMES[date.getDay()]} ${time}` : time;
+};
+
+/** A percent as plain words: whole when the provider gave a whole one, one decimal otherwise. */
+const percentText = (percent) => `${Number(percent.toFixed(1))}%`;
+
+/** One window in plain words: its label, how much is used and when it resets (or that the provider gave no reset). */
+const windowLineOf = (window, nowMs) =>
+	`  ${WINDOW_LABELS[window.id] ?? window.id.replaceAll("_", " ")}: ${percentText(window.percentUsed)} used · ${
+		window.resetsAt === null ? "resets not given" : `resets ${labelOf(Date.parse(window.resetsAt), nowMs)}`
+	}`;
+
+/** The plain-words word for a check's state where a sentence needs it. */
+const stateWordOf = (state) => (state === "signed-out" ? "signed out" : state);
+
+/**
+ * One login in plain words: its title, the pi logins sharing it and any plan or
+ * account name, its windows (or its balance, for a login paid down), and the state
+ * of its last check beside the time its numbers were checked.
+ */
+const loginLinesOf = (login, nowMs) => {
+	const title = TITLES[login.provider] ?? login.provider;
+
+	const header = `${title}${login.piLogins.length > 0 ? ` (${login.piLogins.join(", ")})` : ""}${
+		login.plan === null ? "" : ` · plan ${login.plan}`
+	}${login.accountName === null ? "" : ` · account ${login.accountName}`}`;
+
+	const lines = [header];
+	const stateWord = stateWordOf(login.check.state);
+
+	for (const window of login.windows) {
+		lines.push(windowLineOf(window, nowMs));
+	}
+
+	if (login.balance !== null) {
+		const remaining = login.balance.remaining;
+
+		lines.push(`  balance: ${typeof remaining === "number" || typeof remaining === "string" ? remaining : JSON.stringify(login.balance)}`);
+	}
+
+	if (login.windows.length === 0 && login.balance === null) {
+		lines.push("  no usage numbers yet");
+	}
+
+	const numbersAt = login.windows[0]?.checkedAt;
+
+	if (login.check.state === "good") {
+		if (numbersAt !== undefined) {
+			lines.push(`  checked ${labelOf(Date.parse(numbersAt), nowMs)}`);
+		}
+	} else if (numbersAt !== undefined) {
+		lines.push(
+			`  showing numbers checked ${labelOf(Date.parse(numbersAt), nowMs)}; last check ${stateWord}${login.check.checkedAt === undefined ? "" : ` ${labelOf(Date.parse(login.check.checkedAt), nowMs)}`}${
+				login.check.reason === undefined ? "" : ` — ${login.check.reason}`
+			}`,
+		);
+	} else {
+		lines.push(`  ${stateWord}${login.check.reason === undefined ? "" : ` — ${login.check.reason}`}`);
+	}
+
+	return lines;
+};
+
+/** The whole plain answer: one block per login, a blank line between them, times labelled against the run's own time. */
+const plainTextOf = (document) => {
+	const nowMs = Date.parse(document.checkedAt);
+
+	return document.logins.length === 0 ? "no logins found\n" : `${document.logins.map((login) => loginLinesOf(login, nowMs).join("\n")).join("\n\n")}\n`;
+};
+
+const main = async () => {
+	const parsed = parseArgs(process.argv.slice(2));
+
+	if ("problem" in parsed) {
+		process.stderr.write(`pi-chains-usage: ${parsed.problem}\n${USAGE}\n`);
+
+		return 2;
+	}
+
+	if (parsed.help === true) {
+		process.stdout.write(`${USAGE}\n`);
+
+		return 0;
+	}
+
+	const agentDirs = parsed.agentDirs.length > 0 ? parsed.agentDirs : [process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")];
+	const now = nowOf();
+
+	// A login file that cannot be read as JSON is refused by name here, before anything
+	// is asked: a damaged auth.json must not read as "no logins found". A folder with no
+	// login file yet is no problem (an empty object, as pi reads it).
+	for (const dir of agentDirs) {
+		const auth = readJsonObject(join(dir, "auth.json"));
+
+		if ("problem" in auth) {
+			process.stderr.write(`pi-chains-usage: ${auth.problem}\n`);
+
+			return 1;
+		}
+	}
+
+	if (parsed.logins.length > 0) {
+		const known = await findKnownLogins({ agentDirs, now });
+		const answerable = new Set(known.flatMap((login) => [login.id, login.provider, ...login.piLogins]));
+		const unknown = parsed.logins.filter((name) => !answerable.has(name));
+
+		if (unknown.length > 0) {
+			process.stderr.write(`pi-chains-usage: no login named ${unknown.map((name) => `"${name}"`).join(", ")}\n`);
+
+			return 2;
+		}
+	}
+
+	if (!parsed.wait && !parsed.checkOnly) {
+		spawnBackgroundCheck(parsed);
+	}
+
+	// The pinned test timeout, like the pinned test clock: only a test sets it.
+	const testTimeout = Number(process.env.PI_CHAINS_USAGE_TEST_TIMEOUT_MS);
+
+	const document = await getUsage({
+		logins: parsed.logins,
+		wait: parsed.wait,
+		refresh: parsed.refresh,
+		startChecks: parsed.checkOnly || parsed.wait,
+		agentDirs,
+		now,
+		timeoutMs: Number.isFinite(testTimeout) && testTimeout > 0 ? testTimeout : undefined,
+	});
+
+	if (!parsed.checkOnly) {
+		process.stdout.write(parsed.json ? `${JSON.stringify(document, null, 2)}\n` : plainTextOf(document));
+	}
+
+	return 0;
+};
+
+try {
+	process.exitCode = await main();
+} catch (error) {
+	process.stderr.write(`pi-chains-usage: ${error instanceof Error ? error.message : String(error)}\n`);
+	process.exitCode = 1;
+}

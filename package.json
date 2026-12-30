@@ -7,7 +7,8 @@
     "pi-package"
   ],
   "bin": {
-    "pi-chains-config": "./bin/pi-chains-config.mjs"
+    "pi-chains-config": "./bin/pi-chains-config.mjs",
+    "pi-chains-usage": "./bin/pi-chains-usage.mjs"
   },
   "pi": {
     "extensions": [

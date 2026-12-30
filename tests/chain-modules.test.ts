@@ -134,6 +134,20 @@ test("pi loads exactly one extension from a packed copy of the package", () => {
 
 		assert.ok(entries.includes("package/lib/files.mjs"), "the packed package carries lib/files.mjs");
 
+		for (const entry of [
+			"package/bin/pi-chains-usage.mjs",
+			"package/lib/usage/reader.mjs",
+			"package/lib/usage/reader.d.mts",
+			"package/lib/usage/run-program.mjs",
+			"package/lib/usage/run-program.d.mts",
+			"package/lib/usage/providers/claude.mjs",
+			"package/lib/usage/providers/claude.d.mts",
+			"package/lib/usage/providers/opencode-go.mjs",
+			"package/lib/usage/providers/opencode-go.d.mts",
+		]) {
+			assert.ok(entries.includes(entry), `the packed package carries ${entry}`);
+		}
+
 		const agentDir = join(dir, "agent");
 		const packageDir = join(agentDir, "packages", "pi-chains");
 

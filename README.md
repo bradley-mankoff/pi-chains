@@ -46,6 +46,57 @@ printf '%s' '{"schema":"bar-config/1","values":{"chain.pm":[{"model":"codex-a/te
 
 The name is an `owner/repo` pair, whose project file is `chains-projects/<owner>/<repo>.json` beside the Mac's Chains file after resolving links, or one folder name, whose project file is `chains-projects/<folder>.json` in the same folder — the same files the extension reads for a project's sessions, as described above. A name that is neither one folder nor an owner/repo pair, or that would leave the `chains-projects` folder (such as `../evil`), is refused before anything is read or written. `get --project` prints the project's effective Chains — the Mac's roles with the project's roles in their place, a role the project file lists with an empty list omitted, and a role only the project file names included — and no `moveAt` fields, because move-at percents stay Mac-only. `set --project` checks every value exactly as a Mac `set` does, a `moveAt` value included, which it refuses because project scope offers no such field, and a refusal leaves the Mac's file and the project file both unchanged. A good `set --project` writes only the roles whose new value differs from the Mac's: a role set back to the Mac's value leaves the project file, a Mac role removed for the project is written as an empty list, a role only the project named and then removed is simply dropped, and a project file left with no roles is deleted. Every other role therefore keeps following the Mac's Chains, including a later change to them, and the program prints the new effective document as `get --project` would — recomputed from the minimal project file just written, so the printed document is the next `get --project`. Two changes no project file can say are refused, changing nothing, with one plain sentence naming the field: reordering the roles in project scope (the `roles` field, since their order follows the Mac's), and keeping a role with an empty chain the project sets for itself (its `chain.<role>` field, since an empty list in a project file means the role is removed — take the name out of `roles` to remove a role). An empty chain a role inherits unchanged from the Mac is the exception: it is not refused, and it is left out of the project file, so the project keeps following the Mac when the Mac fills that role in. A role in the project file with no valid entry is treated as a session treats it: the role is absent from `get --project`, not shown with the Mac's entries; a role holding some valid entries and some invalid ones is shown with the valid ones only.
 
+## Reading usage: pi-chains-usage
+
+`bin/pi-chains-usage.mjs` is the usage reader's command: it prints how much of each login is used, when each window resets and when the numbers were checked, in plain words or as one JSON document. The reader behind it is the one place that will ask a provider for usage; today the Chain extension still fetches OpenCode Go's numbers itself and usage-bar still polls the providers, and the next pieces of this work move them onto the reader, as a module or through this command. Run it directly from a checkout of this repository:
+
+```bash
+node ./bin/pi-chains-usage.mjs
+node ./bin/pi-chains-usage.mjs --json claude
+```
+
+When pi-chains is installed with `pi install git:github.com/bradley-mankoff/pi-chains`, the program is at `<agent dir>/git/github.com/bradley-mankoff/pi-chains/bin/pi-chains-usage.mjs`, as `pi-chains-config` is. Today the reader covers Claude and OpenCode Go; later logins join it one provider at a time. A login shows when pi knows it: Claude when pi knows the subscription — an `anthropic` or `claude-bridge` entry in a pi folder's `auth.json`, or either provider named in a folder's `registered-models.json` (pi-claude-bridge registers its provider at run time and needs no `auth.json` entry of its own, so a folder may know Claude only that way). Both names stand for the one subscription and are always reported together, so they share one set of numbers. OpenCode Go shows for each pi login whose models use its base URL, `https://opencode.ai/inference/go/`, or which pi names `opencode-go`.
+
+The command takes no required arguments:
+
+- `[login ...]` — the logins asked for, by reader id (`claude`, `opencode-go`), provider name, or any pi login name sharing the usage (`anthropic`, `claude-bridge`). With none named, it answers for every login found. A name no login answers to is refused by name.
+- `--json` — print the documented `pi-chains-usage/1` document (below) instead of plain words.
+- `--no-wait` — print the saved numbers at once without waiting for a check. The check still happens: the command leaves it to a detached copy of itself (an internal `--check-only` spelling), because the process that printed the saved answer is exiting and would take an in-process check with it.
+- `--refresh` — ask for a check now even when the saved numbers are less than a minute old. A provider that answered "too many requests" is still left alone until the time it named, however it is asked.
+- `--agent-dir <folder>` — a pi folder holding logins and models files; repeatable. The default is pi's agent folder (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`), across the folders given the first folder's entry for a pi login name wins.
+
+The saved numbers live in `${XDG_STATE_HOME:-~/.local/state}/pi-chains/usage.json`, readable only by the person (owner-only permissions) and holding no key or token. Saved numbers come back at once; a login is checked only when its numbers are more than a minute old, or when `--refresh` asks. Callers that ask together, in one process or in many, share one check for each login: a per-login lock makes the others wait for the same reading instead of asking the provider again. A failed check keeps the last good numbers with their own time. A provider that answers "too many requests" (HTTP 429) is left alone for the time its `Retry-After` header names, or five minutes when it names none — and never asked again within the minute, however short the time it names: the named wait extends the once-a-minute rule, it never shortens it. A check lock left behind by a process that died (a killed terminal, a crash) is taken over by the next caller once it is stale, or as soon as it is released, rather than waited on. A login file that is not valid JSON is refused by name before anything is asked, rather than reading as no logins found.
+
+Credentials are only ever read, never refreshed, changed or written. Claude is read with a token from pi's `anthropic` login or from Claude Code's Keychain item `Claude Code-credentials` (read through the system's `security` tool) — whichever token has not expired, pi's first, because pi refreshes its own login and Claude Code refreshes its Keychain item, and a reader that refreshed either could sign its owner out. With no unexpired token the login is signed out and no request is made. OpenCode Go is read with the login's own key from pi's `auth.json` (a key given as a `!command` is run and its output read; a key given as `$NAME` or `${NAME}` is resolved from the environment, never sent as the reference itself). Neither the saved file nor any output ever holds a key or token or a provider's response body.
+
+OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage`; why that address over usage-bar's is recorded in `lib/usage/providers/opencode-go.mjs`. In plain words a reset time shows its weekday when it is more than a day away and its date ("3 Jan 19:30") when it is more than a week away, so a weekly or monthly reset never reads as tonight's; the same labelling shows how old a kept number is.
+
+### The JSON document
+
+`--json` prints one object:
+
+- `schema` — always `"pi-chains-usage/1"`, the name of the document's shape.
+- `checkedAt` — when this answer was made, as an ISO time. It is the run's time, not a check's; each window and check carries its own below.
+- `logins` — one entry per login asked for and found, Claude first, then OpenCode Go. Each holds:
+  - `id` — the login's reader id: `claude` for Claude; for OpenCode Go, `opencode-go` for the pi login named `opencode-go` when it is the only OpenCode Go login found, otherwise `opencode-go:<pi login name>` for each one, including `opencode-go:opencode-go` for that login when a further one shares the provider.
+  - `provider` — the provider that reports this login: `claude` or `opencode-go`.
+  - `piLogins` — the pi login names that share this usage (`["anthropic", "claude-bridge"]` for Claude — both names always, whether or not `auth.json` holds an entry for each; `["opencode-go"]` for OpenCode Go).
+  - `plan` — the plan name where the provider gives one (Claude Code's subscription type for Claude), else `null`.
+  - `accountName` — the account name where the provider gives one, else `null` (no provider gives one yet).
+  - `watchWindowId` — which window an early move should watch, as the provider's part declares it: `five_hour` for both logins here, and never read off one reply, so a window briefly missing from a reply never turns a five-hour login into a weekly-only one.
+  - `windows` — the login's windows, each with `id`, `percentUsed`, `resetsAt` and `checkedAt`:
+    - `id` — `five_hour`, `weekly` or `monthly`; Claude also reports `seven_day_opus` and `seven_day_sonnet` (its per-model weekly windows) when the plan has them. OpenCode Go's rolling meter prints as `five_hour`. A window the reply omits or leaves null is absent.
+    - `percentUsed` — how much of the window is used, 0 to 100, exactly as the provider gave it.
+    - `resetsAt` — when the window resets, as an ISO time, or `null` when the provider gave no reset time (Claude's five-hour window at 0% just after a reset, before a new window opens): the window stays in the answer with its reset unknown, and plain words say "resets not given".
+    - `checkedAt` — when this number was obtained, as an ISO time: the last good check's time, kept with the number when a later check fails.
+  - `balance` — a balance in place of windows, for a login that is paid down. No login reports one yet, so it is `null` and `windows` carries the numbers; a later provider fills it instead of `windows`.
+  - `check` — the state of the last check:
+    - `state` — `"good"`, `"signed-out"` or `"failed"`. A login no check has run for yet (a first `--no-wait` run) reports `"failed"` with the reason `"not checked yet"`.
+    - `checkedAt` — when that check ran, as an ISO time; absent until a check has run.
+    - `reason` — for a `"signed-out"` or `"failed"` check, a plain phrase saying why: no unexpired token, a refused credential (HTTP 401 or 403), too many requests (HTTP 429), another HTTP status, or no answer. Absent on a `"good"` check. A failed or signed-out check keeps the last good `windows` (with their own `checkedAt`) beside it.
+
+A check that fails is data in the answer, not a failure of the command: the command exits 0 whenever it could answer — every login then reports its own `check.state` — and refuses only a name no login answers to, or a login file that is not valid JSON (named, exit 1).
+
 Moved out of the Factory (github.com/bradley-mankoff/factory) at its commit 9aaed8d on 2026-11-08, because pi extensions and herdr plugins are tools of the Human's own setup rather than parts of the Factory (Factory Bead fac-qpv.8). The Factory installs it as a dependency.
 
 Install: `pi install git:github.com/bradley-mankoff/pi-chains`
