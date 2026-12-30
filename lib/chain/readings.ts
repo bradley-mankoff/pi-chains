@@ -3,15 +3,21 @@
  * the sources pi-chains itself reads in this pi process.
  *
  * An account can also carry a planned mark, which means its 5-hour window is nearly spent rather
- * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
- * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
+ * than spent. Every Claude answer reports that window through pi's after_provider_response
+ * event, and a Codex answer over HTTP does too: Claude through pi-claude-bridge's
+ * anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
  * window is the one whose length is 300 minutes, never the one in a named position. A Codex
  * refusal event carries those same headers beside its error instead of in a response;
- * codexWindowsOf reads either set, so a refusal's full windows are read the same way. OpenCode Go
- * reports no usage in its response headers, and the opencode.allowance field each of its responses
- * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
- * rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
+ * codexWindowsOf reads either set, so a refusal's full windows are read the same way. A Codex
+ * answer over pi's normal connection reports no HTTP response at all; beside the answer it
+ * sends a codex.rate_limits stream event (the shape OpenAI's published client reads in
+ * codex-rs/codex-api), and codexRateLimitsHeadersOf turns its windows into those same
+ * headers, so its readings go through the one path below exactly as an HTTP answer's do:
+ * usage-bar's file still wins while it is current, and a window is known by its length.
+ * OpenCode Go reports no usage in its response headers, and the opencode.allowance field each
+ * of its responses carries is only that one request's share of the monthly allowance in
+ * dollars, with no cumulative rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
  * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
  * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
  * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
@@ -245,6 +251,75 @@ export const codexWindowsOf = (rawHeaders: Record<string, string>): Array<CodexW
 	}
 
 	return windows;
+};
+
+/**
+ * The metered limit a rate_limits event names, normalised as the published client
+ * normalises a limit id (trimmed, lower-cased, hyphens as underscores): its
+ * metered_limit_name where it names one, else its limit_name, else the default "codex".
+ * Undefined where the first named value is not a string, so an event whose limit cannot
+ * be read is not taken for the default one's.
+ */
+const meteredLimitOf = (data: JsonObject): string | undefined => {
+	for (const field of ["metered_limit_name", "limit_name"]) {
+		const value = data[field];
+
+		if (value === undefined || value === null) {continue;}
+
+		return typeof value === "string" ? value.trim().toLowerCase().replaceAll("-", "_") : undefined;
+	}
+
+	return "codex";
+};
+
+/**
+ * The headers a Codex rate_limits stream event reports, turned into the x-codex primary and
+ * secondary headers above so the event's windows are read exactly as an HTTP answer's are:
+ * by length through codexWindowsOf, under usage-bar's file precedence, into the planned
+ * marks and the footer status. The event's shape is the published client's
+ * (openai/codex, codex-rs/codex-api/src/rate_limits.rs: a codex.rate_limits event whose
+ * rate_limits names primary and secondary windows, each with used_percent, window_minutes
+ * and reset_at in epoch seconds, and whose metered_limit_name or limit_name names the
+ * limit the windows meter; tests/fixtures/codex-rate-limits.json says so). Only the
+ * default `codex` limit's windows are the login's own usage, exactly as over HTTP only
+ * the x-codex-* headers are: an event metering a separate limit (a codex_bengalfox
+ * event, for one model) names no headers here, so it changes nothing. Each window
+ * is read on its own: a window that is missing, or whose used_percent is not a finite
+ * number, names no header, and a window_minutes or reset_at that is not a finite number
+ * names none either, so codexWindowsOf leaves that window unclassified or unread as it does
+ * for a header set that omits them. Undefined when the event is no rate_limits event or
+ * carries no usable window, so an event beside an answer that pi-chains cannot read changes
+ * nothing and breaks no answer. Nothing else of the event is kept: its plan type and
+ * credits are no reading pi-chains uses.
+ */
+export const codexRateLimitsHeadersOf = (data: unknown): Record<string, string> | undefined => {
+	if (!isObject(data) || data.type !== "codex.rate_limits") {return undefined;}
+
+	if (meteredLimitOf(data) !== "codex") {return undefined;}
+
+	const details = data.rate_limits;
+
+	if (!isObject(details)) {return undefined;}
+
+	const headers: Record<string, string> = {};
+
+	for (const slot of ["primary", "secondary"]) {
+		const window = details[slot];
+
+		if (!isObject(window)) {continue;}
+
+		const { used_percent: usedPercent, window_minutes: windowMinutes, reset_at: resetAt } = window;
+
+		if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent)) {continue;}
+
+		headers[`x-codex-${slot}-used-percent`] = String(usedPercent);
+
+		if (typeof windowMinutes === "number" && Number.isFinite(windowMinutes)) {headers[`x-codex-${slot}-window-minutes`] = String(windowMinutes);}
+
+		if (typeof resetAt === "number" && Number.isFinite(resetAt)) {headers[`x-codex-${slot}-reset-at`] = String(resetAt);}
+	}
+
+	return Object.keys(headers).length > 0 ? headers : undefined;
 };
 
 /**

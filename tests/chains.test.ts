@@ -35,9 +35,13 @@ const extensionBranchSummaryExtension = join(root, "tests", "fixtures", "extensi
 const directInBeforeCompactExtension = join(root, "tests", "fixtures", "direct-in-before-compact.ts");
 const twoSessionsScript = join(root, "tests", "fixtures", "two-sessions.ts");
 const twoSessionsCompactScript = join(root, "tests", "fixtures", "two-sessions-compact.ts");
+const twoSessionsRateLimitsScript = join(root, "tests", "fixtures", "two-sessions-rate-limits.ts");
 
 /** The preload every test pi carries so it stops itself when its test run ends, even stuck in a loop (pi-chains-okq.26.1). */
 const strayPiWatch = join(root, "tests", "fixtures", "stray-pi-watch.cjs");
+
+/** The preload a test that waits out a long timer carries beside the watcher: pi's clock jumps forward when such a timer is armed, so the timer fires as it does when its time comes (tests/fixtures/clock-forward.cjs). */
+const clockForward = join(root, "tests", "fixtures", "clock-forward.cjs");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -225,8 +229,8 @@ const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
 
-/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. */
-type StatusRecord = { key: string; text: string | null };
+/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. A two-sessions-in-one-process fixture also names the session that published it. */
+type StatusRecord = { key: string; text: string | null; session?: string };
 
 /** What one pi process printed, asked its provider, and wrote to its session and the Mac's marks. */
 type PiOutput = {
@@ -290,6 +294,8 @@ type Options = {
 	streamEvents?: Record<string, JsonValue | Array<JsonValue>>;
 	/** How long the test provider waits after emitting a model's stream event, in milliseconds, by "provider/model": holds that request in flight while another runs beside it. */
 	streamEventDelaysByModel?: Record<string, number>;
+	/** How long the test provider waits before emitting a model's stream event, in milliseconds, by "provider/model": holds the event itself back while another session runs beside it. */
+	streamEventBeforeDelaysByModel?: Record<string, number>;
 	/** Logins whose provider never reports a response, as the Muse Code and Antigravity bridges do not. */
 	silentLogins?: Array<string>;
 	/** Planned marks to put in the shared file before the session starts. */
@@ -354,6 +360,8 @@ type Options = {
 	registrationConflicts?: boolean;
 	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
 	loopReadyFile?: string;
+	/** Carry the clock-forward preload, so a long timer this pi arms (a timed resume twenty minutes out) fires almost at once on a jumped clock instead of being waited out. */
+	clockForward?: boolean;
 	/** How long the single-pi helper waits for pi before stopping it, in milliseconds; 60_000 when absent. */
 	timeoutMs?: number;
 };
@@ -619,6 +627,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 
 	if (options.streamEventDelaysByModel) {writeFileSync(join(dir, "stream-event-delays.json"), JSON.stringify(options.streamEventDelaysByModel));}
 
+	if (options.streamEventBeforeDelaysByModel) {writeFileSync(join(dir, "stream-event-before-delays.json"), JSON.stringify(options.streamEventBeforeDelaysByModel));}
+
 	if (options.silentLogins) {writeFileSync(join(dir, "silent-logins.json"), JSON.stringify(options.silentLogins));}
 
 	if (options.recordStatus) {workspace.statusLog = join(dir, "statuses.jsonl");}
@@ -735,12 +745,13 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		CHAINS_TEST_STREAM_EVENTS: join(workspace.dir, "stream-events.json"),
 		CHAINS_TEST_STREAM_EVENT_SIGNAL: join(workspace.dir, "stream-events-signal.txt"),
 		CHAINS_TEST_STREAM_EVENT_DELAY_BY_MODEL: join(workspace.dir, "stream-event-delays.json"),
+		CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL: join(workspace.dir, "stream-event-before-delays.json"),
 		CHAINS_TEST_SILENT_LOGINS: join(workspace.dir, "silent-logins.json"),
 	};
 
 	// Every pi these helpers start carries the watcher, which Node loads before pi's own
 	// code and which stops pi once any of these pids is gone (pi-chains-okq.26.1).
-	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"`.trim();
+	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"${options.clockForward ? ` --require "${clockForward}"` : ""}`.trim();
 	env.CHAINS_TEST_RUN_PIDS = testRunPids().join(",");
 
 	if (options.loopReadyFile) {env.CHAINS_TEST_LOOP_READY_FILE = options.loopReadyFile;}
@@ -2509,6 +2520,47 @@ const codexRefusalEvent = (error: Partial<CodexRefusalEvent["error"]>, headers: 
 	return event;
 };
 
+/** A Codex rate_limits event in the published shape (tests/fixtures/codex-rate-limits.json says where it came from). */
+type CodexRateLimitsEvent = {
+	type: string;
+	plan_type?: string;
+	metered_limit_name?: string;
+	limit_name?: string;
+	rate_limits: { primary: JsonValue; secondary: JsonValue };
+	credits?: JsonValue;
+};
+
+const codexRateLimitsFixture: unknown = JSON.parse(readFileSync(join(root, "tests", "fixtures", "codex-rate-limits.json"), "utf8"));
+
+/** Whether a value is one Codex rate_limits event of the fixture's shape. */
+const isCodexRateLimitsEvent = (value: unknown): value is CodexRateLimitsEvent =>
+	isJsonObject(value) && "type" in value && value.type === "codex.rate_limits" && "rate_limits" in value && isJsonObject(value.rate_limits);
+
+const rateLimitsEventTemplate = ((): CodexRateLimitsEvent => {
+	assert.ok(isJsonObject(codexRateLimitsFixture) && "event" in codexRateLimitsFixture && isCodexRateLimitsEvent(codexRateLimitsFixture.event));
+
+	return codexRateLimitsFixture.event;
+})();
+
+/** One Codex window, as the rate_limits event writes it: how much is used, the window's length in minutes and when it resets (epoch seconds). A field set to a wrong-typed value stands in for a malformed window. */
+type CodexRateLimitWindow = { used_percent: JsonValue; window_minutes?: JsonValue; reset_at?: JsonValue };
+
+/** A Codex rate_limits event of the fixture's shape, with the given primary and secondary windows (null for a window the event does not carry) and only the limit fields named in limitFields (none by default: the client's default codex limit). */
+const codexRateLimitsEvent = (
+	primary: CodexRateLimitWindow | null,
+	secondary: CodexRateLimitWindow | null,
+	limitFields: Partial<Pick<CodexRateLimitsEvent, "metered_limit_name" | "limit_name">> = {},
+): JsonValue => {
+	const event = structuredClone(rateLimitsEventTemplate);
+
+	event.rate_limits = { primary, secondary };
+	delete event.metered_limit_name;
+	delete event.limit_name;
+	Object.assign(event, limitFields);
+
+	return event;
+};
+
 /** The local HH:MM a guessed reset time is worded with, for the instant a mark holds. */
 const localTimeOf = (iso: string): string => {
 	const at = new Date(Date.parse(iso));
@@ -3221,6 +3273,215 @@ test("a stale credits reason left pending does not mark a later ordinary failure
 		]);
 		assert.equal(run.marks["codex-a"], undefined, "an ordinary failure was marked used up from a stale credits reason");
 		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a 72-hour refusal left pending does not reach a later refusal answered between them (pi-chains-okq.28.4)", async () => {
+	const resets72h = Math.floor((Date.now() + 72 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: { "codex-a/terra": [codexRefusalEvent({ resets_at: resets72h }, {})] },
+		// The login never reports a response, so no response event can overwrite the held
+		// refusal: only its clearings (the answering turn's, and the next turn's start) keep
+		// the first request's refusal from describing the third request's mark.
+		silentLogins: ["codex-a"],
+	});
+
+	let thirdBefore = 0;
+	let thirdAfter = 0;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			// Request 1, hand-picked: refused with a reset 72 hours out. No Chain settle
+			// consumes it, because no Chain marked anything.
+			{ prompt: "say hello" },
+			// Request 2, hand-picked again: answers. Nothing from request 1 may survive it.
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.", after: 2 } }));
+					thirdBefore = Date.now();
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			// Request 3, on the Chain: refused with a text naming 29 minutes and no event.
+			{ prompt: "say hello", after: () => { thirdAfter = Date.now(); } },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		const marked = Date.parse(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.ok(marked >= thirdBefore + 29 * 60_000 && marked <= thirdAfter + 29 * 60_000, `the mark is ${marked - thirdBefore} ms after request 3 began, not about 29 minutes (a stale 72-hour refusal would read about 72 hours)`);
+		assert.equal(run.marks["codex-a"]?.resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a 72-hour refusal left pending does not reach a later refusal with no answer between them (pi-chains-okq.28.4)", async () => {
+	const resets72h = Math.floor((Date.now() + 72 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: { "codex-a/terra": [codexRefusalEvent({ resets_at: resets72h }, {})] },
+		// Silent, as above: no response event overwrites the held refusal, and no answer
+		// intervenes, so only the clearing at the start of the later turn keeps the first
+		// request's 72-hour refusal out of the second request's mark.
+		silentLogins: ["codex-a"],
+	});
+
+	let secondBefore = 0;
+	let secondAfter = 0;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.", after: 1 } }));
+					secondBefore = Date.now();
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say hello", after: () => { secondAfter = Date.now(); } },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		const marked = Date.parse(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.ok(marked >= secondBefore + 29 * 60_000 && marked <= secondAfter + 29 * 60_000, `the mark is ${marked - secondBefore} ms after request 2 began, not about 29 minutes (a stale 72-hour refusal would read about 72 hours)`);
+		assert.equal(run.marks["codex-a"]?.resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response and is the Chain's only login, a workspace out of credits stops the pane and the timed resume carries it on by itself twenty minutes later (pi-chains-okq.28.4)", async () => {
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		// Refused once, so the resume's request at the guessed time answers.
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": codexRefusalEvent(
+				{ resets_at: windowResetAt },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+				},
+			),
+		},
+		silentLogins: ["codex-a"],
+	});
+
+	try {
+		// The clock-forward preload stands in for the twenty minutes: when the resume
+		// timer is armed, pi's clock jumps to its time and the timer fires, so the
+		// session carries on by itself here instead of in real time.
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitForSettled: 2, timeoutMs: 20_000 }, { waitMs: 500 }], { clockForward: true });
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		const lines = readRoutingLog(workspace);
+		const marks = lines.filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1, JSON.stringify(lines));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].rawReason, "workspace_owner_credits_depleted");
+		assert.equal(marks[0].resetSource, "guessed");
+		// The credits refusal takes the twenty-minute guess, not the refusal's own reset
+		// time or its full window's, both two hours out.
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		const about = localTimeOf(marks[0].resetsAt ?? "");
+		assert.match(JSON.stringify(run.session), new RegExp(`chain/work is used up: codex-a: the workspace is out of credits\\. Trying it again at about ${about}`));
+		// The timed resume was armed for the guessed time, fired with nothing typed, and
+		// its request was answered on the same login, clearing the mark.
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.equal(timerSets.length, 1, JSON.stringify(lines));
+		assert.equal(timerSets[0].resetsAt, marks[0].resetsAt);
+		assert.equal(timerSets[0].to?.account, "codex-a");
+		const fired = lines.filter((line) => line.event === "resume_fired");
+		assert.equal(fired.length, 1, JSON.stringify(lines));
+		assert.equal(fired[0].to?.account, "codex-a");
+		assert.ok(JSON.stringify(run.session).includes("Usage is back on codex-a; carrying on"), JSON.stringify(run.session));
+		assert.equal(run.marks["codex-a"], undefined, "the answering resume request left the mark standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a workspace at its spending cap is named as the cap (pi-chains-okq.28.4)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: windowResetAt },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "workspace_member_usage_limit_reached",
+				},
+			),
+		},
+		silentLogins: ["codex-a"],
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const after = Date.now();
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+		assert.equal(run.marks[limit.account]?.reason, "spending_cap");
+		const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account}: the workspace is at its spending cap\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "spending_cap");
+		assert.equal(marks[0].rawReason, "workspace_member_usage_limit_reached");
+		assert.equal(marks[0].resetSource, "guessed");
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -9583,6 +9844,245 @@ test("after a Codex answer whose 300-minute window carries the reading, the foot
 	}
 });
 
+test("with no HTTP headers and no usage-bar file, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		// The login reports no HTTP response at all, as on pi's normal (websocket) connection:
+		// the event beside the answer is the only source of its numbers.
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				{ used_percent: 42, window_minutes: 300, reset_at: resetSeconds },
+				{ used_percent: 9, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+			),
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event tells its five-hour and weekly windows apart by their length when their positions are swapped (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				// The weekly window in the primary slot, the five-hour one in the secondary:
+				// read by position, the footer would show a 42% week instead of the 5h window.
+				{ used_percent: 10, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+				{ used_percent: 42, window_minutes: 300, reset_at: resetSeconds },
+			),
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("while usage-bar's file is current and covers a Codex login, its five-hour number wins over the rate_limits event's (pi-chains-okq.28.4)", async () => {
+	const resetsAt = new Date(Date.now() + 3 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: plannedResetSeconds() }, null),
+		},
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.10, resetsAt, "green")]),
+		]),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		// The event's 95 percent would have written a planned mark; usage-bar's file wins, so none stands.
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event with a malformed window, then a missing one, changes nothing and breaks no answer (pi-chains-okq.28.4)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: "42", window_minutes: 300, reset_at: plannedResetSeconds() }, null),
+				codexRateLimitsEvent(null, null),
+			],
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.plannedMarks, {});
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event for a separate metered limit is not the login's own usage: the earlier reading stands and no planned mark is written (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+				// A separate metered limit for one model (codex_bengalfox in the published
+				// client's own tests): over HTTP it arrives as x-codex-bengalfox-* headers
+				// and is ignored; in an event it must be ignored the same way, not read
+				// as the login's windows.
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { metered_limit_name: "codex_bengalfox" }),
+			],
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event naming a separate limit only in limit_name is likewise not the login's usage (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye", "say hello again"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { limit_name: "codex_bengalfox" }),
+				// The default limit named the way the client normalises it still reads:
+				// this third event's 97 percent writes the planned mark.
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { metered_limit_name: "Codex" }),
+			],
+		},
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+	assert.equal(run.plannedMarks["codex-a"].utilization, 97);
+});
+
+test("two sessions in one process on two Codex logins each show their own login's rate_limits number (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+			scout: [
+				{ model: "codex-b/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+			"codex-b/terra": codexRateLimitsEvent({ used_percent: 24, window_minutes: 300, reset_at: resetSeconds }, null),
+		},
+		// The first session's event itself is held back for a fixed 2500 ms, expected to
+		// outlast the second session being routed to codex-b and answered, so an event
+		// credited to the last routed seat would land on the wrong login (see the
+		// fixture). If the second session took longer than that to be routed, the
+		// crossing would not happen and the test would pass without catching it; it
+		// cannot fail falsely for this reason.
+		streamEventBeforeDelaysByModel: { "codex-a/terra": 2500 },
+		recordStatus: true,
+	});
+
+	try {
+		const run = runTwoSessionsIn(workspace, { recordStatus: true }, twoSessionsRateLimitsScript);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "high"],
+		]);
+
+		const lastUsageOf = (session: string): string | undefined =>
+			run.statuses.filter((record) => record.session === session && record.key === "chains-usage").at(-1)?.text ?? undefined;
+
+		assert.equal(lastUsageOf("first"), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.equal(lastUsageOf("second"), `\u001b[32mcodex-b 5h 24% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("after OpenCode Go's usage check answers, the footer status shows its rolling percent and reset time", async () => {
 	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -9895,6 +10395,32 @@ test("one header reading both sets the footer status and writes the planned mark
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+test("a Codex rate_limits event past the early-move threshold sends the next message to the next login (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		// No HTTP response and no headers: the event beside the first answer is its only reading.
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: resetSeconds }, null),
+		},
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-b", "sol", "max"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+	assert.equal(run.plannedMarks["codex-a"].utilization, 95);
+	assert.ok(Math.abs(Date.parse(run.plannedMarks["codex-a"].resetsAt) - resetSeconds * 1000) < 1000);
 });
 
 test("switching to a hand-picked model changes the chains-usage text to its account at once, before any request", async () => {

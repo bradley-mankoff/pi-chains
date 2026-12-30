@@ -73,7 +73,11 @@
  * a refusal naming no time takes the twenty-minute guess, which every line about that
  * login then calls a guess. The refusal event's own login and model, never the last routed
  * seat, say which login it belongs to and which session's settle may use it. An expired
- * mark is ignored.
+ * mark is ignored. On pi's normal Codex connection no HTTP response is reported at all:
+ * beside a successful answer, a codex.rate_limits stream event carries the same windows,
+ * and they are read through recordProviderResponse exactly as an HTTP answer's headers are
+ * (lib/chain/readings.ts), so the footer shows a Codex login's usage and a nearly spent
+ * five-hour window moves the next message early, with no usage-bar file.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time. When a run ends that way — the route threw that used-up error and the turn then
  * settled without the person aborting it — that error message stays on the session's branch
@@ -355,6 +359,7 @@ import type { ModelLookup, RefusalWindow, UsageLimitDescription, UsageLimitReaso
 import {
 	abortPendingOpenCodeGoUsageFetches,
 	applyUsageBarFile,
+	codexRateLimitsHeadersOf,
 	codexWindowsOf,
 	handPickedAccountOf,
 	recordProviderResponse,
@@ -518,14 +523,14 @@ type PendingRefusal = {
 };
 
 /**
- * One held pending refusal, and which of the request's two reports it came from: a
- * response's headers open a request's holding, and the stream event that follows on
- * the same request merges into it once. Anything later for that seat is a new
+ * One held pending refusal, and whether a stream event has merged into it: a
+ * response's headers open a request's holding unmerged, and the stream event that
+ * follows on the same request merges into it once. Anything later for that seat is a new
  * request's refusal and replaces it, so a refusal from an earlier request — a
  * hand-picked one no settle consumed, an aborted one — never describes a later
  * request's failure.
  */
-type HeldRefusal = { refusal: PendingRefusal; fromResponse: boolean; eventMerged: boolean };
+type HeldRefusal = { refusal: PendingRefusal; eventMerged: boolean };
 
 /**
  * The refusals in flight in this pi process, keyed by session, login and model: the session
@@ -542,7 +547,7 @@ const pendingRefusalKey = (session: string, provider: string, model: string): st
 
 /** Hold a response's refusal for one seat of one session, replacing whatever an earlier request left held. */
 const storeResponseRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
-	pendingRefusals.set(pendingRefusalKey(session, provider, model), { refusal, fromResponse: true, eventMerged: false });
+	pendingRefusals.set(pendingRefusalKey(session, provider, model), { refusal, eventMerged: false });
 };
 
 /**
@@ -556,7 +561,7 @@ const storeStreamRefusal = (session: string, provider: string, model: string, re
 	const key = pendingRefusalKey(session, provider, model);
 	const held = pendingRefusals.get(key);
 
-	if (held?.fromResponse && !held.eventMerged) {
+	if (held !== undefined && !held.eventMerged) {
 		pendingRefusals.set(key, {
 			refusal: {
 				resetsAt: refusal.resetsAt ?? held.refusal.resetsAt,
@@ -564,14 +569,13 @@ const storeStreamRefusal = (session: string, provider: string, model: string, re
 				rawReason: refusal.rawReason ?? held.refusal.rawReason,
 				reason: refusal.reason ?? held.refusal.reason,
 			},
-			fromResponse: false,
 			eventMerged: true,
 		});
 
 		return;
 	}
 
-	pendingRefusals.set(key, { refusal, fromResponse: false, eventMerged: true });
+	pendingRefusals.set(key, { refusal, eventMerged: true });
 };
 
 /**
@@ -629,12 +633,23 @@ const summarySeats = new Map<string, SummaryCandidates>();
  */
 const selectionBeforeSwitch = new Map<string, Map<number, { provider: string; id: string }>>();
 
+/** Drop one seat's held refusal for one session, leaving none behind for the next request. */
+const dropPendingRefusal = (session: string, provider: string, model: string): void => {
+	pendingRefusals.delete(pendingRefusalKey(session, provider, model));
+};
+
+/** Drop every held refusal of one session: at a new turn, and when the session ends. */
+const dropSessionPendingRefusals = (session: string): void => {
+	for (const key of pendingRefusals.keys()) {
+		if (key.startsWith(`${session}\u0000`)) {pendingRefusals.delete(key);}
+	}
+};
+
 /** Take one seat's pending refusal for one session, leaving none behind for the next request. */
 const takePendingRefusal = (session: string, provider: string, model: string): PendingRefusal | undefined => {
-	const key = pendingRefusalKey(session, provider, model);
-	const held = pendingRefusals.get(key);
+	const held = pendingRefusals.get(pendingRefusalKey(session, provider, model));
 
-	pendingRefusals.delete(key);
+	dropPendingRefusal(session, provider, model);
 
 	return held?.refusal;
 };
@@ -2247,8 +2262,9 @@ const onProviderResponse = (
  * sharing a process never show each other's seat. The publisher is captured while the ctx
  * is live and publishes only in TUI mode: a session with no interface (print or RPC)
  * publishes no status, and an OpenCode Go reading applied after the handler returns
- * publishes through the same captured publisher. Used for an answer's HTTP headers and
- * for a Codex refusal event's headers alike, through recordProviderResponse.
+ * publishes through the same captured publisher. Used for an answer's HTTP headers, for a
+ * Codex refusal event's headers and for a Codex rate_limits event's headers alike, through
+ * recordProviderResponse.
  */
 const recordAnswer = (
 	routed: RoutedRequest,
@@ -2283,30 +2299,39 @@ const recordAnswer = (
  * A Codex refusal event is read here, while pi still carries its reset time, its windows
  * and its reason: its windows go through recordProviderResponse exactly as an HTTP
  * answer's headers do, and the refusal itself is held by the event's own provider and
- * model until this session's settle describes the mark from it. The login is the event's,
- * never the last routed seat, so two sessions sharing one process never use each other's
- * refusal. Any other event — a usage event beside a successful answer included — is not
- * this handler's: pi-chains opens no request of its own and changes nothing in pi to
- * hear it. It holds no ctx past this call, and a reading it records may still publish
- * after the session was disposed, through the publisher captured while the ctx was live.
+ * model until this session's settle describes the mark from it. Beside a successful
+ * answer, a Codex rate_limits event carries the answer's windows instead of response
+ * headers (the connection reports no HTTP response at all): its headers go through that
+ * same recordProviderResponse, so usage-bar's file still wins while it is current, a
+ * window is known by its length, and its five-hour reading sets the planned mark and the
+ * footer status exactly as an HTTP answer's does. It is a reading only — nothing is held
+ * for a settle, since no refusal rode on it. The login is each event's own, never the last
+ * routed seat, so two sessions sharing one process never use each other's refusal or
+ * reading. Any other event is not this handler's: pi-chains opens no request of its own
+ * and changes nothing in pi to hear it. It holds no ctx past this call, and a reading it
+ * records may still publish after the session was disposed, through the publisher captured
+ * while the ctx was live.
  */
 const onProviderStreamEvent = (event: ProviderStreamEvent, ctx: ExtensionContext, live: LiveChains): void => {
 	if (event.api !== CODEX_API) {return;}
 
 	const now = Date.now();
 	const refusal = codexRefusalOf(event.data, now);
+	const rateLimitHeaders = refusal === undefined ? codexRateLimitsHeadersOf(event.data) : undefined;
 
-	if (refusal === undefined) {return;}
+	if (refusal === undefined && rateLimitHeaders === undefined) {return;}
 
 	const captured = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	storeStreamRefusal(sessionKey, event.provider, event.model, {
-		resetsAt: refusal.resetsAt,
-		windows: codexWindowsOf(refusal.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
-		rawReason: refusal.rawReason,
-		reason: refusal.reason,
-	});
+	if (refusal !== undefined) {
+		storeStreamRefusal(sessionKey, event.provider, event.model, {
+			resetsAt: refusal.resetsAt,
+			windows: codexWindowsOf(refusal.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason: refusal.rawReason,
+			reason: refusal.reason,
+		});
+	}
 
 	const model = ctx.model;
 
@@ -2324,7 +2349,9 @@ const onProviderStreamEvent = (event: ProviderStreamEvent, ctx: ExtensionContext
 		serviceTier: undefined,
 	};
 
-	recordAnswer(routed, refusal.headers, refusal.status, ctx, live.moveThresholds, now, captured, sessionKey);
+	// A rate_limits event beside an answer carries no refusal status: 200 names the answer
+	// it arrived beside, as an HTTP answer's status would.
+	recordAnswer(routed, refusal?.headers ?? rateLimitHeaders ?? {}, refusal?.status ?? 200, ctx, live.moveThresholds, now, captured, sessionKey);
 };
 
 /**
@@ -2414,7 +2441,7 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	// hand-picked or summary request left held must not describe a later request's failure.
 	if (answered) {
 		clearResumeTimerFor(resumes, ctx);
-		pendingRefusals.delete(pendingRefusalKey(sessionKeyOf(ctx), message.provider, message.model));
+		dropPendingRefusal(sessionKeyOf(ctx), message.provider, message.model);
 	}
 
 	const model = ctx.model;
@@ -3766,13 +3793,7 @@ export default function chains(pi: ExtensionAPI): void {
 	// A new turn drops every refusal this session still holds: one held at a turn's start
 	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
 	// and a later failure must be described by its own request alone.
-	pi.on("turn_start", (_event, ctx) => {
-		const sessionKey = sessionIdOf(ctx) ?? "";
-
-		for (const key of pendingRefusals.keys()) {
-			if (key.startsWith(`${sessionKey}\u0000`)) {pendingRefusals.delete(key);}
-		}
-	});
+	pi.on("turn_start", (_event, ctx) => dropSessionPendingRefusals(sessionIdOf(ctx) ?? ""));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
 	pi.on("provider_stream_event", (event, ctx) => onProviderStreamEvent(event, ctx, live));
@@ -3794,9 +3815,7 @@ export default function chains(pi: ExtensionAPI): void {
 
 		pendingMoves.delete(sessionKey);
 
-		for (const key of pendingRefusals.keys()) {
-			if (key.startsWith(`${sessionKey}\u0000`)) {pendingRefusals.delete(key);}
-		}
+		dropSessionPendingRefusals(sessionKey);
 
 		clearServingSeat(sessionKey);
 		summarySeats.delete(sessionKey);

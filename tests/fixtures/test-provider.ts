@@ -117,7 +117,10 @@
  * CHAINS_TEST_STREAM_EVENT_DELAY_BY_MODEL names a JSON object from "provider/model" to
  * milliseconds the provider waits after emitting that model's stream event, before it
  * answers or fails: together they let a test hold one request in flight in one pi
- * process while another runs beside it.
+ * process while another runs beside it. CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL
+ * names the same kind of object for milliseconds the provider waits before emitting
+ * that model's stream event at all, so a test can hold one request in flight while
+ * another starts and only then let the first request's event arrive.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -413,6 +416,17 @@ const streamEventDelays: Record<string, number> = (() => {
 	}
 })();
 
+/** How long this provider waits before emitting a model's stream event, in milliseconds, by "provider/model". */
+const streamEventBeforeDelays: Record<string, number> = (() => {
+	const path = process.env.CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL;
+	if (!path) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Record<string, number>;
+	} catch {
+		return {};
+	}
+})();
+
 export default function testProvider(pi: ExtensionAPI): void {
 	// Wait at the settle boundary while a turn ends on the Chains route's used-up error, when a
 	// test names the wait, so the test can abort the run during that wait, as a person pressing
@@ -501,6 +515,8 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// the answer or the failure below, as pi's adapters hand each parsed event on.
 			const streamEvent = streamEventFor(requested, attempt);
 			if (streamEvent !== undefined) {
+				const beforeDelayMs = streamEventBeforeDelays[key] ?? 0;
+				if (beforeDelayMs > 0) {await new Promise((resolve) => setTimeout(resolve, beforeDelayMs));}
 				await options?.onProviderStreamEvent?.(streamEvent, requested);
 				const signalPath = process.env.CHAINS_TEST_STREAM_EVENT_SIGNAL;
 				if (signalPath) {appendFileSync(signalPath, `${requested.provider}/${requested.id}\n`);}
