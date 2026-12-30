@@ -4,9 +4,10 @@
  *
  *   pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]
  *
- * With no login named it answers for every login the reader finds — today Claude and
- * OpenCode Go. A name may be a login's reader id, its provider, or any pi login name
- * sharing it (`claude`, `anthropic` and `claude-bridge` all ask for Claude). The
+ * With no login named it answers for every login the reader finds — Claude, OpenCode
+ * Go, Gemini and Muse Code. A name may be a login's reader id, its provider, or
+ * any pi login name sharing it (`claude`, `anthropic` and `claude-bridge` all ask
+ * for Claude). The
  * command waits for any check it starts unless `--no-wait` is given: then it prints
  * the saved numbers at once and leaves the check to a detached copy of itself
  * (`--check-only`, an internal spelling the detached copy runs under), because the
@@ -31,7 +32,9 @@
  * `usage-history.jsonl` keeps one added line for each changed window reading (see
  * "The usage history" in README.md), never trimmed and holding no key, token or
  * account name. Credentials are read at check time from pi's login file and Claude
- * Code's Keychain item, and are never printed or saved.
+ * Code's Keychain item, and are never printed or saved; Gemini's and Muse Code's
+ * stay with their makers' own programs, which the reader runs for their numbers
+ * and whose printed output is never saved or shown.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -42,7 +45,7 @@ import { findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
 const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]`;
 
 /** The title each provider's login carries in plain words, by provider id. */
-const TITLES = { claude: "Claude", "opencode-go": "OpenCode Go" };
+const TITLES = { claude: "Claude", gemini: "Gemini", muse: "Muse Code", "opencode-go": "OpenCode Go" };
 
 /** The plain-words label of each window id, for ids the reader's providers report. */
 const WINDOW_LABELS = {

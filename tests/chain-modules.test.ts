@@ -144,6 +144,10 @@ test("pi loads exactly one extension from a packed copy of the package", () => {
 			"package/lib/usage/providers/claude.d.mts",
 			"package/lib/usage/providers/opencode-go.mjs",
 			"package/lib/usage/providers/opencode-go.d.mts",
+			"package/lib/usage/providers/gemini.mjs",
+			"package/lib/usage/providers/gemini.d.mts",
+			"package/lib/usage/providers/muse.mjs",
+			"package/lib/usage/providers/muse.d.mts",
 		]) {
 			assert.ok(entries.includes(entry), `the packed package carries ${entry}`);
 		}

@@ -22,7 +22,13 @@ export type ProviderContext = {
 	baseUrlsByProvider: Map<string, Set<string>>;
 	registeredProviders: Set<string>;
 	fetchJson: FetchJson;
-	runProgram: (command: string, args: Array<string>, options?: { timeoutMs?: number }) => Promise<{ status: number | null; stdout: string; problem?: string }>;
+	runProgram: (
+		command: string,
+		args: Array<string>,
+		options?: { timeoutMs?: number; env?: Record<string, string>; cwd?: string },
+	) => Promise<{ status: number | null; stdout: string; stderr: string; timedOut?: boolean; problem?: string }>;
+	/** The caller's time limit in milliseconds where one was given (a test's pinned limit), replacing a provider part's own limit for a program run or a fetch. */
+	timeoutMs?: number;
 };
 
 /** One login a provider part found: its reader id, the pi login names sharing it, and the pi login name itself where the provider has one per login. */

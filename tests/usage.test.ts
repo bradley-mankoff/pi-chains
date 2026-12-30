@@ -5,7 +5,9 @@
  *
  * The stand-in service stands in for Anthropic's and OpenCode Go's usage
  * addresses, which the command reaches only through the environment variables
- * below; the stand-in `security` program stands in for the login Keychain.
+ * below; the stand-in `security` program stands in for the login Keychain, and
+ * the stand-in `agy` and `muse` programs stand in for Gemini's and Muse Code's
+ * own programs, printing usage-bar's captured replies from tests/fixtures/.
  * The clock is pinned through PI_CHAINS_USAGE_TEST_NOW_MS, so a test decides
  * how old the saved numbers are by choosing the time it runs the command at.
  * The credentials planted in the temporary home are secrets no output and no
@@ -29,6 +31,8 @@ const SECRET_PI_TOKEN = "SECRET-PI-TOKEN";
 const SECRET_KEYCHAIN_TOKEN = "SECRET-KEYCHAIN-TOKEN";
 const SECRET_BRIDGE_KEY = "SECRET-BRIDGE-KEY";
 const SECRET_GO_KEY = "SECRET-GO-KEY";
+const SECRET_GEMINI_TOKEN = "SECRET-GEMINI-TOKEN";
+const SECRET_MUSE_KEY = "SECRET-MUSE-KEY";
 
 /** The pinned "now" every test starts from: 2026-10-23 midday, as in the captured replies below. */
 const T0 = Date.parse("2026-10-23T12:00:00.000Z");
@@ -110,8 +114,28 @@ const writeSecurityProgram = (dir: string, accessToken: string, expiresAt: numbe
 	return path;
 };
 
+/** Write one stand-in vendor program (an `agy` or `muse` shell script whose body is the test's own lines). */
+const writeStandInProgram = (dir: string, name: string, body: string): string => {
+	const path = join(dir, name);
+
+	writeFileSync(path, `#!/bin/sh\n${body}\n`);
+	chmodSync(path, 0o755);
+
+	return path;
+};
+
 /** One temporary Mac: a home folder with pi's agent folder in it, and the state folder beside it. */
-type Workspace = { dir: string; home: string; agentDir: string; stateDir: string; savedFile: string; historyFile: string; securityProgram: string };
+type Workspace = {
+	dir: string;
+	home: string;
+	agentDir: string;
+	stateDir: string;
+	savedFile: string;
+	historyFile: string;
+	securityProgram: string;
+	agyProgram: string | undefined;
+	museProgram: string | undefined;
+};
 
 /**
  * Make one temporary home: pi's auth.json holding every planted credential, its
@@ -119,7 +143,14 @@ type Workspace = { dir: string; home: string; agentDir: string; stateDir: string
  * pi Claude token expires an hour after T0 and the Keychain one a week after,
  * so at T0 pi's token is the unexpired one the reader must use.
  */
-const makeWorkspace = (options?: { piTokenExpires?: number; keychainToken?: string; keychainExpires?: number }): Workspace => {
+const makeWorkspace = (options?: {
+	piTokenExpires?: number;
+	keychainToken?: string;
+	keychainExpires?: number;
+	geminiAndMuse?: boolean;
+	agyScript?: string;
+	museScript?: string;
+}): Workspace => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-chains-usage-"));
 
 	liveDirs.add(dir);
@@ -129,14 +160,21 @@ const makeWorkspace = (options?: { piTokenExpires?: number; keychainToken?: stri
 	const stateDir = join(dir, "state", "pi-chains");
 
 	mkdirSync(agentDir, { recursive: true });
-	writeFileSync(
-		join(agentDir, "auth.json"),
-		JSON.stringify({
-			anthropic: { type: "oauth", access: SECRET_PI_TOKEN, expires: options?.piTokenExpires ?? T0 + 3_600_000 },
-			"claude-bridge": { type: "api_key", key: SECRET_BRIDGE_KEY },
-			"opencode-go": { type: "api_key", key: SECRET_GO_KEY },
-		}),
-	);
+
+	const auth = {
+		anthropic: { type: "oauth", access: SECRET_PI_TOKEN, expires: options?.piTokenExpires ?? T0 + 3_600_000 },
+		"claude-bridge": { type: "api_key", key: SECRET_BRIDGE_KEY },
+		"opencode-go": { type: "api_key", key: SECRET_GO_KEY },
+	};
+
+	if (options?.geminiAndMuse) {
+		Object.assign(auth, {
+			antigravity: { type: "oauth", access: SECRET_GEMINI_TOKEN, expires: T0 + 3_600_000 },
+			"muse-sdk": { type: "api_key", key: SECRET_MUSE_KEY },
+		});
+	}
+
+	writeFileSync(join(agentDir, "auth.json"), JSON.stringify(auth));
 	writeFileSync(
 		join(agentDir, "models.json"),
 		JSON.stringify({
@@ -156,7 +194,17 @@ const makeWorkspace = (options?: { piTokenExpires?: number; keychainToken?: stri
 		options?.keychainExpires ?? T0 + 7 * 24 * 3_600_000,
 	);
 
-	return { dir, home, agentDir, stateDir, savedFile: join(stateDir, "usage.json"), historyFile: join(stateDir, "usage-history.jsonl"), securityProgram };
+	return {
+		dir,
+		home,
+		agentDir,
+		stateDir,
+		savedFile: join(stateDir, "usage.json"),
+		historyFile: join(stateDir, "usage-history.jsonl"),
+		securityProgram,
+		agyProgram: options?.agyScript === undefined ? undefined : writeStandInProgram(dir, "agy", options.agyScript),
+		museProgram: options?.museScript === undefined ? undefined : writeStandInProgram(dir, "muse", options.museScript),
+	};
 };
 
 /** A reply function for one stand-in service: it answers, or delays, as the test says. */
@@ -199,20 +247,36 @@ const bothGood = (request: IncomingMessage, response: ServerResponse): void => {
 	}
 };
 
-/** The environment one command run starts from: the temporary home, the stand-in addresses and the pinned clock. */
-const runEnv = (workspace: Workspace, port: number, now: number): NodeJS.ProcessEnv => ({
-	...process.env,
-	// Plain times are written out literally in the first test, so the stand-in runs in UTC.
-	TZ: "UTC",
-	HOME: workspace.home,
-	XDG_STATE_HOME: join(workspace.dir, "state"),
-	PI_CODING_AGENT_DIR: workspace.agentDir,
-	PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
-	PI_CHAINS_OPENCODE_GO_USAGE_URL: `http://127.0.0.1:${port}/opencode`,
-	PI_CHAINS_SECURITY_PROGRAM: workspace.securityProgram,
-	PI_CHAINS_USAGE_TEST_NOW_MS: String(now),
-	PI_CHAINS_USAGE_TEST_TIMEOUT_MS: "1500",
-});
+/** The environment one command run starts from: the temporary home, the stand-in addresses and the pinned clock. An override set to undefined removes that name, as a PATH test removes the stand-in program places. */
+const runEnv = (workspace: Workspace, port: number, now: number, overrides?: Record<string, string | undefined>): NodeJS.ProcessEnv => {
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		// Plain times are written out literally in the first test, so the stand-in runs in UTC.
+		TZ: "UTC",
+		HOME: workspace.home,
+		XDG_STATE_HOME: join(workspace.dir, "state"),
+		PI_CODING_AGENT_DIR: workspace.agentDir,
+		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
+		PI_CHAINS_OPENCODE_GO_USAGE_URL: `http://127.0.0.1:${port}/opencode`,
+		PI_CHAINS_SECURITY_PROGRAM: workspace.securityProgram,
+		PI_CHAINS_USAGE_TEST_NOW_MS: String(now),
+		PI_CHAINS_USAGE_TEST_TIMEOUT_MS: "1500",
+	};
+
+	// A stand-in place only where the workspace planted one; elsewhere a place that does not stand, so a Mac with the real programs installed cannot leak them into a test that did not ask for them.
+	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
+	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
+
+	for (const [name, value] of Object.entries(overrides ?? {})) {
+		if (value === undefined) {
+			delete env[name];
+		} else {
+			env[name] = value;
+		}
+	}
+
+	return env;
+};
 
 /** Run the command without waiting for it, as a caller that asks at the same moment does. */
 const spawnUsage = (
@@ -220,9 +284,10 @@ const spawnUsage = (
 	port: number,
 	now: number,
 	args: Array<string>,
+	envOverrides?: Record<string, string | undefined>,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> =>
 	new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, [program, ...args], { env: runEnv(workspace, port, now) });
+		const child = spawn(process.execPath, [program, ...args], { env: runEnv(workspace, port, now, envOverrides) });
 		let stdout = "";
 		let stderr = "";
 
@@ -463,7 +528,7 @@ const waitFor = async (condition: () => boolean | Promise<boolean>, description:
 
 /** Whether any planted credential appears in a text. */
 const holdsNoSecret = (text: string): boolean =>
-	![SECRET_PI_TOKEN, SECRET_KEYCHAIN_TOKEN, SECRET_BRIDGE_KEY, SECRET_GO_KEY].some((secret) => text.includes(secret));
+	![SECRET_PI_TOKEN, SECRET_KEYCHAIN_TOKEN, SECRET_BRIDGE_KEY, SECRET_GO_KEY, SECRET_GEMINI_TOKEN, SECRET_MUSE_KEY].some((secret) => text.includes(secret));
 
 test("the command prints both logins in plain words and as the documented JSON schema", async () => {
 	const workspace = makeWorkspace();
@@ -1660,5 +1725,565 @@ test("the README describes the command, its options and every field of the print
 
 	for (const option of ["--json", "--no-wait", "--refresh", "--agent-dir"]) {
 		assert.ok(readme.includes(option), `the README does not describe the option ${option}`);
+	}
+});
+
+/** usage-bar's captured `agy usage --json` reply, kept as a fixture file as they stand. */
+const agyFixturePath = join(root, "tests", "fixtures", "agy-usage.json");
+
+/** usage-bar's captured `muse usage --json` reply, kept as a fixture file as it stands. */
+const museFixturePath = join(root, "tests", "fixtures", "muse-usage.json");
+
+/** A stand-in `agy` that records how it was run beside itself, then prints the captured reply. */
+const agyGoodScript = [
+	`printf '%s\\n' "$@" > "$(dirname "$0")/agy-args.txt"`,
+	`printf '%s' "$AGY_CLI_DISABLE_AUTO_UPDATE" > "$(dirname "$0")/agy-auto-update.txt"`,
+	`stdin=$(cat); printf '%s' "$stdin" > "$(dirname "$0")/agy-stdin.txt"`,
+	`printf '%s' "$(pwd)" > "$(dirname "$0")/agy-cwd.txt"`,
+	`cat '${agyFixturePath}'`,
+].join("\n");
+
+/** A stand-in `muse` that records how it was run beside itself, then prints the captured reply. */
+const museGoodScript = [
+	`printf '%s\\n' "$@" > "$(dirname "$0")/muse-args.txt"`,
+	`printf '%s' "$MUSE_NO_AUTO_UPDATE" > "$(dirname "$0")/muse-no-auto-update.txt"`,
+	`printf '%s' "$MUSE_LOGIN" > "$(dirname "$0")/muse-login.txt"`,
+	`stdin=$(cat); printf '%s' "$stdin" > "$(dirname "$0")/muse-stdin.txt"`,
+	`cat '${museFixturePath}'`,
+].join("\n");
+
+/** A stand-in program body that hangs after starting a child of its own, recording both process ids beside itself. */
+const hangingProgram = (name: string): string =>
+	[
+		`printf '%s' "$$" > "$(dirname "$0")/${name}.pid"`,
+		"sleep 60 &",
+		`printf '%s' "$!" > "$(dirname "$0")/${name}-child.pid"`,
+		"wait",
+	].join("\n");
+
+/** Rewrite one stand-in program's body, as a test changes what the program does between runs. */
+const rewriteProgram = (path: string, body: string): void => {
+	writeFileSync(path, `#!/bin/sh\n${body}\n`);
+	chmodSync(path, 0o755);
+};
+
+/** The process id named in one record file, or undefined when the file holds none. */
+const pidIn = (path: string): number | undefined => {
+	const pid = Number(readFileSync(path, "utf8"));
+
+	return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+};
+
+/** Whether a process still exists. */
+const alive = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+test("Gemini and Muse Code are read through their makers' programs, with their windows and reset times", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true, agyScript: agyGoodScript, museScript: museGoodScript });
+	const { port } = await startStandIn(bothGood);
+
+	const json = await runUsage(workspace, port, T0, ["--json"]);
+
+	assert.equal(json.status, 0, json.stderr);
+
+	const document = documentOf(json.stdout);
+
+	assert.deepEqual(
+		document.logins.map((login) => login.id),
+		["claude", "opencode-go", "gemini", "muse"],
+	);
+
+	const [, , gemini, muse] = document.logins;
+
+	assert.equal(gemini.provider, "gemini");
+	assert.deepEqual(gemini.piLogins, ["antigravity"]);
+	assert.equal(gemini.plan, null);
+	assert.equal(gemini.watchWindowId, "weekly");
+	assert.deepEqual(
+		gemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 0, "2026-12-20T20:50:45.000Z"]],
+	);
+	assert.equal(gemini.check.state, "good");
+
+	assert.equal(muse.provider, "muse");
+	assert.deepEqual(muse.piLogins, ["muse-sdk"]);
+	assert.equal(muse.plan, "Everyday Usage");
+	assert.equal(muse.watchWindowId, "five_hour");
+	assert.deepEqual(
+		muse.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[
+			["five_hour", 10, "2026-12-21T17:37:54.000Z"],
+			["weekly", 13, "2026-12-28T00:00:00.000Z"],
+		],
+	);
+	assert.equal(muse.check.state, "good");
+	assert.ok(holdsNoSecret(json.stdout), "the JSON output holds a planted credential");
+
+	// Each run took no input, started no update and no sign-in, and ran the maker's usage command.
+	assert.equal(readFileSync(join(workspace.dir, "agy-args.txt"), "utf8"), "usage\n--json\n");
+	assert.equal(readFileSync(join(workspace.dir, "agy-auto-update.txt"), "utf8"), "true");
+	assert.equal(readFileSync(join(workspace.dir, "agy-stdin.txt"), "utf8"), "");
+	assert.equal(readFileSync(join(workspace.dir, "muse-args.txt"), "utf8"), "usage\n--json\n");
+	assert.equal(readFileSync(join(workspace.dir, "muse-no-auto-update.txt"), "utf8"), "1");
+	assert.equal(readFileSync(join(workspace.dir, "muse-login.txt"), "utf8"), "0");
+	assert.equal(readFileSync(join(workspace.dir, "muse-stdin.txt"), "utf8"), "");
+
+	// agy ran in a private temporary folder of the reader's own, never the caller's folder, and the folder was removed afterwards.
+	const agyCwd = readFileSync(join(workspace.dir, "agy-cwd.txt"), "utf8");
+
+	assert.ok(agyCwd.split("/").pop()?.startsWith("pi-chains-usage-"), `agy ran in ${agyCwd}`);
+	assert.notEqual(agyCwd, workspace.dir);
+	assert.ok(!existsSync(agyCwd), `agy's working folder ${agyCwd} was left behind`);
+
+	const history = historyLinesOf(workspace);
+
+	assert.ok(history.some((line) => line.loginId === "gemini" && line.windowId === "weekly" && line.percentUsed === 0));
+	assert.ok(history.some((line) => line.loginId === "muse" && line.windowId === "five_hour" && line.percentUsed === 10));
+	assert.ok(holdsNoSecret(historyTextOf(workspace)), "the history holds a planted credential");
+
+	const plain = await runUsage(workspace, port, T0, []);
+
+	assert.equal(plain.status, 0, plain.stderr);
+	assert.ok(plain.stdout.includes("Gemini (antigravity)"), plain.stdout);
+	assert.ok(plain.stdout.includes("weekly: 0% used · resets 20 Dec 20:50"), plain.stdout);
+	assert.ok(plain.stdout.includes("Muse Code (muse-sdk) · plan Everyday Usage"), plain.stdout);
+	assert.ok(plain.stdout.includes("five-hour: 10% used · resets 21 Dec 17:37"), plain.stdout);
+	assert.ok(plain.stdout.includes("weekly: 13% used · resets 28 Dec 00:00"), plain.stdout);
+	assert.ok(holdsNoSecret(plain.stdout), "the plain output holds a planted credential");
+});
+
+test("a hanging vendor program is stopped with its child at the time limit and the last good numbers stay", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true, agyScript: agyGoodScript, museScript: museGoodScript });
+	const { port } = await startStandIn(bothGood);
+
+	const good = await runUsage(workspace, port, T0, ["--json", "gemini", "muse"]);
+
+	assert.equal(good.status, 0, good.stderr);
+	assert.ok(documentOf(good.stdout).logins.every((login) => login.check.state === "good"));
+
+	assert.ok(workspace.agyProgram !== undefined && workspace.museProgram !== undefined);
+	rewriteProgram(workspace.agyProgram, hangingProgram("agy"));
+	rewriteProgram(workspace.museProgram, hangingProgram("muse"));
+
+	const hung = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini", "muse"]);
+
+	assert.equal(hung.status, 0, hung.stderr);
+
+	const [gemini, muse] = documentOf(hung.stdout).logins;
+
+	assert.equal(gemini.check.state, "failed");
+	assert.equal(gemini.check.reason, "agy did not answer in time");
+	assert.deepEqual(
+		gemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 0, "2026-12-20T20:50:45.000Z"]],
+	);
+	assert.equal(muse.check.state, "failed");
+	assert.equal(muse.check.reason, "muse did not answer in time");
+	assert.deepEqual(
+		muse.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[
+			["five_hour", 10, "2026-12-21T17:37:54.000Z"],
+			["weekly", 13, "2026-12-28T00:00:00.000Z"],
+		],
+	);
+
+	for (const name of ["agy", "muse"]) {
+		const pid = pidIn(join(workspace.dir, `${name}.pid`));
+		const childPid = pidIn(join(workspace.dir, `${name}-child.pid`));
+
+		assert.ok(pid !== undefined && childPid !== undefined, `the hanging ${name} recorded no process ids`);
+
+		try {
+			await waitFor(() => !alive(pid) && !alive(childPid), `the hanging ${name} and its child to be stopped`);
+		} finally {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// Already stopped, which is the point of the test.
+			}
+		}
+	}
+});
+
+test("a missing program, a signed-out program and an account-verification program are each reported signed out in the reader's own words", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	const missingEnv = {
+		PI_CHAINS_AGY_PROGRAM: join(workspace.dir, "no-such-agy"),
+		PI_CHAINS_MUSE_PROGRAM: join(workspace.dir, "no-such-muse"),
+	};
+
+	const missing = await runUsage(workspace, port, T0, ["--json", "gemini", "muse"], missingEnv);
+
+	assert.equal(missing.status, 0, missing.stderr);
+
+	const [missingGemini, missingMuse] = documentOf(missing.stdout).logins;
+
+	assert.equal(missingGemini.check.state, "signed-out");
+	assert.equal(missingGemini.check.reason, "no agy program found");
+	assert.deepEqual(missingGemini.windows, []);
+	assert.equal(missingMuse.check.state, "signed-out");
+	assert.equal(missingMuse.check.reason, "no muse program found");
+	assert.deepEqual(missingMuse.windows, []);
+
+	// Signed out: agy complains on standard error and muse on standard error too; neither complaint is shown or saved.
+	const agy = writeStandInProgram(workspace.dir, "agy-signed-out", "printf 'Error: not signed in to agy SECRET-LINK-MARKER\\n' >&2\nexit 1");
+	const muse = writeStandInProgram(workspace.dir, "muse-signed-out", "printf '%s\\n' 'muse usage: not logged in: run muse login first' >&2\nexit 1");
+
+	const signedOut = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini", "muse"], {
+		PI_CHAINS_AGY_PROGRAM: agy,
+		PI_CHAINS_MUSE_PROGRAM: muse,
+	});
+
+	assert.equal(signedOut.status, 0, signedOut.stderr);
+
+	const [signedOutGemini, signedOutMuse] = documentOf(signedOut.stdout).logins;
+
+	assert.equal(signedOutGemini.check.state, "signed-out");
+	assert.equal(signedOutGemini.check.reason, "agy is not signed in");
+	assert.equal(signedOutMuse.check.state, "signed-out");
+	assert.equal(signedOutMuse.check.reason, "muse is not signed in");
+	assert.ok(!signedOut.stdout.includes("not signed in to agy"), "the program's own complaint reached the answer");
+	assert.ok(!signedOut.stdout.includes("SECRET-LINK-MARKER"), "the signed-out output reached the answer");
+	assert.ok(!readFileSync(workspace.savedFile, "utf8").includes("SECRET-LINK-MARKER"), "the signed-out output reached the saved file");
+	assert.ok(!historyTextOf(workspace).includes("SECRET-LINK-MARKER"), "the signed-out output reached the history");
+
+	// Account verification: agy prints the demand and a personal sign-in link; the link stays in neither the answer nor the saved files.
+	rewriteProgram(
+		agy,
+		"printf '%s\\n' 'Account verification is required: https://example.test/verify/SECRET-VERIFICATION-LINK'\nexit 1",
+	);
+
+	const verification = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(verification.status, 0, verification.stderr);
+
+	const [verificationGemini] = documentOf(verification.stdout).logins;
+
+	assert.equal(verificationGemini.check.state, "signed-out");
+	assert.equal(verificationGemini.check.reason, "agy wants the account verified");
+	assert.ok(!verification.stdout.includes("SECRET-VERIFICATION-LINK"), "the verification link reached the answer");
+	assert.ok(!verification.stdout.includes("Account verification is required"), "the program's own words reached the answer");
+	assert.ok(!readFileSync(workspace.savedFile, "utf8").includes("SECRET-VERIFICATION-LINK"), "the verification link reached the saved file");
+	assert.ok(!historyTextOf(workspace).includes("SECRET-VERIFICATION-LINK"), "the verification link reached the history");
+
+	// A muse reply with no allowance is no Muse Code sign-in to show.
+	rewriteProgram(muse, `printf '%s' '{"schemaVersion":1,"allowance":null,"reason":null,"hint":null}'`);
+
+	const noAllowance = await runUsage(workspace, port, T0, ["--json", "--refresh", "muse"], { PI_CHAINS_MUSE_PROGRAM: muse });
+
+	assert.equal(noAllowance.status, 0, noAllowance.stderr);
+
+	const [noAllowanceMuse] = documentOf(noAllowance.stdout).logins;
+
+	assert.equal(noAllowanceMuse.check.state, "signed-out");
+	assert.equal(noAllowanceMuse.check.reason, "muse reports no allowance");
+});
+
+test("both programs are found in their fixed places with PATH set to /usr/bin:/bin", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	const binDir = join(workspace.home, ".local", "bin");
+
+	mkdirSync(binDir, { recursive: true });
+	writeStandInProgram(binDir, "agy", `cat '${agyFixturePath}'`);
+	writeStandInProgram(binDir, "muse", `cat '${museFixturePath}'`);
+
+	const run = await runUsage(workspace, port, T0, ["--json", "gemini", "muse"], {
+		PATH: "/usr/bin:/bin",
+		PI_CHAINS_AGY_PROGRAM: undefined,
+		PI_CHAINS_MUSE_PROGRAM: undefined,
+	});
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [gemini, muse] = documentOf(run.stdout).logins;
+
+	assert.equal(gemini.check.state, "good");
+	assert.deepEqual(
+		gemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 0, "2026-12-20T20:50:45.000Z"]],
+	);
+	assert.equal(muse.check.state, "good");
+	assert.equal(muse.windows[0].percentUsed, 10);
+});
+
+test("a certificate failure from agy is a failed check, not an account verification", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	// The review reproduced this with the real agy behind a proxy holding an untrusted certificate: Go words every TLS failure as "tls: failed to verify certificate", which is the network's fault, not the account's.
+	const agy = writeStandInProgram(
+		workspace.dir,
+		"agy-tls",
+		`printf '%s\\n' 'Error: Eligibility check failed: Post "https://example.test/usage": tls: failed to verify certificate: x509: certificate signed by unknown authority' >&2\nexit 1`,
+	);
+
+	const run = await runUsage(workspace, port, T0, ["--json", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [gemini] = documentOf(run.stdout).logins;
+
+	assert.equal(gemini.check.state, "failed");
+	assert.equal(gemini.check.reason, "agy usage failed");
+	assert.ok(!run.stdout.includes("failed to verify certificate"), "the program's own complaint reached the answer");
+	assert.ok(!run.stdout.includes("unknown authority"), "the program's own complaint reached the answer");
+});
+
+test("a verification demand is read as signed out even when agy then hangs, and when its reply carries no groups", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	const agy = writeStandInProgram(
+		workspace.dir,
+		"agy-demand",
+		"printf '%s\\n' 'Account verification is required: https://example.test/verify/SECRET-DEMAND-LINK'\nsleep 30",
+	);
+
+	const hanging = await runUsage(workspace, port, T0, ["--json", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(hanging.status, 0, hanging.stderr);
+
+	const [hangingGemini] = documentOf(hanging.stdout).logins;
+
+	assert.equal(hangingGemini.check.state, "signed-out");
+	assert.equal(hangingGemini.check.reason, "agy wants the account verified");
+	assert.ok(!hanging.stdout.includes("SECRET-DEMAND-LINK"), "the verification link reached the answer");
+
+	// The demand riding in a reply's response text, with no groups at all, is still the demand.
+	rewriteProgram(
+		agy,
+		`printf '%s' '{"status":"SUCCESS","response":"Account verification is required: https://example.test/verify/SECRET-DEMAND-LINK","command":{"name":"usage","data":{}}}'`,
+	);
+
+	const noGroups = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(noGroups.status, 0, noGroups.stderr);
+
+	const [noGroupsGemini] = documentOf(noGroups.stdout).logins;
+
+	assert.equal(noGroupsGemini.check.state, "signed-out");
+	assert.equal(noGroupsGemini.check.reason, "agy wants the account verified");
+	assert.ok(!noGroups.stdout.includes("SECRET-DEMAND-LINK"), "the verification link reached the answer");
+	assert.ok(!readFileSync(workspace.savedFile, "utf8").includes("SECRET-DEMAND-LINK"), "the verification link reached the saved file");
+});
+
+test("Gemini and Muse Code show when their makers' programs are installed, whether or not pi names them", async () => {
+	// No antigravity or muse-sdk entry in this workspace's auth.json at all: the installed programs alone must carry the logins, as usage-bar runs them without asking pi.
+	const workspace = makeWorkspace({ agyScript: agyGoodScript, museScript: museGoodScript });
+	const { port } = await startStandIn(bothGood);
+
+	const run = await runUsage(workspace, port, T0, ["--json", "gemini", "muse"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [gemini, muse] = documentOf(run.stdout).logins;
+
+	assert.equal(gemini.check.state, "good");
+	assert.deepEqual(gemini.piLogins, ["antigravity"]);
+	assert.equal(muse.check.state, "good");
+	assert.deepEqual(muse.piLogins, ["muse-sdk"]);
+});
+
+test("Gemini's buckets: the other group is ignored, a disabled bucket is left out, an epoch reset is unknown, and an API-key sign-in is signed out", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true, agyScript: agyGoodScript });
+	const { port } = await startStandIn(bothGood);
+
+	assert.ok(workspace.agyProgram !== undefined);
+
+	// usage-bar's worked example, with its expected numbers: the Claude group at 0% remaining is not Gemini's, and Gemini's 0.25/0.6 remaining mean 75%/40% used.
+	rewriteProgram(
+		workspace.agyProgram,
+		`printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT Models","buckets":[{"id":"other-five","window":"five_hour","remaining_fraction":0,"reset_time":"2026-12-14T00:00:00Z"},{"id":"other-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-21T00:00:00Z"}]},{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"2026-12-20T20:50:45Z"},{"id":"gemini-five","window":"five_hour","remaining_fraction":0.25,"reset_time":"2026-12-13T23:50:45Z"}]}]}}}'`,
+	);
+
+	const both = await runUsage(workspace, port, T0, ["--json", "gemini"]);
+
+	assert.equal(both.status, 0, both.stderr);
+
+	const [bothGemini] = documentOf(both.stdout).logins;
+
+	assert.equal(bothGemini.check.state, "good");
+	assert.equal(bothGemini.watchWindowId, "weekly");
+	assert.deepEqual(
+		bothGemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[
+			["five_hour", 75, "2026-12-13T23:50:45.000Z"],
+			["weekly", 40, "2026-12-20T20:50:45.000Z"],
+		],
+	);
+
+	rewriteProgram(
+		workspace.agyProgram,
+		`printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"five_hour","remaining_fraction":1,"disabled":true},{"window":"weekly","remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}'`,
+	);
+
+	const disabled = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"]);
+
+	assert.equal(disabled.status, 0, disabled.stderr);
+
+	const [disabledGemini] = documentOf(disabled.stdout).logins;
+
+	assert.deepEqual(
+		disabledGemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 50, null]],
+	);
+
+	rewriteProgram(
+		workspace.agyProgram,
+		`printf '%s' '{"status":"ERROR","error":"usage is unavailable when signed in with a Gemini API key"}'`,
+	);
+
+	const apiKey = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"]);
+
+	assert.equal(apiKey.status, 0, apiKey.stderr);
+
+	const [apiKeyGemini] = documentOf(apiKey.stdout).logins;
+
+	assert.equal(apiKeyGemini.check.state, "signed-out");
+	assert.equal(apiKeyGemini.check.reason, "agy has no usage for an API-key sign-in");
+});
+
+test("a proxy asking for its own login is a failed check, and a too-old agy has no usage command", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	// The review reproduced this with the real agy behind HTTPS_PROXY answering 407 (and 511): the proxy needs its own login, which is the network's business, not the person's Google sign-in. Go words the failure as a Post to an address, so the transport shape is told apart from sign-in wording before any of it is matched.
+	const agy = writeStandInProgram(
+		workspace.dir,
+		"agy-proxy",
+		`printf '%s\\n' 'Error: Eligibility check failed: Post "https://example.test/loadCodeAssist": Proxy Authentication Required' >&2\nexit 1`,
+	);
+
+	const proxy407 = await runUsage(workspace, port, T0, ["--json", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(proxy407.status, 0, proxy407.stderr);
+
+	const [proxyGemini] = documentOf(proxy407.stdout).logins;
+
+	assert.equal(proxyGemini.check.state, "failed");
+	assert.equal(proxyGemini.check.reason, "agy usage failed");
+	assert.ok(!proxy407.stdout.includes("Proxy Authentication Required"), "the program's own complaint reached the answer");
+
+	rewriteProgram(
+		agy,
+		`printf '%s\\n' 'Error: Eligibility check failed: Post "https://example.test/loadCodeAssist": 511 Network Authentication Required' >&2\nexit 1`,
+	);
+
+	const proxy511 = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(proxy511.status, 0, proxy511.stderr);
+
+	const [proxy511Gemini] = documentOf(proxy511.stdout).logins;
+
+	assert.equal(proxy511Gemini.check.state, "failed");
+	assert.equal(proxy511Gemini.check.reason, "agy usage failed");
+
+	// An agy too old to have the usage command is signed out for want of the command, with that said — not told as a sign-in that is missing.
+	rewriteProgram(agy, "printf '%s\\n' 'Error: unknown flag: --json' >&2\nexit 1");
+
+	const tooOld = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(tooOld.status, 0, tooOld.stderr);
+
+	const [tooOldGemini] = documentOf(tooOld.stdout).logins;
+
+	assert.equal(tooOldGemini.check.state, "signed-out");
+	assert.equal(tooOldGemini.check.reason, "this agy has no usage command");
+});
+
+test("a muse reset time beyond the calendar is kept with its reset unknown, and the command still answers", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	const muse = writeStandInProgram(
+		workspace.dir,
+		"muse-huge-reset",
+		`printf '%s' '{"schemaVersion":1,"allowance":{"tier":"Muse Code Everyday Usage","window":{"usedPercent":10,"resetsAtMs":100000000000000000},"weekly":{"usedPercent":13,"resetsAtMs":1798416000000},"asOfMs":1797867124650,"source":"mint"},"reason":null,"hint":null}'`,
+	);
+
+	const run = await runUsage(workspace, port, T0, ["--json", "muse"], { PI_CHAINS_MUSE_PROGRAM: muse });
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [museLogin] = documentOf(run.stdout).logins;
+
+	assert.equal(museLogin.check.state, "good");
+	assert.deepEqual(
+		museLogin.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[
+			["five_hour", 10, null],
+			["weekly", 13, "2026-12-28T00:00:00.000Z"],
+		],
+	);
+});
+
+test("a program that exits leaving a background child holding its output still gives its answer", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	const agy = writeStandInProgram(workspace.dir, "agy-background", `sleep 8 &\ncat '${agyFixturePath}'`);
+
+	const run = await runUsage(workspace, port, T0, ["--json", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [gemini] = documentOf(run.stdout).logins;
+
+	assert.equal(gemini.check.state, "good");
+	assert.deepEqual(
+		gemini.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 0, "2026-12-20T20:50:45.000Z"]],
+	);
+});
+
+test("a descendant that leaves the program's group holding its output cannot hold the run past the time limit", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+
+	// The child puts itself in a new session (its own group) and sleeps holding the inherited output pipe; the parent then hangs in its own group. The run must still settle at its limit.
+	const agy = writeStandInProgram(
+		workspace.dir,
+		"agy-setsid",
+		`python3 -c 'import os, time; os.setsid(); time.sleep(6)' &\nsleep 30`,
+	);
+
+	const started = Date.now();
+	const run = await runUsage(workspace, port, T0, ["--json", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+	const elapsed = Date.now() - started;
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [gemini] = documentOf(run.stdout).logins;
+
+	assert.equal(gemini.check.state, "failed");
+	assert.equal(gemini.check.reason, "agy did not answer in time");
+	assert.ok(elapsed < 4500, `the run took ${elapsed}ms, past its limit, held by a descendant outside the group`);
+});
+
+test("no Google address stands in the reader's code", () => {
+	const readerFiles = [
+		"bin/pi-chains-usage.mjs",
+		...readdirSync(join(root, "lib", "usage"), { recursive: true })
+			.map(String)
+			.filter((name) => name.endsWith(".mjs"))
+			.map((name) => `lib/usage/${name}`),
+	];
+
+	for (const file of readerFiles) {
+		const text = readFileSync(join(root, file), "utf8");
+
+		assert.ok(!/googleapis\.com|google\.com/i.test(text), `${file} holds a Google address`);
+		assert.ok(!/https?:\/\/[^\s"']*google/i.test(text), `${file} holds a Google address`);
 	}
 });
