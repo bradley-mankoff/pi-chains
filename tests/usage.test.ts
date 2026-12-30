@@ -33,6 +33,16 @@ const SECRET_BRIDGE_KEY = "SECRET-BRIDGE-KEY";
 const SECRET_GO_KEY = "SECRET-GO-KEY";
 const SECRET_GEMINI_TOKEN = "SECRET-GEMINI-TOKEN";
 const SECRET_MUSE_KEY = "SECRET-MUSE-KEY";
+const SECRET_CODEX_A = "SECRET-CODEX-A";
+const SECRET_CODEX_B = "SECRET-CODEX-B";
+const SECRET_OR_KEY = "sk-or-SECRET-OR-KEY";
+const SECRET_OR_FREE_KEY = "sk-or-SECRET-OR-FREE-KEY";
+const SECRET_OR_CMD_KEY = "sk-or-SECRET-OR-CMD-KEY";
+const SECRET_OR_ENV_KEY = "sk-or-SECRET-OR-ENV-KEY";
+const SECRET_TH_KEY = "SECRET-TH-KEY";
+const SECRET_TH_SECOND_KEY = "SECRET-TH-SECOND-KEY";
+const SECRET_TH_CMD_KEY = "SECRET-TH-CMD-KEY";
+const SECRET_TH_ENV_KEY = "SECRET-TH-ENV-KEY";
 
 /** The pinned "now" every test starts from: 2026-10-23 midday, as in the captured replies below. */
 const T0 = Date.parse("2026-10-23T12:00:00.000Z");
@@ -59,6 +69,9 @@ const readFixture = (name: string): JsonObject => {
 const claudeBody = readFixture("claude-usage.json");
 const openCodeGoBody = readFixture("opencode-go-usage.json");
 const claudeNullResetBody = readFixture("claude-usage-null-reset.json");
+const codexBody = readFixture("codex-usage.json");
+const openRouterBody = readFixture("openrouter-credits.json");
+const tokenHarborBody = readFixture("tokenharbor-allowance.json");
 
 /** One request the stand-in service received, as far as these tests read it. */
 type SeenRequest = { path: string; authorization: string | undefined };
@@ -75,7 +88,8 @@ type UsageDocument = {
 		accountName: string | null;
 		watchWindowId: string;
 		windows: Array<{ id: string; percentUsed: number; resetsAt: string | null; checkedAt: string }>;
-		balance: unknown;
+		balance: { remaining?: number; totalCredits?: number; totalUsage?: number; checkedAt?: string } | null;
+		freeAllowance: { spent: boolean | null; percentUsed: number | null; resetsAt: string | null; checkedAt?: string } | null;
 		check: { state: string; checkedAt?: string; reason?: string };
 	}>;
 };
@@ -84,7 +98,8 @@ type UsageDocument = {
 const liveDirs = new Set<string>();
 const liveServers = new Set<Server>();
 
-afterEach(async () => {
+/** Close every stand-in service and remove every temporary home now running. */
+const cleanupLive = async (): Promise<void> => {
 	for (const server of liveServers) {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => {
@@ -99,7 +114,9 @@ afterEach(async () => {
 	}
 
 	liveDirs.clear();
-});
+};
+
+afterEach(cleanupLive);
 
 /** Write one stand-in `security` program: it prints one Keychain item's credentials as JSON, as Claude Code stores them. */
 const writeSecurityProgram = (dir: string, accessToken: string, expiresAt: number): string => {
@@ -258,6 +275,9 @@ const runEnv = (workspace: Workspace, port: number, now: number, overrides?: Rec
 		PI_CODING_AGENT_DIR: workspace.agentDir,
 		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
 		PI_CHAINS_OPENCODE_GO_USAGE_URL: `http://127.0.0.1:${port}/opencode`,
+		PI_CHAINS_CODEX_USAGE_URL: `http://127.0.0.1:${port}/codex`,
+		PI_CHAINS_OPENROUTER_USAGE_URL: `http://127.0.0.1:${port}/openrouter`,
+		PI_CHAINS_TOKEN_HARBOR_USAGE_URL: `http://127.0.0.1:${port}/tokenharbor`,
 		PI_CHAINS_SECURITY_PROGRAM: workspace.securityProgram,
 		PI_CHAINS_USAGE_TEST_NOW_MS: String(now),
 		PI_CHAINS_USAGE_TEST_TIMEOUT_MS: "1500",
@@ -266,6 +286,8 @@ const runEnv = (workspace: Workspace, port: number, now: number, overrides?: Rec
 	// A stand-in place only where the workspace planted one; elsewhere a place that does not stand, so a Mac with the real programs installed cannot leak them into a test that did not ask for them.
 	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
 	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
+	// The real OPENROUTER_API_KEY of the Mac running the tests is itself an OpenRouter login: it stands only where a test plants it through an override.
+	delete env.OPENROUTER_API_KEY;
 
 	for (const [name, value] of Object.entries(overrides ?? {})) {
 		if (value === undefined) {
@@ -352,6 +374,8 @@ const isUsageDocument = (value: unknown): value is UsageDocument =>
 					(window.resetsAt === null || typeof window.resetsAt === "string") &&
 					typeof window.checkedAt === "string",
 			) &&
+			(login.balance === null || isRecord(login.balance)) &&
+			(login.freeAllowance === null || isRecord(login.freeAllowance)) &&
 			isRecord(login.check) &&
 			typeof login.check.state === "string" &&
 			(login.check.checkedAt === undefined || typeof login.check.checkedAt === "string") &&
@@ -436,17 +460,21 @@ const duckDbQueryRowsOf = (sql: string): { rows: Array<QueryRow> } | { problem: 
 	};
 };
 
-/** One line of the usage history file, as these tests read it: one changed window reading. */
+/** One line of the usage history file, as these tests read it: one changed reading — a window, a balance, or Token Harbor's free allowance. */
 type HistoryLine = {
 	checkedAt: string;
 	loginId: string;
 	piLogins: Array<string>;
 	plan: string | null;
 	windowId: string;
-	percentUsed: number;
+	percentUsed: number | null;
 	resetsAt: string | null;
 	source: string;
 	previousPercentLastSeenAt: string | null;
+	balanceRemaining?: number;
+	balanceTotalCredits?: number;
+	balanceTotalUsage?: number;
+	freeSpent?: boolean | null;
 };
 
 /** Whether a parsed history line holds every field these tests read, with its types. */
@@ -458,7 +486,7 @@ const isHistoryLine = (value: unknown): value is HistoryLine =>
 	value.piLogins.every((name) => typeof name === "string") &&
 	(value.plan === null || typeof value.plan === "string") &&
 	typeof value.windowId === "string" &&
-	typeof value.percentUsed === "number" &&
+	(value.percentUsed === null || typeof value.percentUsed === "number") &&
 	(value.resetsAt === null || typeof value.resetsAt === "string") &&
 	typeof value.source === "string" &&
 	(value.previousPercentLastSeenAt === null || typeof value.previousPercentLastSeenAt === "string");
@@ -505,6 +533,58 @@ const openCodeGoReplyOf = (rollingPercent: number, rollingResetsAt: string): Jso
 	return body;
 };
 
+/** A Codex access token carrying one seat's email in its profile claim, unsigned as in a fixture: the reader reads the email, never the signature. The last segment stands in for the signature and for the planted secret these tests plant, so each seat's token differs. */
+const codexTokenOf = (email: string, secret: string): string => {
+	const payload = Buffer.from(JSON.stringify({ "https://api.openai.com/profile": { email } }), "utf8").toString("base64url");
+
+	return `e30.${payload}.${secret}`;
+};
+
+/** Add entries to a workspace's auth.json, as a person signing in another login there would. */
+const addAuthEntries = (workspace: Workspace, entries: JsonObject): void => {
+	const authPath = join(workspace.agentDir, "auth.json");
+	const parsed: unknown = JSON.parse(readFileSync(authPath, "utf8"));
+
+	assert.ok(isRecord(parsed));
+	writeFileSync(authPath, JSON.stringify({ ...parsed, ...entries }));
+};
+
+/** Add providers to a workspace's models.json, as a person configuring another provider there would. */
+const addModelProviders = (workspace: Workspace, providers: JsonObject): void => {
+	const modelsPath = join(workspace.agentDir, "models.json");
+	const parsed: unknown = JSON.parse(readFileSync(modelsPath, "utf8"));
+
+	assert.ok(isRecord(parsed) && isRecord(parsed.providers));
+	writeFileSync(modelsPath, JSON.stringify({ ...parsed, providers: { ...parsed.providers, ...providers } }));
+};
+
+/** Codex's captured reply with its two windows' slots swapped: the weekly length stands in the primary slot and the five-hour length in the secondary. */
+const codexSwappedBody = (): JsonObject => {
+	const body = structuredClone(codexBody);
+
+	assert.ok(isRecord(body.rate_limit));
+	const primary = body.rate_limit.primary_window;
+	const secondary = body.rate_limit.secondary_window;
+
+	body.rate_limit.primary_window = secondary;
+	body.rate_limit.secondary_window = primary;
+
+	return body;
+};
+
+/** OpenRouter's credits reply with dollar amounts set. */
+const openRouterReplyOf = (totalCredits: number, totalUsage: number): JsonObject => ({ data: { total_credits: totalCredits, total_usage: totalUsage } });
+
+/** Token Harbor's captured allowance reply with the free allowance's spent flag and percent set. */
+const tokenHarborReplyOf = (freeSpent: boolean, freePercent: number): JsonObject => {
+	const body = structuredClone(tokenHarborBody);
+
+	body.exhausted = freeSpent;
+	body.used_pct = freePercent;
+
+	return body;
+};
+
 /** Whether a printed time is within a few seconds of the pinned time it belongs to (the real seconds the check took may pass). */
 const nearTime = (iso: string, ms: number): boolean => Math.abs(Date.parse(iso) - ms) < 5000;
 
@@ -528,7 +608,24 @@ const waitFor = async (condition: () => boolean | Promise<boolean>, description:
 
 /** Whether any planted credential appears in a text. */
 const holdsNoSecret = (text: string): boolean =>
-	![SECRET_PI_TOKEN, SECRET_KEYCHAIN_TOKEN, SECRET_BRIDGE_KEY, SECRET_GO_KEY, SECRET_GEMINI_TOKEN, SECRET_MUSE_KEY].some((secret) => text.includes(secret));
+	![
+		SECRET_PI_TOKEN,
+		SECRET_KEYCHAIN_TOKEN,
+		SECRET_BRIDGE_KEY,
+		SECRET_GO_KEY,
+		SECRET_GEMINI_TOKEN,
+		SECRET_MUSE_KEY,
+		SECRET_CODEX_A,
+		SECRET_CODEX_B,
+		SECRET_OR_KEY,
+		SECRET_OR_FREE_KEY,
+		SECRET_OR_CMD_KEY,
+		SECRET_OR_ENV_KEY,
+		SECRET_TH_KEY,
+		SECRET_TH_SECOND_KEY,
+		SECRET_TH_CMD_KEY,
+		SECRET_TH_ENV_KEY,
+	].some((secret) => text.includes(secret));
 
 test("the command prints both logins in plain words and as the documented JSON schema", async () => {
 	const workspace = makeWorkspace();
@@ -907,12 +1004,19 @@ test("a too-many-requests reply that names no wait is left alone for five minute
 	assert.equal((await runUsage(workspace, port, T0, ["--json"])).status, 0);
 	assert.equal(requestsAt(seen, "/claude"), 1);
 
-	// One minute on, asked to check now: still inside the unnamed five minutes, so no request.
-	const run = await runUsage(workspace, port, T0 + MINUTE + 1000, ["--json", "--refresh"]);
+	// Just before the five minutes are over, asked to check now: still parked, so no request.
+	const before = await runUsage(workspace, port, T0 + 295_000, ["--json", "--refresh"]);
 
-	assert.equal(run.status, 0, run.stderr);
+	assert.equal(before.status, 0, before.stderr);
 	assert.equal(requestsAt(seen, "/claude"), 1);
-	assert.equal(documentOf(run.stdout).logins[0].check.state, "failed");
+	assert.equal(documentOf(before.stdout).logins[0].check.state, "failed");
+
+	// Just after they are over, the next asker checks again: exactly one new request, which is refused again.
+	const after = await runUsage(workspace, port, T0 + 310_000, ["--json", "--refresh"]);
+
+	assert.equal(after.status, 0, after.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 2);
+	assert.equal(documentOf(after.stdout).logins[0].check.state, "failed");
 });
 
 test("names on the command line pick the logins asked for, by login id or pi login name", async () => {
@@ -1645,6 +1749,11 @@ test("the README's DuckDB query reads the history file the reader wrote", async 
 	const outcome = duckDbQueryRowsOf(sql);
 
 	if (outcome === undefined) {
+		// A skipped test's afterEach hook does not run, so the stand-in service this
+		// test started would hold the test process open forever: clean up here, so the
+		// skip is where the run ends.
+		await cleanupLive();
+
 		t.skip("no DuckDB could be found here (no duckdb program, and uv run --with duckdb did not run)");
 
 		return;
@@ -2285,5 +2394,925 @@ test("no Google address stands in the reader's code", () => {
 
 		assert.ok(!/googleapis\.com|google\.com/i.test(text), `${file} holds a Google address`);
 		assert.ok(!/https?:\/\/[^\s"']*google/i.test(text), `${file} holds a Google address`);
+	}
+});
+
+test("two Codex seats each have their own entry, and a refused seat leaves the other's numbers in place", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+	const tokenB = codexTokenOf("b-seat@example.com", SECRET_CODEX_B);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+		"codex-b": { type: "oauth", access: tokenB, accountId: "acct-b", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let refuseA = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			if (refuseA && request.headers.authorization === `Bearer ${tokenA}`) {
+				sendJson(response, 401, { error: "nope" });
+			} else {
+				sendJson(response, 200, codexBody);
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogins = documentOf(seeded.stdout).logins;
+
+	assert.deepEqual(
+		seededLogins.map((login) => login.id).sort(),
+		["codex:codex-b", "codex:openai-codex"],
+	);
+
+	for (const login of seededLogins) {
+		assert.equal(login.provider, "codex");
+		assert.equal(login.watchWindowId, "five_hour");
+		assert.equal(login.plan, "team");
+		assert.deepEqual(
+			login.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+			[
+				["five_hour", 42, "2026-10-23T23:41:53.000Z"],
+				["weekly", 7, "2026-10-30T18:41:53.000Z"],
+			],
+		);
+		assert.equal(login.check.state, "good");
+	}
+
+	assert.equal(seededLogins.find((login) => login.id === "codex:openai-codex")?.accountName, "a-seat@example.com");
+	assert.equal(seededLogins.find((login) => login.id === "codex:codex-b")?.accountName, "b-seat@example.com");
+	assert.deepEqual(seededLogins.find((login) => login.id === "codex:openai-codex")?.piLogins, ["openai-codex"]);
+	assert.deepEqual(seededLogins.find((login) => login.id === "codex:codex-b")?.piLogins, ["codex-b"]);
+
+	refuseA = true;
+
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [seatB, seatA] = [...documentOf(run.stdout).logins].sort((left, right) => left.id.localeCompare(right.id));
+
+	assert.equal(seatA.check.state, "signed-out");
+	assert.match(seatA.check.reason ?? "", /401/);
+	assert.equal(seatA.windows[0].percentUsed, 42);
+	assert.ok(nearTime(seatA.windows[0].checkedAt, T0));
+	assert.equal(seatB.check.state, "good");
+	assert.equal(seatB.windows[0].percentUsed, 42);
+	assert.ok(nearTime(seatB.windows[0].checkedAt, T0 + 90_000));
+	assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
+	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+});
+
+test("Codex windows are known by their length when the reply lists them in either order", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let swapped = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			sendJson(response, 200, swapped ? codexSwappedBody() : codexBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const normal = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(normal.status, 0, normal.stderr);
+
+	const normalLogin = documentOf(normal.stdout).logins[0];
+
+	assert.deepEqual(
+		normalLogin.windows.map((window) => [window.id, window.percentUsed]),
+		[
+			["five_hour", 42],
+			["weekly", 7],
+		],
+	);
+
+	swapped = true;
+
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const login = documentOf(run.stdout).logins[0];
+
+	assert.deepEqual(
+		login.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[
+			["five_hour", 42, "2026-10-23T23:41:53.000Z"],
+			["weekly", 7, "2026-10-30T18:41:53.000Z"],
+		],
+	);
+});
+
+test("two OpenRouter logins each have their own entry, and a refused key leaves the other's balance in place", async () => {
+	const workspace = makeWorkspace();
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+		orfree: { type: "api_key", key: SECRET_OR_FREE_KEY },
+	});
+
+	let refuseFirst = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/openrouter") {
+			if (refuseFirst && request.headers.authorization === `Bearer ${SECRET_OR_KEY}`) {
+				sendJson(response, 401, { error: "nope" });
+			} else {
+				sendJson(response, 200, openRouterReplyOf(20, 4));
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "openrouter"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogins = documentOf(seeded.stdout).logins;
+
+	assert.deepEqual(
+		seededLogins.map((login) => login.id).sort(),
+		["openrouter:openrouter", "openrouter:orfree"],
+	);
+
+	for (const login of seededLogins) {
+		assert.equal(login.provider, "openrouter");
+		assert.equal(login.watchWindowId, "balance");
+		assert.deepEqual(login.windows, []);
+		assert.equal(login.balance?.remaining, 16);
+		assert.equal(login.balance?.totalCredits, 20);
+		assert.equal(login.balance?.totalUsage, 4);
+		assert.ok(login.balance?.checkedAt !== undefined && nearTime(login.balance.checkedAt, T0));
+		assert.equal(login.check.state, "good");
+	}
+
+	refuseFirst = true;
+
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "openrouter"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const refused = documentOf(run.stdout).logins.find((login) => login.id === "openrouter:openrouter");
+	const other = documentOf(run.stdout).logins.find((login) => login.id === "openrouter:orfree");
+
+	assert.ok(refused !== undefined && other !== undefined);
+	assert.equal(refused.check.state, "signed-out");
+	assert.match(refused.check.reason ?? "", /401/);
+	assert.equal(refused.balance?.remaining, 16);
+	assert.ok(refused.balance?.checkedAt !== undefined && nearTime(refused.balance.checkedAt, T0));
+	assert.equal(other.check.state, "good");
+	assert.equal(other.balance?.remaining, 16);
+	assert.ok(other.balance?.checkedAt !== undefined && nearTime(other.balance.checkedAt, T0 + 90_000));
+	assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
+	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+});
+
+test("Token Harbor's captured reply shows the Pass percent apart from whether the free allowance is spent", async () => {
+	const workspace = makeWorkspace();
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_KEY,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/tokenharbor") {
+			sendJson(response, 200, tokenHarborBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const run = await runUsage(workspace, port, T0, ["--json", "tokenharbor"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const login = documentOf(run.stdout).logins[0];
+
+	assert.equal(login.provider, "tokenharbor");
+	assert.equal(login.watchWindowId, "weekly");
+	assert.equal(login.plan, "Agent Pass");
+	assert.deepEqual(login.piLogins, ["tokenharbor"]);
+	assert.deepEqual(
+		login.windows.map((window) => [window.id, window.percentUsed, window.resetsAt]),
+		[["weekly", 16, "2026-12-27T01:52:31.044Z"]],
+	);
+	assert.equal(login.freeAllowance?.spent, false);
+	assert.equal(login.freeAllowance?.percentUsed, 4);
+	assert.equal(login.freeAllowance?.resetsAt, "2026-12-27T01:52:31.044Z");
+	assert.ok(login.freeAllowance?.checkedAt !== undefined && nearTime(login.freeAllowance.checkedAt, T0));
+	assert.equal(login.balance, null);
+	assert.equal(login.check.state, "good");
+
+	const plain = await runUsage(workspace, port, T0 + 30_000, ["tokenharbor"]);
+
+	assert.equal(plain.status, 0, plain.stderr);
+	assert.ok(plain.stdout.includes("weekly: 16% used"), plain.stdout);
+	assert.ok(plain.stdout.includes("free allowance: not spent"), plain.stdout);
+	assert.ok(holdsNoSecret(plain.stdout), "the plain output holds a planted credential");
+});
+
+test("two Token Harbor logins each have their own entry, and a refused key leaves the other's numbers in place", async () => {
+	const workspace = makeWorkspace();
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_KEY,
+			models: [{ id: "muse-test" }],
+		},
+		"harbor-two": {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_SECOND_KEY,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	let refuseFirst = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/tokenharbor") {
+			if (refuseFirst && request.headers.authorization === `Bearer ${SECRET_TH_KEY}`) {
+				sendJson(response, 401, { error: "nope" });
+			} else {
+				sendJson(response, 200, tokenHarborBody);
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "tokenharbor"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogins = documentOf(seeded.stdout).logins;
+
+	assert.deepEqual(
+		seededLogins.map((login) => login.id).sort(),
+		["tokenharbor:harbor-two", "tokenharbor:tokenharbor"],
+	);
+
+	for (const login of seededLogins) {
+		assert.equal(login.watchWindowId, "weekly");
+		assert.equal(login.windows[0].percentUsed, 16);
+		assert.equal(login.freeAllowance?.spent, false);
+		assert.equal(login.check.state, "good");
+	}
+
+	refuseFirst = true;
+
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "tokenharbor"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const refused = documentOf(run.stdout).logins.find((login) => login.id === "tokenharbor:tokenharbor");
+	const other = documentOf(run.stdout).logins.find((login) => login.id === "tokenharbor:harbor-two");
+
+	assert.ok(refused !== undefined && other !== undefined);
+	assert.deepEqual(refused.piLogins, ["tokenharbor"]);
+	assert.deepEqual(other.piLogins, ["harbor-two"]);
+	assert.equal(refused.check.state, "signed-out");
+	assert.match(refused.check.reason ?? "", /401/);
+	assert.equal(refused.windows[0].percentUsed, 16);
+	assert.ok(nearTime(refused.windows[0].checkedAt, T0));
+	assert.equal(refused.freeAllowance?.spent, false);
+	assert.equal(other.check.state, "good");
+	assert.equal(other.windows[0].percentUsed, 16);
+	assert.ok(nearTime(other.windows[0].checkedAt, T0 + 90_000));
+	assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
+	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+});
+
+test("an OpenRouter key written as text, as a command and as an environment variable is each found, and none appears anywhere", async () => {
+	const workspace = makeWorkspace();
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+	});
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/openrouter") {
+			sendJson(response, 200, openRouterBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const text = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"]);
+
+	assert.equal(text.status, 0, text.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_KEY}`);
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: `!printf %s ${SECRET_OR_CMD_KEY}` },
+	});
+
+	const command = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"]);
+
+	assert.equal(command.status, 0, command.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_CMD_KEY}`);
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: "${PI_CHAINS_TEST_OR_KEY}" },
+	});
+
+	const fromEnv = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { PI_CHAINS_TEST_OR_KEY: SECRET_OR_ENV_KEY });
+
+	assert.equal(fromEnv.status, 0, fromEnv.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_ENV_KEY}`);
+
+	const authPath = join(workspace.agentDir, "auth.json");
+	const parsedAuth: unknown = JSON.parse(readFileSync(authPath, "utf8"));
+
+	assert.ok(isRecord(parsedAuth));
+	delete parsedAuth.openrouter;
+	writeFileSync(authPath, JSON.stringify(parsedAuth));
+
+	const envLogin = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { OPENROUTER_API_KEY: SECRET_OR_ENV_KEY });
+
+	assert.equal(envLogin.status, 0, envLogin.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_ENV_KEY}`);
+	assert.deepEqual(documentOf(envLogin.stdout).logins[0].piLogins, ["openrouter"]);
+
+	// Pi's order is the stored credential first: with both keys present, the stored one is spent from, not the environment's.
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+	});
+
+	const storedWins = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { OPENROUTER_API_KEY: SECRET_OR_ENV_KEY });
+
+	assert.equal(storedWins.status, 0, storedWins.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_KEY}`);
+
+	// Pi's own browser sign-in stores the permanent key as an oauth credential's access, and spends it as the API key.
+	addAuthEntries(workspace, {
+		openrouter: { type: "oauth", access: SECRET_OR_KEY, refresh: "", expires: Number.MAX_SAFE_INTEGER },
+	});
+
+	const oauth = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"]);
+
+	assert.equal(oauth.status, 0, oauth.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_KEY}`);
+	assert.equal(documentOf(oauth.stdout).logins[0].balance?.remaining !== undefined, true);
+
+	// A stored key's own env object supplies its variables before the process environment, as pi resolves it.
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: "$ORK", env: { ORK: SECRET_OR_ENV_KEY } },
+	});
+
+	const entryEnv = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { ORK: "sk-or-WRONG-VALUE" });
+
+	assert.equal(entryEnv.status, 0, entryEnv.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_ENV_KEY}`);
+
+	// A variable reference inside a longer value is interpolated, as pi interpolates it.
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: "sk-or-${PI_CHAINS_TEST_OR_PART}" },
+	});
+
+	const interpolated = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { PI_CHAINS_TEST_OR_PART: "SECRETORPART" });
+
+	assert.equal(interpolated.status, 0, interpolated.stderr);
+	assert.equal(seen.at(-1)?.authorization, "Bearer sk-or-SECRETORPART");
+	assert.ok(!interpolated.stdout.includes("SECRETORPART"), "the interpolated part reached the output");
+
+	// An alias login whose $NAME key resolves to an OpenRouter key is found without running anything.
+	addAuthEntries(workspace, {
+		orenv: { type: "api_key", key: "$OR_ALIAS_KEY" },
+	});
+
+	const alias = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"], { OR_ALIAS_KEY: SECRET_OR_FREE_KEY });
+
+	assert.equal(alias.status, 0, alias.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_OR_FREE_KEY}`);
+	assert.ok(documentOf(alias.stdout).logins.some((login) => login.id === "openrouter:orenv"), "the $NAME alias login was not found");
+
+	// An alias given only as a command, with no OpenRouter address or name to know it by, is left out rather than run to be looked at.
+	addAuthEntries(workspace, {
+		orcmd: { type: "api_key", key: `!printf %s ${SECRET_OR_CMD_KEY}` },
+	});
+
+	const commandAlias = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"]);
+
+	assert.equal(commandAlias.status, 0, commandAlias.stderr);
+	assert.ok(!documentOf(commandAlias.stdout).logins.some((login) => login.piLogins.includes("orcmd")), "the command alias login was found without an OpenRouter address");
+
+	for (const run of [text, command, fromEnv, envLogin, storedWins, oauth, entryEnv, interpolated, alias, commandAlias]) {
+		assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
+		assert.equal(run.stderr.includes(SECRET_OR_KEY), false);
+		assert.equal(run.stderr.includes(SECRET_OR_CMD_KEY), false);
+		assert.equal(run.stderr.includes(SECRET_OR_ENV_KEY), false);
+	}
+
+	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+	assert.ok(holdsNoSecret(historyTextOf(workspace)), "the history holds a planted credential");
+});
+
+test("a Token Harbor key written as text, as a command and as an environment variable is each found, and none appears anywhere", async () => {
+	const workspace = makeWorkspace();
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_KEY,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/tokenharbor") {
+			sendJson(response, 200, tokenHarborBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const text = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"]);
+
+	assert.equal(text.status, 0, text.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_TH_KEY}`);
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: `!printf %s ${SECRET_TH_CMD_KEY}`,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const command = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"]);
+
+	assert.equal(command.status, 0, command.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_TH_CMD_KEY}`);
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: "${PI_CHAINS_TEST_TH_KEY}",
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const modelsEnv = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"], { PI_CHAINS_TEST_TH_KEY: SECRET_TH_ENV_KEY });
+
+	assert.equal(modelsEnv.status, 0, modelsEnv.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_TH_ENV_KEY}`);
+
+	// Escapes in a model-list key: $$ and $! are a literal $ and !, as pi reads them, and the rest stands as text.
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: "ab$$cd$!ef",
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const escaped = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"]);
+
+	assert.equal(escaped.status, 0, escaped.stderr);
+	assert.equal(seen.at(-1)?.authorization, "Bearer ab$cd!ef");
+
+	addAuthEntries(workspace, {
+		tokenharbor: { type: "api_key", key: "${PI_CHAINS_TEST_TH_KEY}" },
+	});
+
+	const authEnvRef = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"], { PI_CHAINS_TEST_TH_KEY: SECRET_TH_ENV_KEY });
+
+	assert.equal(authEnvRef.status, 0, authEnvRef.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_TH_ENV_KEY}`);
+
+	for (const run of [text, command, modelsEnv, escaped, authEnvRef]) {
+		assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
+		assert.equal(run.stderr.includes(SECRET_TH_KEY), false);
+		assert.equal(run.stderr.includes(SECRET_TH_CMD_KEY), false);
+		assert.equal(run.stderr.includes(SECRET_TH_ENV_KEY), false);
+	}
+
+	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+	assert.ok(holdsNoSecret(historyTextOf(workspace)), "the history holds a planted credential");
+});
+
+test("a key command that fails or runs past its limit is reported as that, not as a missing key", async () => {
+	const workspace = makeWorkspace();
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: "!exit 3",
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/tokenharbor") {
+			sendJson(response, 200, tokenHarborBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const failed = await runUsage(workspace, port, T0, ["--json", "tokenharbor"]);
+
+	assert.equal(failed.status, 0, failed.stderr);
+
+	const [failedLogin] = documentOf(failed.stdout).logins;
+
+	assert.equal(failedLogin.check.state, "failed");
+	assert.equal(failedLogin.check.reason, "the Token Harbor key command failed");
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: "!sleep 30",
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	const started = Date.now();
+	const timedOut = await runUsage(workspace, port, T0, ["--json", "--refresh", "tokenharbor"]);
+
+	assert.equal(timedOut.status, 0, timedOut.stderr);
+	assert.ok(Date.now() - started < 15_000, "the hung key command held the command");
+
+	const [timedOutLogin] = documentOf(timedOut.stdout).logins;
+
+	assert.equal(timedOutLogin.check.state, "failed");
+	assert.equal(timedOutLogin.check.reason, "the Token Harbor key command did not answer in time");
+
+	// The same reporting reaches OpenCode Go, whose keys come from pi's login file.
+	addAuthEntries(workspace, {
+		"opencode-go": { type: "api_key", key: "!exit 3" },
+	});
+
+	const goFailed = await runUsage(workspace, port, T0, ["--json", "--refresh", "opencode-go"]);
+
+	assert.equal(goFailed.status, 0, goFailed.stderr);
+
+	const [goLogin] = documentOf(goFailed.stdout).logins;
+
+	assert.equal(goLogin.check.state, "failed");
+	assert.equal(goLogin.check.reason, "the OpenCode Go key command failed");
+
+	// The same resolver reads a stored key's env object before the process environment.
+	addAuthEntries(workspace, {
+		"opencode-go": { type: "api_key", key: "$GOENVKEY", env: { GOENVKEY: SECRET_GO_KEY } },
+	});
+
+	const goEntryEnv = await runUsage(workspace, port, T0, ["--json", "--refresh", "opencode-go"], { GOENVKEY: "WRONG-VALUE" });
+
+	assert.equal(goEntryEnv.status, 0, goEntryEnv.stderr);
+	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_GO_KEY}`);
+});
+
+test("a Codex reset time past the calendar JavaScript can name is kept with its reset unknown, and the command still answers", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	const body = structuredClone(codexBody);
+
+	assert.ok(isRecord(body.rate_limit) && isRecord(body.rate_limit.primary_window));
+	body.rate_limit.primary_window.reset_at = 9_000_000_000_000_000;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			sendJson(response, 200, body);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const run = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [fiveHour] = documentOf(run.stdout).logins[0].windows;
+
+	assert.equal(fiveHour.id, "five_hour");
+	assert.equal(fiveHour.resetsAt, null);
+});
+
+test("a changed OpenRouter balance adds one history line", async () => {
+	const workspace = makeWorkspace();
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+	});
+
+	let totalUsage = 4;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/openrouter") {
+			sendJson(response, 200, openRouterReplyOf(20, totalUsage));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "openrouter"])).status, 0);
+
+	assert.equal(historyLinesOf(workspace).filter((line) => line.loginId === "openrouter:openrouter").length, 1);
+
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "openrouter"])).status, 0);
+	assert.equal(historyLinesOf(workspace).filter((line) => line.loginId === "openrouter:openrouter").length, 1, "an unchanged balance added a line");
+
+	totalUsage = 9;
+
+	assert.equal((await runUsage(workspace, port, T0 + 180_000, ["--json", "openrouter"])).status, 0);
+
+	const lines = historyLinesOf(workspace).filter((line) => line.loginId === "openrouter:openrouter");
+
+	assert.equal(lines.length, 2, "the changed balance did not add exactly one line");
+
+	const changed = lines[1];
+
+	assert.equal(changed.windowId, "balance");
+	assert.equal(changed.percentUsed, null);
+	assert.equal(changed.resetsAt, null);
+	assert.equal(changed.balanceRemaining, 11);
+	assert.equal(changed.balanceTotalCredits, 20);
+	assert.equal(changed.balanceTotalUsage, 9);
+	assert.ok(changed.previousPercentLastSeenAt !== null && nearTime(changed.previousPercentLastSeenAt, T0 + 90_000));
+	assert.ok(historySectionOf().includes("- `balanceRemaining` \u2014"), "the history section does not describe balanceRemaining");
+	assert.ok(historySectionOf().includes("- `freeSpent` \u2014"), "the history section does not describe freeSpent");
+});
+
+test("a change in Token Harbor's free allowance adds one history line", async () => {
+	const workspace = makeWorkspace();
+
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_KEY,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	let freeSpent = false;
+	let freePercent = 4;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/tokenharbor") {
+			sendJson(response, 200, tokenHarborReplyOf(freeSpent, freePercent));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "tokenharbor"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2, "the first check wrote one line for the Pass window and one for the free allowance");
+
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "tokenharbor"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2, "an unchanged free allowance added a line");
+
+	freeSpent = true;
+	freePercent = 100;
+
+	assert.equal((await runUsage(workspace, port, T0 + 180_000, ["--json", "tokenharbor"])).status, 0);
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 3, "the spent free allowance did not add exactly one line");
+
+	const changed = lines[2];
+
+	assert.equal(changed.windowId, "free");
+	assert.equal(changed.freeSpent, true);
+	assert.equal(changed.percentUsed, 100);
+	assert.ok(changed.previousPercentLastSeenAt !== null && nearTime(changed.previousPercentLastSeenAt, T0 + 90_000));
+	assert.equal(lines.filter((line) => line.windowId === "weekly").length, 1, "the Pass window repeated its line");
+});
+
+test("a balance carries the time it was checked in the document, in plain words and in the README, and shows its age after a failed check", async () => {
+	const workspace = makeWorkspace();
+
+	addAuthEntries(workspace, {
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+	});
+
+	let fails = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/openrouter") {
+			if (fails) {
+				sendJson(response, 500, { error: "boom" });
+			} else {
+				sendJson(response, 200, openRouterReplyOf(20, 4));
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const good = await runUsage(workspace, port, T0, ["--json", "openrouter"]);
+
+	assert.equal(good.status, 0, good.stderr);
+
+	const goodLogin = documentOf(good.stdout).logins[0];
+
+	assert.ok(goodLogin.balance?.checkedAt !== undefined && nearTime(goodLogin.balance.checkedAt, T0));
+
+	const plainGood = await runUsage(workspace, port, T0, ["openrouter"]);
+
+	assert.equal(plainGood.status, 0, plainGood.stderr);
+	assert.ok(plainGood.stdout.includes("balance: $16.00 left of $20.00"), plainGood.stdout);
+	assert.ok(plainGood.stdout.includes("checked 12:00"), plainGood.stdout);
+
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	const balanceStart = readme.indexOf("- `balance` \u2014");
+	const balanceEnd = readme.indexOf("- `check` \u2014", balanceStart);
+
+	assert.ok(balanceStart >= 0 && balanceEnd > balanceStart, "the README has no balance entry");
+	assert.ok(
+		readme.slice(balanceStart, balanceEnd).includes("- `checkedAt` \u2014 when this balance was checked"),
+		"the README balance entry does not carry the balance's checked time",
+	);
+
+	fails = true;
+
+	const failed = await runUsage(workspace, port, T0 + 90_000, ["--json", "openrouter"]);
+
+	assert.equal(failed.status, 0, failed.stderr);
+
+	const failedLogin = documentOf(failed.stdout).logins[0];
+
+	assert.equal(failedLogin.check.state, "failed");
+	assert.equal(failedLogin.balance?.remaining, 16);
+	assert.ok(failedLogin.balance?.checkedAt !== undefined && nearTime(failedLogin.balance.checkedAt, T0), "the kept balance lost its checked time");
+
+	const plainFailed = await runUsage(workspace, port, T0 + 90_000, ["openrouter"]);
+
+	assert.equal(plainFailed.status, 0, plainFailed.stderr);
+	assert.ok(plainFailed.stdout.includes("balance: $16.00 left of $20.00"), plainFailed.stdout);
+	assert.ok(
+		plainFailed.stdout.includes("showing numbers checked 12:00; last check failed 12:01"),
+		plainFailed.stdout,
+	);
+});
+
+test("a login's id stays the same when a second login of its provider is added, so its saved numbers, history and named wait still count", async () => {
+	const workspace = makeWorkspace();
+	const secondKey = "SECRET-GO-TWO-KEY";
+	let limited = false;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/opencode") {
+			if (limited && request.headers.authorization === `Bearer ${SECRET_GO_KEY}`) {
+				sendJson(response, 429, { error: "slow down" }, { "retry-after": "600" });
+			} else {
+				sendJson(response, 200, openCodeGoBody);
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "opencode-go"])).status, 0);
+
+	const seeded = documentOf((await runUsage(workspace, port, T0, ["--json", "opencode-go"])).stdout).logins[0];
+
+	assert.equal(seeded.id, "opencode-go");
+	assert.equal(historyLinesOf(workspace).filter((line) => line.loginId === "opencode-go").length, 3);
+
+	limited = true;
+
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "opencode-go"])).status, 0);
+
+	const goRequests = () => seen.filter((request) => request.authorization === `Bearer ${SECRET_GO_KEY}`).length;
+
+	assert.equal(goRequests(), 2);
+
+	addAuthEntries(workspace, {
+		"go-two": { type: "api_key", key: secondKey },
+	});
+	addModelProviders(workspace, {
+		"go-two": {
+			baseUrl: "https://opencode.ai/inference/go/",
+			api: "openai-completions",
+			models: [{ id: "glm-test-2" }],
+		},
+	});
+	limited = false;
+
+	const parked = await runUsage(workspace, port, T0 + 180_000, ["--json", "opencode-go"]);
+
+	assert.equal(parked.status, 0, parked.stderr);
+
+	const parkedLogins = documentOf(parked.stdout).logins;
+	const first = parkedLogins.find((login) => login.id === "opencode-go");
+	const second = parkedLogins.find((login) => login.id === "opencode-go:go-two");
+
+	assert.ok(first !== undefined && second !== undefined, "both logins stand, the first under its old id");
+	assert.equal(first.check.state, "failed");
+	assert.deepEqual(
+		first.windows.map((window) => window.percentUsed),
+		[0, 4, 72],
+	);
+	assert.ok(nearTime(first.windows[0].checkedAt, T0));
+	assert.equal(goRequests(), 2, "the named wait stopped counting when the second login arrived");
+	assert.equal(second.check.state, "good");
+	assert.equal(historyLinesOf(workspace).filter((line) => line.loginId === "opencode-go").length, 3, "the first login's history moved");
+
+	const after = await runUsage(workspace, port, T0 + 720_000, ["--json", "opencode-go"]);
+
+	assert.equal(after.status, 0, after.stderr);
+
+	const afterFirst = documentOf(after.stdout).logins.find((login) => login.id === "opencode-go");
+
+	assert.ok(afterFirst !== undefined);
+	assert.equal(afterFirst.check.state, "good");
+	assert.ok(nearTime(afterFirst.windows[0].checkedAt, T0 + 720_000));
+	assert.equal(
+		historyLinesOf(workspace).filter((line) => line.loginId === "opencode-go").length,
+		3,
+		"the unchanged recheck after the wait added a line under the kept id",
+	);
+	assert.ok(!parked.stdout.includes(secondKey), "the second login's key reached the output");
+});
+
+test("Gemini sign-in wording is signed out bare and a failed check inside a network or proxy error", async () => {
+	const workspace = makeWorkspace({ geminiAndMuse: true });
+	const { port } = await startStandIn(bothGood);
+	const agy = writeStandInProgram(workspace.dir, "agy-phrases", "exit 1");
+
+	const signedOutLines = [
+		"Error: authentication is required",
+		"Error: not logged in",
+		"Error: you must run agy login first",
+		"Error: run agy login to log in",
+	];
+
+	for (const line of signedOutLines) {
+		rewriteProgram(agy, `printf '%s\\n' '${line}' >&2\nexit 1`);
+
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const [gemini] = documentOf(run.stdout).logins;
+
+		assert.equal(gemini.check.state, "signed-out", line);
+		assert.equal(gemini.check.reason, "agy is not signed in", line);
+	}
+
+	const networkLines = [
+		'Error: Post "https://example.test/loadCodeAssist": Proxy Authentication Required',
+		'Error: Post "https://example.test/loadCodeAssist": authentication is required',
+		'Error: Post "https://example.test/loadCodeAssist": not logged in',
+		'Error: Post "https://example.test/loadCodeAssist": run agy login to log in',
+		"Error: Proxy Authentication Required",
+		"Error: Network Authentication Required",
+		"Error: 511 Network Authentication Required",
+		"Error: read tcp 10.0.0.2:443: connection reset by peer: not logged in",
+		"Error: context deadline exceeded: authentication required",
+		"Error: net/http: TLS handshake timeout, please sign in",
+	];
+
+	for (const line of networkLines) {
+		rewriteProgram(agy, `printf '%s\\n' '${line}' >&2\nexit 1`);
+
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"], { PI_CHAINS_AGY_PROGRAM: agy });
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const [gemini] = documentOf(run.stdout).logins;
+
+		assert.equal(gemini.check.state, "failed", line);
+		assert.equal(gemini.check.reason, "agy usage failed", line);
+		assert.ok(!run.stdout.includes("example.test"), "the program's own complaint reached the answer");
 	}
 });

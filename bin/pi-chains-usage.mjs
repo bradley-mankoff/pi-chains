@@ -5,7 +5,8 @@
  *   pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]
  *
  * With no login named it answers for every login the reader finds — Claude, OpenCode
- * Go, Gemini and Muse Code. A name may be a login's reader id, its provider, or
+ * Go, Gemini, Muse Code, every Codex seat, every OpenRouter login and every Token
+ * Harbor login. A name may be a login's reader id, its provider, or
  * any pi login name sharing it (`claude`, `anthropic` and `claude-bridge` all ask
  * for Claude). The
  * command waits for any check it starts unless `--no-wait` is given: then it prints
@@ -29,11 +30,11 @@
  *
  * The saved numbers live in `${XDG_STATE_HOME:-~/.local/state}/pi-chains/usage.json`,
  * readable only by the person and holding no key or token. Beside it,
- * `usage-history.jsonl` keeps one added line for each changed window reading (see
+ * `usage-history.jsonl` keeps one added line for each changed reading (see
  * "The usage history" in README.md), never trimmed and holding no key, token or
- * account name. Credentials are read at check time from pi's login file and Claude
- * Code's Keychain item, and are never printed or saved; Gemini's and Muse Code's
- * stay with their makers' own programs, which the reader runs for their numbers
+ * account name. Credentials are read at check time from pi's login file and model
+ * list and Claude Code's Keychain item, and are never printed or saved; Gemini's and
+ * Muse Code's stay with their makers' own programs, which the reader runs for their numbers
  * and whose printed output is never saved or shown.
  */
 import { spawn } from "node:child_process";
@@ -45,7 +46,15 @@ import { findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
 const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]`;
 
 /** The title each provider's login carries in plain words, by provider id. */
-const TITLES = { claude: "Claude", gemini: "Gemini", muse: "Muse Code", "opencode-go": "OpenCode Go" };
+const TITLES = {
+	claude: "Claude",
+	codex: "Codex",
+	gemini: "Gemini",
+	muse: "Muse Code",
+	"opencode-go": "OpenCode Go",
+	openrouter: "OpenRouter",
+	tokenharbor: "Token Harbor",
+};
 
 /** The plain-words label of each window id, for ids the reader's providers report. */
 const WINDOW_LABELS = {
@@ -172,10 +181,20 @@ const windowLineOf = (window, nowMs) =>
 /** The plain-words word for a check's state where a sentence needs it. */
 const stateWordOf = (state) => (state === "signed-out" ? "signed out" : state);
 
+/** A dollar amount as plain words, to the cent, as usage-bar showed a balance. */
+const dollarsText = (amount) => `$${Number(amount).toFixed(2)}`;
+
+/** Token Harbor's free allowance apart from its Pass window, in plain words: whether it is spent, and when it comes back. */
+const freeAllowanceLineOf = (freeAllowance, nowMs) =>
+	`  free allowance: ${freeAllowance.spent === true ? "spent" : freeAllowance.spent === false ? "not spent" : "spent unknown"}${
+		freeAllowance.percentUsed === null ? "" : ` (${percentText(freeAllowance.percentUsed)} used)`
+	} · ${freeAllowance.resetsAt === null ? "resets not given" : `resets ${labelOf(Date.parse(freeAllowance.resetsAt), nowMs)}`}`;
+
 /**
  * One login in plain words: its title, the pi logins sharing it and any plan or
- * account name, its windows (or its balance, for a login paid down), and the state
- * of its last check beside the time its numbers were checked.
+ * account name, its windows (or its balance, for a login paid down, and Token
+ * Harbor's free allowance apart from its Pass window), and the state of its last
+ * check beside the time its numbers were checked.
  */
 const loginLinesOf = (login, nowMs) => {
 	const title = TITLES[login.provider] ?? login.provider;
@@ -192,16 +211,31 @@ const loginLinesOf = (login, nowMs) => {
 	}
 
 	if (login.balance !== null) {
-		const remaining = login.balance.remaining;
+		const { remaining, totalCredits } = login.balance;
 
-		lines.push(`  balance: ${typeof remaining === "number" || typeof remaining === "string" ? remaining : JSON.stringify(login.balance)}`);
+		lines.push(
+			`  balance: ${
+				typeof remaining === "number"
+					? `${dollarsText(remaining)} left${typeof totalCredits === "number" ? ` of ${dollarsText(totalCredits)}` : ""}`
+					: typeof remaining === "string"
+						? remaining
+						: JSON.stringify(login.balance)
+			}`,
+		);
 	}
 
-	if (login.windows.length === 0 && login.balance === null) {
+	if (login.freeAllowance !== null) {
+		lines.push(freeAllowanceLineOf(login.freeAllowance, nowMs));
+	}
+
+	if (login.windows.length === 0 && login.balance === null && login.freeAllowance === null) {
 		lines.push("  no usage numbers yet");
 	}
 
-	const numbersAt = login.windows[0]?.checkedAt;
+	// The numbers' own checked time: a window's, a balance's, or the free allowance's,
+	// whichever this login reports — kept with the numbers when a later check fails, so
+	// a kept balance shows its age exactly as kept windows do.
+	const numbersAt = login.windows[0]?.checkedAt ?? login.balance?.checkedAt ?? login.freeAllowance?.checkedAt;
 
 	if (login.check.state === "good") {
 		if (numbersAt !== undefined) {

@@ -3,9 +3,22 @@ import type { JsonObject } from "../files.d.mts";
 /** One usage window's reading: its id, percent used (0 to 100, as the provider gave it) and reset time in epoch milliseconds, or null when the provider gave no reset time. */
 export type WindowReading = { id: string; percentUsed: number; resetsAt: number | null };
 
+/** One balance reading: dollars left (bought less spent), bought and spent, as the provider gave the last two. */
+export type BalanceReading = { remaining: number; totalCredits: number; totalUsage: number };
+
+/** Token Harbor's free allowance apart from its Pass window: whether it is spent (null when the reply did not say), the percent used where the reply gave one, and when it comes back, in epoch milliseconds or null. */
+export type FreeAllowanceReading = { spent: boolean | null; percentUsed: number | null; resetsAt: number | null };
+
 /** One check's outcome from a provider part: good readings, or a signed-out or failed check's plain reason. */
 export type CheckOutcome =
-	| { state: "good"; plan?: string; accountName?: string; windows?: Array<WindowReading>; balance?: JsonObject }
+	| {
+			state: "good";
+			plan?: string;
+			accountName?: string;
+			windows?: Array<WindowReading>;
+			balance?: BalanceReading;
+			freeAllowance?: FreeAllowanceReading;
+	  }
 	| { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
 
 /** The shared HTTP half's outcome: a parsed body, or a signed-out or failed check in the reader's words. */
@@ -14,12 +27,14 @@ export type FetchOutcome = { body: unknown } | { state: "signed-out" | "failed";
 /** One GET, with a time limit, answered in the reader's words; a response body never reaches a reason. */
 export type FetchJson = (url: string, headers: Record<string, string>) => Promise<FetchOutcome>;
 
-/** What a provider part is given: the time, environment, pi's logins and model base URLs, the providers the folders' registered-model lists name, the shared HTTP half and program runner. */
+/** What a provider part is given: the time, environment, pi's logins and model base URLs, the model-list providers pi's models.json configures, the providers the folders' registered-model lists name, the shared HTTP half and program runner. */
 export type ProviderContext = {
 	now: () => number;
 	env: Record<string, string | undefined>;
 	authByName: Map<string, JsonObject>;
 	baseUrlsByProvider: Map<string, Set<string>>;
+	/** The providers pi's model list (models.json) configures, by pi login name: each one's own base URL and raw apiKey where it stands one, unresolved as stored. */
+	modelProviders: Map<string, { baseUrl: string | undefined; apiKey: string | undefined }>;
 	registeredProviders: Set<string>;
 	fetchJson: FetchJson;
 	runProgram: (
@@ -48,6 +63,12 @@ export type DocumentWindow = { id: string; percentUsed: number; resetsAt: string
 /** The state of a login's last check: good, signed out, or failed with a plain reason. */
 export type DocumentCheck = { state: string; checkedAt?: string; reason?: string };
 
+/** A balance in the printed document: its dollars, and the time it was checked (ISO) where a good check's time stands with it. */
+export type DocumentBalance = BalanceReading & { checkedAt?: string };
+
+/** Token Harbor's free allowance in the printed document: whether it is spent, its percent used where the reply gave one, when it comes back (ISO or null), and the time it was checked where a good check's time stands with it. */
+export type DocumentFreeAllowance = { spent: boolean | null; percentUsed: number | null; resetsAt: string | null; checkedAt?: string };
+
 /** One login in the printed document. */
 export type DocumentLogin = {
 	id: string;
@@ -57,7 +78,8 @@ export type DocumentLogin = {
 	accountName: string | null;
 	watchWindowId: string;
 	windows: Array<DocumentWindow>;
-	balance: JsonObject | null;
+	balance: DocumentBalance | null;
+	freeAllowance: DocumentFreeAllowance | null;
 	check: DocumentCheck;
 };
 

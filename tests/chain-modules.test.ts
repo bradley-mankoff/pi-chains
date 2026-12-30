@@ -136,8 +136,12 @@ test("pi loads exactly one extension from a packed copy of the package", () => {
 
 		for (const entry of [
 			"package/bin/pi-chains-usage.mjs",
+			"package/lib/usage/api-key.mjs",
+			"package/lib/usage/api-key.d.mts",
 			"package/lib/usage/reader.mjs",
 			"package/lib/usage/reader.d.mts",
+			"package/lib/usage/reset-time.mjs",
+			"package/lib/usage/reset-time.d.mts",
 			"package/lib/usage/run-program.mjs",
 			"package/lib/usage/run-program.d.mts",
 			"package/lib/usage/providers/claude.mjs",
@@ -148,6 +152,12 @@ test("pi loads exactly one extension from a packed copy of the package", () => {
 			"package/lib/usage/providers/gemini.d.mts",
 			"package/lib/usage/providers/muse.mjs",
 			"package/lib/usage/providers/muse.d.mts",
+			"package/lib/usage/providers/codex.mjs",
+			"package/lib/usage/providers/codex.d.mts",
+			"package/lib/usage/providers/openrouter.mjs",
+			"package/lib/usage/providers/openrouter.d.mts",
+			"package/lib/usage/providers/tokenharbor.mjs",
+			"package/lib/usage/providers/tokenharbor.d.mts",
 		]) {
 			assert.ok(entries.includes(entry), `the packed package carries ${entry}`);
 		}
