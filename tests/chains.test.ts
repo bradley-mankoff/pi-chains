@@ -29,7 +29,12 @@ const registrationConflictExtension = join(root, "tests", "fixtures", "registrat
 const beforeModelChangeExtension = join(root, "tests", "fixtures", "before-model-change.ts");
 const servingExtension = join(root, "tests", "fixtures", "serving-recorder.ts");
 const loopingExtension = join(root, "tests", "fixtures", "looping.ts");
+const branchSummaryExtension = join(root, "tests", "fixtures", "branch-summary.ts");
+const extensionCompactionExtension = join(root, "tests", "fixtures", "extension-compaction.ts");
+const extensionBranchSummaryExtension = join(root, "tests", "fixtures", "extension-branch-summary.ts");
+const directInBeforeCompactExtension = join(root, "tests", "fixtures", "direct-in-before-compact.ts");
 const twoSessionsScript = join(root, "tests", "fixtures", "two-sessions.ts");
+const twoSessionsCompactScript = join(root, "tests", "fixtures", "two-sessions-compact.ts");
 
 /** The preload every test pi carries so it stops itself when its test run ends, even stuck in a loop (pi-chains-okq.26.1). */
 const strayPiWatch = join(root, "tests", "fixtures", "stray-pi-watch.cjs");
@@ -299,6 +304,16 @@ type Options = {
 	serving?: ServingListenerMode;
 	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
 	notice?: boolean;
+	/** Load the branch-summary fixture, whose /branchsummary command navigates to the first user message with a summary of the branch left behind. */
+	branchSummary?: boolean;
+	/** Load the extension-compaction fixture, which makes its own compaction summary on the model that answered last ("supply"), cancels the compaction ("cancel"), or sends its request and then returns nothing so pi makes the summary itself ("fail"). */
+	extensionCompaction?: "supply" | "cancel" | "fail";
+	/** Load the extension-compaction fixture before the Chains extension, so its session_before_compact handler runs first, as pi's package order can arrange. */
+	extensionCompactionBeforeChains?: boolean;
+	/** Load the extension-branch-summary fixture, which makes its own branch summary on the model that answered last in the branch being summarized. */
+	extensionBranchSummary?: boolean;
+	/** Load the direct-in-before-compact fixture, which makes a direct request to chain/scout inside its session_before_compact handler, then lets pi summarise itself. */
+	directInBeforeCompact?: boolean;
 	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
 	cacheRead?: number;
 	/** How long, in milliseconds, the probe tool waits when it runs. */
@@ -311,6 +326,8 @@ type Options = {
 	payloadModel?: string;
 	/** Resume this session file instead of starting a new session, as pi --session does. */
 	sessionFile?: string;
+	/** The model a resumed session is started with, as pi --session --model does; chain/work when unset. */
+	sessionModel?: string;
 	/** The folder the pi process starts in, when a test starts it inside a project repo in the workspace. */
 	cwd?: string;
 	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
@@ -645,7 +662,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// start, so a status the Chains extension publishes at its own session start is
 	// recorded too, not only the ones published after an answer.
 	const recorderFirst = options.recordStatus ? ["-e", statusRecorderExtension] : [];
-	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, "-e", chainsExtension];
+	const loadFixtureBeforeChains = Boolean(options.extensionCompactionBeforeChains && options.extensionCompaction && !options.fromPiFolder);
+	const fixtureBeforeChains = loadFixtureBeforeChains ? ["-e", extensionCompactionExtension] : [];
+	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, ...fixtureBeforeChains, "-e", chainsExtension];
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
@@ -657,6 +676,22 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.directModel) {
 		extensions.push("-e", directRequestExtension);
+	}
+
+	if (options.branchSummary) {
+		extensions.push("-e", branchSummaryExtension);
+	}
+
+	if (options.extensionCompaction && !loadFixtureBeforeChains) {
+		extensions.push("-e", extensionCompactionExtension);
+	}
+
+	if (options.extensionBranchSummary) {
+		extensions.push("-e", extensionBranchSummaryExtension);
+	}
+
+	if (options.directInBeforeCompact) {
+		extensions.push("-e", directInBeforeCompactExtension);
 	}
 
 	if (options.registrationConflicts) {
@@ -782,6 +817,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		delete env.CHAINS_TEST_BEFORE_MODEL_CHANGE_LOG;
 	}
 
+	if (options.extensionCompaction) {env.CHAINS_TEST_EXTENSION_COMPACTION_MODE = options.extensionCompaction;}
+	else {delete env.CHAINS_TEST_EXTENSION_COMPACTION_MODE;}
+
 	if (options.beforeModelChange === "hang") {env.CHAINS_TEST_SUMMARY_HANG = "1";}
 	else {delete env.CHAINS_TEST_SUMMARY_HANG;}
 
@@ -889,16 +927,16 @@ const runPiTogetherIn = (
 	);
 
 /**
- * Run two pi sessions in one Node process (tests/fixtures/two-sessions.ts, launched with
- * the same environment a pi launch carries): the first session's request is held in
- * flight by the provider after its stream event while the second runs to its answer, so
- * their refusals are pending at the same time in one process. The requests log, marks and
- * routing log are read back exactly as for a pi process.
+ * Run two pi sessions in one Node process (tests/fixtures/two-sessions.ts by default,
+ * launched with the same environment a pi launch carries): the first session's request
+ * is held in flight by the provider after its stream event while the second runs to its
+ * answer, so their refusals are pending at the same time in one process. The requests
+ * log, marks and routing log are read back exactly as for a pi process.
  */
-const runTwoSessionsIn = (workspace: Workspace, options: Options = {}): PiOutput => {
+const runTwoSessionsIn = (workspace: Workspace, options: Options = {}, script: string = twoSessionsScript): PiOutput => {
 	const launch = launchPiIn(workspace, [], options);
 
-	const result = spawnSync("node", ["--experimental-strip-types", "--no-warnings", twoSessionsScript], {
+	const result = spawnSync("node", ["--experimental-strip-types", "--no-warnings", script], {
 		cwd: launch.cwd,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
@@ -929,7 +967,9 @@ const runPiRpcIn = async (
 	workspace: Workspace,
 	steps: Array<
 		| { prompt: string; after?: () => void | Promise<void>; abortAfterMs?: number }
-		| { compact: true; after?: () => void | Promise<void> }
+		| { compact: true; switchDuring?: { provider: string; modelId: string }; after?: () => void | Promise<void> }
+		| { branchSummary: true; after?: () => void | Promise<void> }
+		| { treeMove: true; after?: () => void | Promise<void> }
 		| { waitForSettled: number; timeoutMs?: number; after?: () => void | Promise<void> }
 		| { waitMs: number; after?: () => void | Promise<void> }
 		| { setModel: { provider: string; modelId: string }; after?: () => void | Promise<void> }
@@ -937,7 +977,7 @@ const runPiRpcIn = async (
 	>,
 	options: Options = {},
 ): Promise<PiOutput> => {
-	const launch = launchPiIn(workspace, options.sessionFile ? ["--mode", "rpc", "--session", options.sessionFile, "--model", "chain/work"] : ["--mode", "rpc", "--model", "chain/work"], options);
+	const launch = launchPiIn(workspace, options.sessionFile ? ["--mode", "rpc", "--session", options.sessionFile, "--model", options.sessionModel ?? "chain/work"] : ["--mode", "rpc", "--model", "chain/work"], options);
 	const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
 
 	let buffered = "";
@@ -1004,8 +1044,28 @@ const runPiRpcIn = async (
 			} else if ("waitForSettled" in step) {
 				await waitFor(`settled ${step.waitForSettled} times`, () => settled >= step.waitForSettled, step.timeoutMs);
 			} else if ("compact" in step) {
+				const requestsBefore = readJsonLines(launch.requestLog).length;
+
 				child.stdin.write(`${JSON.stringify({ id: `compact-${index}`, type: "compact" })}\n`);
+
+				if (step.switchDuring) {
+					// The summary request has reached the provider and is in flight (the provider
+					// logs it before holding it); switch model inside that flight, as a person
+					// picking another model while a compaction runs would.
+					await waitFor(`summary request of compact-${index} in flight`, () => readJsonLines(launch.requestLog).length > requestsBefore);
+					child.stdin.write(`${JSON.stringify({ id: `switch-${index}`, type: "set_model", provider: step.switchDuring.provider, modelId: step.switchDuring.modelId })}\n`);
+					await waitFor(`answered switch-${index}`, () => records.some((record) => record.id === `switch-${index}`));
+				}
+
 				await waitFor(`answered compact-${index}`, () => records.some((record) => record.id === `compact-${index}`));
+			} else if ("treeMove" in step) {
+				child.stdin.write(`${JSON.stringify({ id: `tree-move-${index}`, type: "prompt", message: "/treefirst" })}\n`);
+				await waitFor(`answered tree-move-${index}`, () => records.some((record) => record.id === `tree-move-${index}`));
+			} else if ("branchSummary" in step) {
+				// The command runs to completion before pi answers its prompt, so the response
+				// record is the navigation's end, summary request and all.
+				child.stdin.write(`${JSON.stringify({ id: `branch-summary-${index}`, type: "prompt", message: "/branchsummary" })}\n`);
+				await waitFor(`answered branch-summary-${index}`, () => records.some((record) => record.id === `branch-summary-${index}`));
 			} else {
 				child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
 				prompts++;
@@ -6659,6 +6719,874 @@ test("a direct request climbs back to the top entry when the top entry has usage
 		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
 		assert.equal(climbs.length, 1);
 		assert.equal(climbs[0].reason, "direct");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes on a login due its retry clears its used-up mark, and the person's next message is answered on it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		// A compaction pi can prepare from this short session: it keeps almost nothing verbatim.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// The login is marked used up and due its retry probe, as though it was last tried 20 minutes ago.
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		]);
+
+		// The first answer, pi's compaction summary, and the person's next message all go to the one login.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary pi makes on the seat the Chain chose clears that seat's used-up mark, and the person's next message is answered on it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		// The top login starts marked and not due, so the first answer comes from the lower entry.
+		accounts: { "test-a": inAnHour() },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Now the top login is due its retry and the login that answered last is held back
+				// and not due, so the Chain chooses the top login for the branch summary pi makes.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ branchSummary: true },
+			{ prompt: "say again" },
+		], { branchSummary: true });
+
+		// The first answer, pi's branch summary, and the person's next message: the summary and
+		// the next message go to the top login the Chain chose, not the login that answered last.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "branch_summary").length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the chosen login's mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-b"], "the login that answered last was cleared instead of the seat the Chain chose");
+		assert.deepEqual(Object.keys(run.marks), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction an extension supplies clears the marks of the login and model that answered last (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		// The top login starts marked and not due, so the first answer comes from the lower entry:
+		// that login and model are the ones an extension's summary goes to.
+		accounts: { "test-a": inAnHour() },
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Both logins now carry used-up marks, and the login that answered last also carries
+				// an unavailable mark for its model.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+					}, { unavailable: { "test-b/beta": { triedAt: minutesAgo(20) } } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		], { extensionCompaction: "supply" });
+
+		// The extension's summary request goes straight to the login and model that answered last,
+		// outside the router, and the person's next message answers on it again.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-b", "beta", null],
+			["test-b", "beta", "max"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-b"], undefined, "the answering login's used-up mark was still there when the person's next message arrived");
+		assert.equal(run.requests[2].unavailable["test-b/beta"], undefined, "the answering seat's unavailable mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-a"], "the other login's mark was cleared instead of the answering login's");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(run.unavailableMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a summary that gets through clears the unavailable mark of the seat that served it as well, each clearing writing its routing line (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// The one login is marked used up and due its retry, and its seat is also marked
+				// unavailable and due its probe.
+				after: () =>
+					writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }, { unavailable: { "test-a/alpha": { triedAt: minutesAgo(20) } } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the used-up mark was still there when the person's next message arrived");
+		assert.equal(run.requests[2].unavailable["test-a/alpha"], undefined, "the unavailable mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(run.unavailableMarks, {});
+		const lines = readRoutingLog(workspace);
+		const cleared = lines.filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a" && line.from?.model === "alpha");
+		const unavailableCleared = lines.filter((line) => line.event === "unavailable_mark_cleared" && line.from?.account === "test-a" && line.from?.model === "alpha");
+		assert.equal(cleared.length, 1, JSON.stringify(lines));
+		assert.equal(unavailableCleared.length, 1, JSON.stringify(lines));
+		assert.equal(cleared[0].role, "work");
+		assert.equal(unavailableCleared[0].role, "work");
+		assert.equal(cleared[0].session, sessionIdOfRun(run));
+		assert.equal(unavailableCleared[0].session, sessionIdOfRun(run));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction that fails leaves the used-up mark on its login (pi-chains-okq.28.2)", async () => {
+	const seededResetsAt = inAnHour();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		// The first request answers; the compaction summary request after it fails.
+		failures: { "test-a/alpha": { message: "provider overloaded: the server is busy", after: 1 } },
+		settings: { retry: { enabled: false }, compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: seededResetsAt, triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(run.marks["test-a"]?.resetsAt, seededResetsAt, "the failed compaction cleared the mark");
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction cancelled before its summary leaves the used-up mark on its login (pi-chains-okq.28.2)", async () => {
+	const seededResetsAt = inAnHour();
+	const seededTriedAt = minutesAgo(20);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: seededResetsAt, triedAt: seededTriedAt } }),
+			},
+			{ compact: true },
+		], { extensionCompaction: "cancel" });
+
+		// No summary request went out: the compaction was cancelled at its start.
+		assertReached(run, [["test-a", "alpha", "high"]]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.deepEqual(run.marks, { "test-a": { resetsAt: seededResetsAt, triedAt: seededTriedAt } });
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("in one process with two sessions on two logins, a compaction clears only the summarised session's login (pi-chains-okq.28.2)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Each request to these models carries a held stream event: the first session's
+		// compaction summary waits 4 seconds after its event while the second session
+		// routes and answers on its own login inside that wait (1.5 seconds).
+		streamEvents: { "test-a/alpha": { type: "held" }, "test-b/beta": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 4000, "test-b/beta": 1500 },
+	});
+
+	try {
+		const run = runTwoSessionsIn(workspace, {}, twoSessionsCompactScript);
+
+		// Each session's first answer, the first session's compaction summary, the second
+		// session's answer beside it, and the first session's next message.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.deepEqual(run.marks, {});
+		// The second login's own clearing landed at its turn's end, while the summary was
+		// still in flight; the first login's clearing followed at the compaction's end.
+		const clearedAccounts = readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account);
+		assert.deepEqual(clearedAccounts, ["test-b", "test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary an extension supplies clears the marks of the login and model that answered last in the branch being summarized (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		accounts: { "test-a": inAnHour() },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+					}),
+			},
+			{ branchSummary: true },
+			{ prompt: "say again" },
+		], { branchSummary: true, extensionBranchSummary: true });
+
+		// The extension's summary request goes straight to the login and model that answered
+		// last in the branch being summarized, and the person's next message answers there again.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-b", "beta", null],
+			["test-b", "beta", "max"],
+		]);
+		const summaries = run.session.filter((entry) => entry.type === "branch_summary");
+		assert.equal(summaries.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(summaries[0].fromHook, true, "the branch summary did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-b"], undefined, "the answering login's mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-a"], "the other login's mark was cleared instead of the answering login's");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes still clears its login when the person switches model while it runs (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// The summary request is held in flight after its stream event, so the model can be
+		// switched to another role while pi's compaction is running.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		const cleared = readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a");
+		assert.equal(cleared.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(cleared[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction an extension supplies clears the answering login even when that model was hand-picked at compaction time (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The same physical model, hand-picked: no Chain role is selected when the
+			// extension makes its summary on the login that answered last.
+			{ setModel: { provider: "test-a", modelId: "alpha" } },
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "supply" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes on a hand-picked model clears that model's login, not the login that answered earlier (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Both logins are marked used up and not due, as though just tried.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			// The second login's model, hand-picked: pi's own summary goes there, outside the router.
+			{ setModel: { provider: "test-b", modelId: "beta" } },
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		]);
+
+		// The first answer, pi's summary on the hand-picked model, and the next message on
+		// chain/work: it goes to test-b, because only the serving login's mark was cleared
+		// by the summary and test-a's mark still holds its login back.
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-a", "alpha"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary pi makes on a hand-picked model clears that model's login, not the login that answered earlier (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ setModel: { provider: "test-b", modelId: "beta" } },
+			{ branchSummary: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { branchSummary: true });
+
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-a", "alpha"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "branch_summary").length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a direct request another extension makes inside its compaction announcement does not take the summary's seat (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		], { directInBeforeCompact: true });
+
+		// The first answer, the announcement-time direct request to chain/scout, pi's own
+		// summary on this session's login, and the person's next message there.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches to another role while an extension's failing compaction attempt runs, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Every request to this model is held in flight after its stream event, so the
+		// model can be switched while the extension's own attempt is still running:
+		// its request, pi's summary after it fails, and the other answers all wait.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension's attempt sends its request to the login that answered last and
+			// then returns nothing; the switch to chain/scout lands inside that flight.
+			// Pi settles its own summary model before the announcement, so its summary
+			// still goes to the seat the Chain chooses on chain/work.
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail" });
+
+		// The first answer, the extension's failed attempt, pi's own summary, and the
+		// person's next message on chain/work all go to the one login.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person hand-picks another model while an extension's failing compaction attempt runs, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Every request to this model is held in flight after its stream event, so the
+		// model can be hand-picked away while the extension's own attempt is still
+		// running: its request, pi's summary after it fails, and the other answers wait.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension's attempt sends its request to the login that answered last and
+			// then returns nothing; test-b/beta is hand-picked inside that flight. Pi
+			// settles its own summary model before the announcement, so its summary still
+			// goes to the seat the Chain chooses on chain/work.
+			{ compact: true, switchDuring: { provider: "test-b", modelId: "beta" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches to another role while an extension loaded before pi-chains makes a failing compaction attempt, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension is loaded before pi-chains, so its handler runs first and its
+			// failing attempt is in flight before pi-chains' handler for this compaction
+			// ever runs; the switch to chain/scout lands inside that flight. Pi settled
+			// its own summary model before announcing the compaction, on chain/work.
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person hand-picks another model while an extension loaded before pi-chains makes a failing compaction attempt, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// test-b is also marked used up and not due: its login served nothing in
+				// this compaction, so its mark must still be there at the end.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			// The extension is loaded before pi-chains, so pi-chains' handler for this
+			// compaction runs only after its failing attempt; test-b/beta is hand-picked
+			// inside that flight. Pi settled its own summary model before announcing
+			// the compaction, on chain/work.
+			{ compact: true, switchDuring: { provider: "test-b", modelId: "beta" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.ok(run.requests[3].accounts["test-b"], "the login that served nothing lost its mark");
+		assert.deepEqual(Object.keys(run.marks), ["test-b"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after resuming a session on another role clears the resumed role's login (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+		]);
+
+		assertReached(first, [["test-b", "beta", "max"]]);
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
+		// Resumed on chain/work, although the session was left on chain/scout: pi writes
+		// no model_change for a resumed session's --model, so the branch's last recorded
+		// selection still names scout while pi's summary goes to chain/work.
+
+		const run = await runPiRpcIn(workspace, [
+			{ compact: true },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "chain/work" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after resuming a session on another hand-picked model clears that model's login, not the login recorded before (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "test-a", modelId: "alpha" } },
+			{ prompt: "say hello" },
+		]);
+
+		assert.deepEqual(first.requests.map((request) => [request.provider, request.model]), [["test-a", "alpha"]]);
+		const session = firstSessionFile(workspace);
+
+		// Resumed hand-picking test-b/beta, although the session was left on test-a/alpha:
+		// pi records no model_change for either the resume or a physical-to-physical
+		// change, so the branch's last recorded selection still names test-a.
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "test-b/beta" });
+
+		// Pi's summary goes to the hand-picked test-b/beta it settled on; only that
+		// login's mark goes, so the next message on chain/work answers there too.
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-b", "beta"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"], "the login that served nothing lost its mark");
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after moving in the session tree clears the login of the model still selected (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{
+				prompt: "say again",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// Back to the first answer: the branch now held ends at the scout answer, so
+			// its last recorded selection is scout, although chain/work is still selected.
+			{ treeMove: true },
+			{ compact: true },
+			{ prompt: "say once more" },
+		], { branchSummary: true });
+
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches model while an extension loaded before pi-chains fails its compaction attempt on a resumed session, pi's own summary still clears the resumed role's login (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" }, "test-b/beta": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500, "test-b/beta": 2500 },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+		]);
+
+		assertReached(first, [["test-b", "beta", "max"]]);
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
+		// Resumed on chain/work although the session was left on chain/scout, so the
+		// branch's recorded selection is stale; the extension loaded before pi-chains
+		// makes its attempt on the login that answered last and fails it, and the switch
+		// to chain/scout lands inside that flight. Pi settled its summary on chain/work.
+
+		const run = await runPiRpcIn(workspace, [
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "chain/work", extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-b", "beta", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

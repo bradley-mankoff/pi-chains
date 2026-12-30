@@ -181,6 +181,26 @@
  * conversation was compacted as the add-on answered, and writes one planned-move line to the shared
  * routing log.
  *
+ * A conversation summary that gets through proves its login works, as an ordinary answer does,
+ * so it clears the used-up and unavailable marks of the login and model that served it, each
+ * clearing writing its usual routing line, and the person's next message goes through on that
+ * login. For a summary pi makes itself — a compaction or a branch summary — that is the seat the
+ * Chain chose for the summary request, remembered for this session when the router routes that
+ * direct request, or the hand-picked model selected when pi announced the summary when no Chain
+ * was involved, which pi sends its summary to itself. For one an extension makes, the request
+ * goes outside the router to the physical model that answered last in the conversation being
+ * summarized, as pi-cached-compaction sends its summary there, so that seat is remembered for
+ * this session when pi announces the compaction or the tree navigation. Which maker a summary
+ * had decides which of those seats is cleared, so a login that served nothing is never cleared
+ * in its place. Which selection counts for a compaction and for a branch summary is stated
+ * once, at SummaryCandidates below. A summary that fails or is cancelled
+ * clears nothing, and a tree navigation with no summary entry clears nothing. The remembered seat is
+ * keyed by session, so sessions sharing one process never clear each other's logins, and the
+ * clearing works from the remembered login and model themselves, so switching model before or
+ * during a summary —
+ * to a hand-picked model, or to a role that does not list the seat that served it — never
+ * leaves that login marked.
+ *
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present, is
  * no ordinary failure: this extension marks that one login and model unavailable in the shared
@@ -369,7 +389,11 @@ import type {
 	ModelSelectEvent,
 	ModelRouteReason,
 	ProviderStreamEvent,
+	SessionBeforeCompactEvent,
+	SessionBeforeTreeEvent,
+	SessionCompactEvent,
 	SessionStartEvent,
+	SessionTreeEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -549,6 +573,61 @@ const storeStreamRefusal = (session: string, provider: string, model: string, re
 
 	pendingRefusals.set(key, { refusal, fromResponse: false, eventMerged: true });
 };
+
+/**
+ * One seat a conversation summary in flight may be served by, as plain values (role, login
+ * and model). Which candidate serves a summary depends on who made it, which the successful
+ * summary's event names: for one an extension made, it is the seat that answered last in
+ * the conversation being summarized, where an extension sends its summary outside the
+ * router; for one pi made, it is the seat the Chain chose for the summary's direct request,
+ * or, when no Chain was involved, the hand-picked model selected when pi announced the
+ * summary, which pi sends its summary to itself. The successful summary's handler clears
+ * from the chosen candidate's values themselves, whatever model is selected by then, so
+ * only that session's serving seat is cleared, and a failed or cancelled summary drops all
+ * candidates without clearing anything.
+ */
+type SummarySeat = { role: string; login: string; model: string };
+
+/**
+ * The seats one summary in flight may be served by, by maker: answered last, hand-picked at
+ * announcement, and routed by the Chain. Which maker a summary had is named by its successful
+ * summary's event, and only the matching candidate is cleared, from its own login and model,
+ * whatever is selected by then; a failed or cancelled summary drops all candidates.
+ *
+ * Which selection counts differs, because pi reads its summary model at different times. For
+ * a compaction pi settles the model before it announces the compaction, so the role selected
+ * at the announcement is the one a routed request is matched against (`announcedRole`), and
+ * a hand-picked model selected then is the `selected` candidate. That selection is not always
+ * the branch's last `model_change` entry: pi writes no entry for `--model` on a resumed
+ * session, a tree move can leave the latest entry on the branch left behind, and pi never
+ * repairs a physical-to-physical change. The live selection therefore stands in, unless a
+ * switch during the announcement appended a `model_change` beyond the announcement event's
+ * branch entries — then the selection before the first such switch is used, recorded from
+ * that switch's `model_select` previousModel, with the event's last `model_change` entry as
+ * a fallback when no switch was recorded. For a branch summary pi reads its model only after
+ * the tree handlers have answered, so there the live selection at routing time is the one
+ * matched, `announcedRole` stays unused, and the `selected` candidate is the hand-picked
+ * model selected when pi-chains' handler runs. `announcement` names which pi announcement
+ * is in flight.
+ */
+type SummaryCandidates = {
+	answered?: SummarySeat;
+	selected?: SummarySeat;
+	routed?: SummarySeat;
+	announcement?: "compaction" | "tree";
+	announcedRole?: string;
+};
+
+const summarySeats = new Map<string, SummaryCandidates>();
+
+/**
+ * Per session, what was selected before each switch, keyed by how many `model_change`
+ * entries the session's branch held just after that switch: pi appends the switch's entry
+ * before it emits `model_select`, whose previousModel is the selection before it. A
+ * compaction announcement compares its snapshot's count against the live branch's, so the
+ * first switch during the announcement is the first recording past the snapshot's count.
+ */
+const selectionBeforeSwitch = new Map<string, Map<number, { provider: string; id: string }>>();
 
 /** Take one seat's pending refusal for one session, leaving none behind for the next request. */
 const takePendingRefusal = (session: string, provider: string, model: string): PendingRefusal | undefined => {
@@ -1548,6 +1627,33 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// and its models' base URL, which is how an OpenCode Go account is known.
 			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
+			// Pi sends a summary it makes itself as a direct request for the role this session
+			// is on: remember this session's chosen seat as the routed candidate, so a pi-made
+			// summary's success clears this seat's marks and no other session's — never the
+			// process-wide last routed seat above. The first routed seat stands: pi resolves a
+			// summary's model once, and a later direct request in this session while the summary
+			// is in flight must not replace it. A direct request for a role this session is not
+			// on is never a summary candidate, whenever it is made — inside another extension's
+			// announcement handler, or while a summary is in flight. A direct request for this
+			// session's own role that is no summary leaves the same memory behind, which the
+			// next summary's announcement overwrites before anything clears from it.
+			//
+			// Which role counts as this session's own is stated at SummaryCandidates: the
+			// announced role for a compaction in flight, the live selection otherwise.
+			if (request.reason === "direct") {
+				const key = sessionKeyOf(ctx);
+				const held = summarySeats.get(key);
+				const selected = selectedModelOf(ctx);
+
+				const onSummaryRole = held?.announcement === "compaction"
+					? role === held.announcedRole
+					: selected?.provider === "chain" && selected.id === role;
+
+				if (onSummaryRole && !held?.routed) {
+					summarySeats.set(key, { ...held, routed: { role, login: account, model: entry.model } });
+				}
+			}
+
 			// The one place a routed serving seat is written, replacing any prediction: the router
 			// has chosen the seat and the request has not gone out, so both footer texts change
 			// now, whether or not the login's provider ever reports its response. The record is
@@ -2256,6 +2362,29 @@ const onBeforeProviderRequest = (
 };
 
 /**
+ * Clear one seat's used-up and unavailable marks, each clearing writing its usual routing
+ * line: a request that got through on that seat proves its login has usage and its model is
+ * usable again, visible to every session at its next request. Used at a turn's end for the
+ * seat that answered and at a summary's end for the seat that served it. A write that fails
+ * is reported once and never stops the session.
+ */
+const clearMarksOfSeat = (ctx: ExtensionContext, role: string, login: string, model: string): void => {
+	try {
+		const servedSeat: RoutingSeat = { account: login, model };
+
+		if (clearMark(limitKeyOf(ctx.modelRegistry, login, model), ctx.mode)) {
+			logRoutingEvent({ event: "mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+
+		if (clearUnavailableMark(`${login}/${model}`, ctx.mode)) {
+			logRoutingEvent({ event: "unavailable_mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+	} catch (error) {
+		reportOnce(`chains: cannot clear the mark on ${limitKeyOf(ctx.modelRegistry, login, model)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
  * account that answered goes. An assistant message that finished without an error proves its account has
  * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
@@ -2302,22 +2431,7 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 
 	if (!seat) {return;}
 
-	try {
-		const answeredSeat = routingSeatOf(entries, seat);
-		const cleared = clearMark(limitAt(ctx.modelRegistry, entries, seat), ctx.mode);
-
-		if (cleared) {
-			logRoutingEvent({ event: "mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-
-		// A successful probe answer removes the seat's unavailable mark the same way, visible to every
-		// session at its next request: the refusal was intermittent, or the model is reachable again.
-		if (clearUnavailableMark(seatKey(entries, seat), ctx.mode)) {
-			logRoutingEvent({ event: "unavailable_mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${limitAt(ctx.modelRegistry, entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
-	}
+	clearMarksOfSeat(ctx, model.id, accountAt(entries, seat), entries[seat.entry].model);
 };
 
 /** This session's branch, when pi can hand it over. */
@@ -2347,6 +2461,198 @@ const latestSuccessfulAnswerOf = (branch: ReturnType<ExtensionContext["sessionMa
 	}
 
 	return undefined;
+};
+
+/**
+ * The selection a branch's last model_change entry names, which a resume with `--model` or
+ * a tree move can leave stale (see SummaryCandidates for when it is used). Undefined when
+ * the branch names no selection.
+ */
+const latestSelectionOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>) => {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "model_change") {continue;}
+
+		return { provider: entry.provider, id: entry.modelId };
+	}
+
+	return undefined;
+};
+
+/** How many model_change entries a branch holds. */
+const modelChangeCountOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): number => {
+	let count = 0;
+
+	for (const entry of branch) {
+		if (entry.type === "model_change") {count++;}
+	}
+
+	return count;
+};
+
+/**
+ * When a switch during a compaction announcement settled a different selection than the
+ * live one, that settled selection (see SummaryCandidates for which selection counts);
+ * undefined while nothing was switched, so the caller keeps the live selection.
+ * Recordings at or before the event's count are dropped: their switches predate this
+ * announcement.
+ */
+const announcedSelectionOf = (
+	ctx: ExtensionContext,
+	branchEntries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>,
+): { provider: string; id: string } | undefined => {
+	const key = sessionKeyOf(ctx);
+	const snapshotCount = modelChangeCountOf(branchEntries);
+	const recorded = selectionBeforeSwitch.get(key);
+
+	if (recorded) {
+		for (const count of recorded.keys()) {
+			if (count <= snapshotCount) {recorded.delete(count);}
+		}
+
+		if (recorded.size === 0) {selectionBeforeSwitch.delete(key);}
+	}
+
+	const branch = branchOf(ctx);
+
+	if (!branch || modelChangeCountOf(branch) <= snapshotCount) {return undefined;}
+
+	for (const previous of recorded?.values() ?? []) {
+		return previous;
+	}
+
+	return latestSelectionOf(branchEntries);
+};
+
+/**
+ * The role a summary seat is named under: the selected role when it lists that seat, else
+ * the first role that does, else the selected role or "hand-picked". The clearing itself
+ * needs only the login and model.
+ */
+const roleOfSummarySeat = (
+	holders: ChainsHolders,
+	selected: { provider: string; id: string } | undefined,
+	login: string,
+	model: string,
+): string => {
+	const seat = { provider: login, model };
+	const selectedHolder = selected?.provider === "chain" ? holders[selected.id] : undefined;
+
+	if (selected?.provider === "chain" && selectedHolder && seatRefOf(selectedHolder.entries, seat)) {return selected.id;}
+
+	const containing = Object.entries(holders).find(([, holder]) => seatRefOf(holder.entries, seat) !== undefined)?.[0];
+
+	if (containing !== undefined) {return containing;}
+
+	return selected?.provider === "chain" ? selected.id : "hand-picked";
+};
+
+/**
+ * Remember this session's candidate summary seats when pi announces a compaction or a tree
+ * navigation. The answered candidate is the last answer in the conversation being
+ * summarized, by its own login and model, whatever model is selected now — a hand-picked
+ * physical model, or another role that does not list the seat that answered last, remembers
+ * it the same way. The selected candidate is a hand-picked physical model itself, which pi
+ * sends its own summary to when no Chain is involved. A summary pi makes on a Chain role
+ * adds the routed candidate at the router (see the direct request there). Neither candidate
+ * alone decides anything: the successful summary's event names its maker, and only the
+ * matching candidate is cleared. For a compaction, `announced` stands in for the live
+ * selection when a switch during the announcement settled it (see SummaryCandidates); a
+ * tree navigation passes no `announced` and keeps the live selection.
+ */
+const rememberSummarySeat = (
+	ctx: ExtensionContext,
+	holders: ChainsHolders,
+	answered: ReturnType<typeof latestSuccessfulAnswerOf>,
+	announcement: "compaction" | "tree",
+	announced?: { provider: string; id: string },
+): void => {
+	const key = sessionKeyOf(ctx);
+	const liveSelection = selectedModelOf(ctx);
+
+	const selected = announcement === "compaction" && announced ? announced : liveSelection;
+	const candidates: SummaryCandidates = { announcement };
+
+	if (answered) {
+		candidates.answered = { role: roleOfSummarySeat(holders, selected, answered.provider, answered.model), login: answered.provider, model: answered.model };
+	}
+
+	if (selected && selected.provider !== "chain") {
+		candidates.selected = { role: roleOfSummarySeat(holders, selected, selected.provider, selected.id), login: selected.provider, model: selected.id };
+	}
+
+	if (announcement === "compaction" && selected?.provider === "chain") {
+		candidates.announcedRole = selected.id;
+	}
+
+	if (candidates.answered || candidates.selected || candidates.announcedRole) {
+		summarySeats.set(key, candidates);
+	} else {
+		summarySeats.delete(key);
+	}
+};
+
+/**
+ * A summary got through: clear its serving seat's marks, as an ordinary answer does, and
+ * forget every candidate. An extension's summary was served by the seat that answered last,
+ * whatever else was routed since; a summary pi made was served by the seat the Chain chose,
+ * or by the hand-picked model selected at its announcement when no Chain was involved. The
+ * clearing works from the candidate's login and model themselves, not from whatever model
+ * is selected by then, so switching model before or during the summary leaves nothing held
+ * back. The memory is this session's own, so sessions sharing one process clear only their
+ * own login.
+ */
+const clearSummarySeatMarks = (ctx: ExtensionContext, fromExtension: boolean): void => {
+	const key = sessionKeyOf(ctx);
+	const held = summarySeats.get(key);
+
+	summarySeats.delete(key);
+
+	if (!held) {return;}
+
+	const seat = fromExtension ? held.answered : (held.routed ?? held.selected);
+
+	if (seat) {clearMarksOfSeat(ctx, seat.role, seat.login, seat.model);}
+};
+
+/** After a compaction: a summary that got through clears its serving seat's marks. */
+const onSessionCompact = (event: SessionCompactEvent, ctx: ExtensionContext): void => {
+	clearSummarySeatMarks(ctx, event.fromExtension);
+};
+
+/** Before a compaction: remember the candidate seats, and the announced selection when a switch during the announcement settled it (see announcedSelectionOf). */
+const onSessionBeforeCompact = (event: SessionBeforeCompactEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	rememberSummarySeat(ctx, holders, latestSuccessfulAnswerOf(event.branchEntries), "compaction", announcedSelectionOf(ctx, event.branchEntries));
+};
+
+/**
+ * Before tree navigation: remember the seat an extension's branch summary would go to, for
+ * the navigation's end to clear. The branch being left behind is the conversation summarized;
+ * when it holds no successful answer, the answer last in the whole branch stands in.
+ */
+const onSessionBeforeTree = (event: SessionBeforeTreeEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	const branch = branchOf(ctx);
+	const answered = latestSuccessfulAnswerOf(event.preparation.entriesToSummarize) ?? (branch ? latestSuccessfulAnswerOf(branch) : undefined);
+
+	rememberSummarySeat(ctx, holders, answered, "tree");
+};
+
+/**
+ * After a tree navigation: a branch summary that landed clears its seat's marks; a
+ * navigation with no summary clears nothing. Recorded switch selections are dropped too:
+ * their model_change counts belonged to the branch left behind.
+ */
+const onSessionTree = (event: SessionTreeEvent, ctx: ExtensionContext): void => {
+	selectionBeforeSwitch.delete(sessionKeyOf(ctx));
+
+	if (!event.summaryEntry) {
+		summarySeats.delete(sessionKeyOf(ctx));
+
+		return;
+	}
+
+	clearSummarySeatMarks(ctx, event.fromExtension === true);
 };
 
 /** This session's seat turn, when the router state pi keeps on its branch holds one. */
@@ -3092,6 +3398,25 @@ const onModelSelect = (
 ): void => {
 	const sessionKey = sessionKeyOf(ctx);
 
+	// Remember what was selected before this switch, keyed by the branch's model_change
+	// count just after it: pi appends the switch's entry before emitting this event, so
+	// the count names this switch among the branch's. A compaction announcement reads the
+	// first recording past its snapshot's count (see announcedSelectionOf).
+	if (event.previousModel) {
+		const branch = branchOf(ctx);
+
+		if (branch) {
+			let recorded = selectionBeforeSwitch.get(sessionKey);
+
+			if (!recorded) {
+				recorded = new Map();
+				selectionBeforeSwitch.set(sessionKey, recorded);
+			}
+
+			recorded.set(modelChangeCountOf(branch), { provider: event.previousModel.provider, id: event.previousModel.id });
+		}
+	}
+
 	// The displays follow the selection at once: a hand-picked model, or another role.
 	// The usage text switches to the new model's account before any request goes out on
 	// it, and clears when the new model maps to no account; on a Chain role both texts
@@ -3429,6 +3754,15 @@ export default function chains(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
 	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
+	// A summary that gets through proves its login works: the seat expected to serve it is
+	// remembered before it is made and cleared when it lands, for a compaction and a branch
+	// summary alike. A failed or cancelled compaction drops the remembered seat and clears
+	// nothing, so its login stays marked until a request answers on it.
+	pi.on("session_before_compact", (event, ctx) => onSessionBeforeCompact(event, ctx, holders));
+	pi.on("session_compact", (event, ctx) => onSessionCompact(event, ctx));
+	pi.on("session_compact_failed", (_event, ctx) => summarySeats.delete(sessionKeyOf(ctx)));
+	pi.on("session_before_tree", (event, ctx) => onSessionBeforeTree(event, ctx, holders));
+	pi.on("session_tree", (event, ctx) => onSessionTree(event, ctx));
 	// A new turn drops every refusal this session still holds: one held at a turn's start
 	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
 	// and a later failure must be described by its own request alone.
@@ -3465,6 +3799,8 @@ export default function chains(pi: ExtensionAPI): void {
 		}
 
 		clearServingSeat(sessionKey);
+		summarySeats.delete(sessionKey);
+		selectionBeforeSwitch.delete(sessionKey);
 		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);
 		clearResumeTimer(resumes.timers, sessionKey);
