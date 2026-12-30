@@ -12,7 +12,7 @@
  * saved file may ever hold.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -111,7 +111,7 @@ const writeSecurityProgram = (dir: string, accessToken: string, expiresAt: numbe
 };
 
 /** One temporary Mac: a home folder with pi's agent folder in it, and the state folder beside it. */
-type Workspace = { dir: string; home: string; agentDir: string; stateDir: string; savedFile: string; securityProgram: string };
+type Workspace = { dir: string; home: string; agentDir: string; stateDir: string; savedFile: string; historyFile: string; securityProgram: string };
 
 /**
  * Make one temporary home: pi's auth.json holding every planted credential, its
@@ -156,7 +156,7 @@ const makeWorkspace = (options?: { piTokenExpires?: number; keychainToken?: stri
 		options?.keychainExpires ?? T0 + 7 * 24 * 3_600_000,
 	);
 
-	return { dir, home, agentDir, stateDir, savedFile: join(stateDir, "usage.json"), securityProgram };
+	return { dir, home, agentDir, stateDir, savedFile: join(stateDir, "usage.json"), historyFile: join(stateDir, "usage-history.jsonl"), securityProgram };
 };
 
 /** A reply function for one stand-in service: it answers, or delays, as the test says. */
@@ -300,6 +300,144 @@ const documentOf = (text: string): UsageDocument => {
 	assert.ok(isUsageDocument(document), `expected a usage document, got: ${text}`);
 
 	return document;
+};
+
+/** The window ids in a printed document's first login, in the order they stand. */
+const windowIdsOf = (text: string): Array<string> => documentOf(text).logins[0].windows.map((window) => window.id);
+
+/** One row of the README query's answer, as these tests read it. */
+type QueryRow = { loginId: string; windowId: string; percentUsed: number };
+
+/**
+ * Run one SQL query in DuckDB where DuckDB can be found on this Mac: the `duckdb` program
+ * when it stands on PATH, else DuckDB's Python binding through `uv run --with duckdb`
+ * (the way this Mac gets DuckDB, there being no `duckdb` program on its PATH). Returns the
+ * query's rows, a failure when DuckDB ran the query and rejected it, or undefined when no
+ * DuckDB could be found at all — the caller then skips visibly instead of passing silently.
+ */
+const duckDbQueryRowsOf = (sql: string): { rows: Array<QueryRow> } | { problem: string } | undefined => {
+	const cli = spawnSync("duckdb", ["-json", "-c", sql], { encoding: "utf8" });
+
+	if (!cli.error) {
+		if (cli.status !== 0) {
+			return { problem: cli.stderr };
+		}
+
+		const parsed: unknown = JSON.parse(cli.stdout);
+
+		assert.ok(Array.isArray(parsed));
+
+		return {
+			rows: parsed.map((row) => {
+				assert.ok(isRecord(row));
+
+				return { loginId: String(row.loginId), windowId: String(row.windowId), percentUsed: Number(row.percentUsed) };
+			}),
+		};
+	}
+
+	// The Python binding reports a rejected query with this marker and exit 3, so a broken
+	// query fails the test rather than hiding behind `uv` not running at all.
+	const script = [
+		"import duckdb, json, sys",
+		"try:",
+		"    rows = duckdb.connect().execute(sys.argv[1]).fetchall()",
+		"except Exception as error:",
+		"    print(f'DUCKDB_ERROR {error}', file=sys.stderr)",
+		"    raise SystemExit(3)",
+		"print(json.dumps(rows, default=str))",
+	].join("\n");
+
+	const viaUv = spawnSync("uv", ["run", "--with", "duckdb", "python3", "-c", script, sql], { encoding: "utf8", timeout: 180_000 });
+
+	if (viaUv.error || viaUv.status === null) {
+		return undefined;
+	}
+
+	if (viaUv.status !== 0) {
+		return viaUv.stderr.includes("DUCKDB_ERROR") ? { problem: viaUv.stderr } : undefined;
+	}
+
+	const parsed: unknown = JSON.parse(viaUv.stdout);
+
+	assert.ok(Array.isArray(parsed));
+
+	return {
+		rows: parsed.map((row) => {
+			assert.ok(Array.isArray(row));
+
+			return { loginId: String(row[1]), windowId: String(row[2]), percentUsed: Number(row[3]) };
+		}),
+	};
+};
+
+/** One line of the usage history file, as these tests read it: one changed window reading. */
+type HistoryLine = {
+	checkedAt: string;
+	loginId: string;
+	piLogins: Array<string>;
+	plan: string | null;
+	windowId: string;
+	percentUsed: number;
+	resetsAt: string | null;
+	source: string;
+	previousPercentLastSeenAt: string | null;
+};
+
+/** Whether a parsed history line holds every field these tests read, with its types. */
+const isHistoryLine = (value: unknown): value is HistoryLine =>
+	isRecord(value) &&
+	typeof value.checkedAt === "string" &&
+	typeof value.loginId === "string" &&
+	Array.isArray(value.piLogins) &&
+	value.piLogins.every((name) => typeof name === "string") &&
+	(value.plan === null || typeof value.plan === "string") &&
+	typeof value.windowId === "string" &&
+	typeof value.percentUsed === "number" &&
+	(value.resetsAt === null || typeof value.resetsAt === "string") &&
+	typeof value.source === "string" &&
+	(value.previousPercentLastSeenAt === null || typeof value.previousPercentLastSeenAt === "string");
+
+/** The history file's text, or an empty string when no line was ever written to it. */
+const historyTextOf = (workspace: Workspace): string => (existsSync(workspace.historyFile) ? readFileSync(workspace.historyFile, "utf8") : "");
+
+/** The history file's lines read as history lines, one per changed reading. */
+const historyLinesOf = (workspace: Workspace): Array<HistoryLine> =>
+	historyTextOf(workspace)
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => {
+			const parsed: unknown = JSON.parse(line);
+
+			assert.ok(isHistoryLine(parsed), `expected a history line, got: ${line}`);
+
+			return parsed;
+		});
+
+/** Claude's captured reply with its five-hour percent, and a shift of its reset time in milliseconds, set. */
+const claudeReplyOf = (fiveHourPercent: number, resetShiftMs = 0): JsonObject => {
+	const body = structuredClone(claudeBody);
+
+	assert.ok(isRecord(body.five_hour));
+	body.five_hour.utilization = fiveHourPercent;
+
+	if (resetShiftMs !== 0) {
+		assert.equal(typeof body.five_hour.resets_at, "string");
+		body.five_hour.resets_at = new Date(Date.parse(String(body.five_hour.resets_at)) + resetShiftMs).toISOString();
+	}
+
+	return body;
+};
+
+/** OpenCode Go's captured reply with its rolling percent and reset time set. */
+const openCodeGoReplyOf = (rollingPercent: number, rollingResetsAt: string): JsonObject => {
+	const body = structuredClone(openCodeGoBody);
+
+	assert.ok(isRecord(body.usage) && isRecord(body.usage.rolling));
+	body.usage.rolling.percent = rollingPercent;
+	body.usage.rolling.resetsAt = rollingResetsAt;
+
+	return body;
 };
 
 /** Whether a printed time is within a few seconds of the pinned time it belongs to (the real seconds the check took may pass). */
@@ -1076,6 +1214,379 @@ test("many processes polling one lock going stale produce exactly one winner in 
 		assert.equal(readdirSync(winnerDir).length, 1, `round ${round + 1}: winners were ${readdirSync(winnerDir).join(", ")}`);
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("a changed number adds one history line with every field, and earlier lines stay byte for byte", async () => {
+	const workspace = makeWorkspace();
+	let fiveHourPercent = 61;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			sendJson(response, 200, claudeReplyOf(fiveHourPercent));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+
+	assert.ok(existsSync(workspace.historyFile), "the history file was written");
+	assert.equal(statSync(workspace.historyFile).mode & 0o777, 0o600, "the history file stands owner-only");
+	assert.ok(holdsNoSecret(historyTextOf(workspace)), "the history file holds a planted credential");
+
+	const before = historyTextOf(workspace);
+
+	assert.equal(historyLinesOf(workspace).length, 2, "the first check wrote one line for each of Claude's two windows");
+
+	fiveHourPercent = 62;
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "claude"])).status, 0);
+
+	const after = historyTextOf(workspace);
+
+	assert.ok(after.startsWith(before), "the earlier lines changed");
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 3, "only the changed window added a line");
+
+	const changed = lines[2];
+
+	assert.deepEqual(Object.keys(changed).sort(), [
+		"checkedAt",
+		"loginId",
+		"percentUsed",
+		"piLogins",
+		"plan",
+		"previousPercentLastSeenAt",
+		"resetsAt",
+		"source",
+		"windowId",
+	]);
+	assert.equal(changed.loginId, "claude");
+	assert.deepEqual(changed.piLogins, ["anthropic", "claude-bridge"]);
+	assert.equal(changed.plan, "max");
+	assert.equal(changed.windowId, "five_hour");
+	assert.equal(changed.percentUsed, 62);
+	assert.equal(changed.resetsAt, "2026-10-23T19:39:59.627Z");
+	assert.equal(changed.source, "check");
+	assert.ok(nearTime(changed.checkedAt, T0 + 90_000), `the line's time is not the changed check's: ${changed.checkedAt}`);
+	assert.ok(
+		changed.previousPercentLastSeenAt !== null && nearTime(changed.previousPercentLastSeenAt, T0),
+		`the line does not name when 61 was last seen: ${changed.previousPercentLastSeenAt}`,
+	);
+});
+
+test("an unchanged number and a reset shifting by seconds add no line, and the next change names when the old number was last seen", async () => {
+	const workspace = makeWorkspace();
+	let fiveHourPercent = 61;
+	let resetShiftMs = 0;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			sendJson(response, 200, claudeReplyOf(fiveHourPercent, resetShiftMs));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2);
+
+	// The same number, its reset three seconds later: no line.
+	resetShiftMs = 3000;
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "claude"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2, "an unchanged number added a line");
+
+	fiveHourPercent = 63;
+	assert.equal((await runUsage(workspace, port, T0 + 180_000, ["--json", "claude"])).status, 0);
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 3);
+	assert.equal(lines[2].percentUsed, 63);
+	assert.ok(
+		lines[2].previousPercentLastSeenAt !== null && nearTime(lines[2].previousPercentLastSeenAt, T0 + 90_000),
+		`the line does not name the last check that still saw 61: ${lines[2].previousPercentLastSeenAt}`,
+	);
+});
+
+test("a reset time that moves by minutes on a used window adds a history line", async () => {
+	const workspace = makeWorkspace();
+	let resetShiftMs = 0;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			sendJson(response, 200, claudeReplyOf(61, resetShiftMs));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+
+	resetShiftMs = 5 * MINUTE;
+	assert.equal((await runUsage(workspace, port, T0 + 90_000, ["--json", "claude"])).status, 0);
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 3);
+	assert.equal(lines[2].windowId, "five_hour");
+	assert.equal(lines[2].percentUsed, 61);
+	assert.equal(lines[2].resetsAt, "2026-10-23T19:44:59.627Z");
+	assert.ok(
+		lines[2].previousPercentLastSeenAt !== null && nearTime(lines[2].previousPercentLastSeenAt, T0),
+		`the line does not name when 61 was last seen: ${lines[2].previousPercentLastSeenAt}`,
+	);
+});
+
+test("ten checks of an unused OpenCode Go window whose reset moves a minute each time add one line", async () => {
+	const workspace = makeWorkspace();
+	let rollingResetsAt = Date.parse("2026-10-23T19:55:59.000Z");
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/opencode") {
+			sendJson(response, 200, openCodeGoReplyOf(0, new Date(rollingResetsAt).toISOString()));
+			rollingResetsAt += MINUTE;
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	for (let check = 0; check < 10; check += 1) {
+		assert.equal((await runUsage(workspace, port, T0 + check * 90_000, ["--json", "opencode-go"])).status, 0);
+	}
+
+	const lines = historyLinesOf(workspace);
+	const fiveHour = lines.filter((line) => line.loginId === "opencode-go" && line.windowId === "five_hour");
+
+	assert.equal(fiveHour.length, 1, "the unused window added more than its first line");
+	assert.equal(fiveHour[0].percentUsed, 0);
+	assert.equal(fiveHour[0].plan, null);
+	assert.equal(fiveHour[0].previousPercentLastSeenAt, null);
+	assert.equal(lines.length, 3, "only the first check's three windows were written");
+});
+
+test("twenty processes asking together add one history line for a changed window", async () => {
+	const workspace = makeWorkspace();
+	let fiveHourPercent = 61;
+
+	const { port, seen } = await startStandIn(async (request, response) => {
+		await new Promise((resolve) => {
+			setTimeout(resolve, 300);
+		});
+
+		if (request.url === "/claude") {
+			sendJson(response, 200, claudeReplyOf(fiveHourPercent));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2);
+
+	fiveHourPercent = 62;
+	seen.length = 0;
+
+	const runs = await Promise.all(Array.from({ length: 20 }, () => spawnUsage(workspace, port, T0 + 90_000, ["--json", "claude"])));
+
+	for (const run of runs) {
+		assert.equal(run.status, 0, run.stderr);
+	}
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 3, "twenty processes added more than one line for the changed window");
+	assert.equal(lines.filter((line) => line.windowId === "five_hour").length, 2);
+	assert.equal(lines[2].percentUsed, 62);
+	assert.equal(requestsAt(seen, "/claude"), 1, "the twenty processes did not share one check");
+});
+
+test("a history file that cannot be written leaves the answer and the saved numbers unharmed", async () => {
+	const workspace = makeWorkspace();
+	let fiveHourPercent = 61;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			sendJson(response, 200, claudeReplyOf(fiveHourPercent));
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+
+	const before = historyTextOf(workspace);
+
+	chmodSync(workspace.historyFile, 0o444);
+
+	fiveHourPercent = 62;
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "claude"]);
+
+	chmodSync(workspace.historyFile, 0o600);
+
+	assert.equal(run.status, 0, run.stderr);
+	assert.equal(documentOf(run.stdout).logins[0].windows[0].percentUsed, 62, "the answer did not carry the new number");
+	assert.equal(historyTextOf(workspace), before, "the read-only history file changed");
+
+	const saved: unknown = JSON.parse(readFileSync(workspace.savedFile, "utf8"));
+
+	assert.ok(isRecord(saved) && isRecord(saved.logins) && isRecord(saved.logins.claude));
+	assert.ok(Array.isArray(saved.logins.claude.windows) && isRecord(saved.logins.claude.windows[0]));
+	assert.equal(saved.logins.claude.windows[0].percentUsed, 62, "the saved numbers did not carry the new number");
+});
+
+test("a change of plan adds a history line for each window", async () => {
+	const workspace = makeWorkspace();
+
+	const { port } = await startStandIn(bothGood);
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(historyLinesOf(workspace).length, 2);
+
+	// The Keychain item now names another subscription type; every number the provider gives is the same.
+	writeFileSync(
+		workspace.securityProgram,
+		`#!/bin/sh\nprintf '%s' '${JSON.stringify({ claudeAiOauth: { accessToken: SECRET_KEYCHAIN_TOKEN, expiresAt: T0 + 7 * 24 * 3_600_000, subscriptionType: "pro" } })}'\n`,
+	);
+	chmodSync(workspace.securityProgram, 0o755);
+
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "claude"]);
+
+	assert.equal(run.status, 0, run.stderr);
+	assert.equal(documentOf(run.stdout).logins[0].plan, "pro");
+
+	const lines = historyLinesOf(workspace);
+
+	assert.equal(lines.length, 4, "the plan change did not add a line for each window");
+	assert.deepEqual(
+		lines.slice(2).map((line) => [line.windowId, line.plan, line.percentUsed]),
+		[
+			["five_hour", "pro", 61],
+			["weekly", "pro", 28],
+		],
+	);
+});
+
+test("a window missing from one reply is not forgotten: unchanged on its return it adds no line, and its next change names when it was last seen", async () => {
+	const workspace = makeWorkspace();
+	let rollingPercent = 40;
+	let rollingMissing = false;
+
+	const { port } = await startStandIn((request, response) => {
+		if (request.url === "/opencode") {
+			const body = openCodeGoReplyOf(rollingPercent, "2026-10-23T19:55:59.000Z");
+
+			if (rollingMissing) {
+				assert.ok(isRecord(body.usage));
+				delete body.usage.rolling;
+			}
+
+			sendJson(response, 200, body);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const fiveHourLinesOf = (): Array<HistoryLine> => historyLinesOf(workspace).filter((line) => line.loginId === "opencode-go" && line.windowId === "five_hour");
+
+	const first = await runUsage(workspace, port, T0, ["--json", "opencode-go"]);
+
+	assert.equal(first.status, 0, first.stderr);
+	assert.deepEqual(windowIdsOf(first.stdout), ["five_hour", "weekly", "monthly"]);
+	assert.equal(fiveHourLinesOf().length, 1);
+
+	// One reply omits the rolling meter: the window is absent from the answer, and no line is added.
+	rollingMissing = true;
+	const missing = await runUsage(workspace, port, T0 + 90_000, ["--json", "opencode-go"]);
+
+	assert.equal(missing.status, 0, missing.stderr);
+	assert.deepEqual(windowIdsOf(missing.stdout), ["weekly", "monthly"], "the missing window still stood in the answer");
+	assert.equal(fiveHourLinesOf().length, 1);
+
+	// It returns with the same number and reset: still no line — it was never forgotten.
+	rollingMissing = false;
+	assert.equal((await runUsage(workspace, port, T0 + 180_000, ["--json", "opencode-go"])).status, 0);
+	assert.equal(fiveHourLinesOf().length, 1, "the returning unchanged window added a line as if first read");
+
+	// It goes missing again, and the check that misses it still moves the login's own
+	// windows-checked time: that time must not be mistaken for when 40 was last seen.
+	rollingMissing = true;
+	const missingAgain = await runUsage(workspace, port, T0 + 270_000, ["--json", "opencode-go"]);
+
+	assert.equal(missingAgain.status, 0, missingAgain.stderr);
+	assert.deepEqual(windowIdsOf(missingAgain.stdout), ["weekly", "monthly"]);
+	assert.equal(fiveHourLinesOf().length, 1);
+
+	// Returning changed, straight from the missing stretch with no unchanged sighting
+	// in between: its line names the last time 40 was actually seen, before both gaps.
+	rollingMissing = false;
+	rollingPercent = 41;
+	assert.equal((await runUsage(workspace, port, T0 + 360_000, ["--json", "opencode-go"])).status, 0);
+
+	const lines = fiveHourLinesOf();
+
+	assert.equal(lines.length, 2);
+	assert.equal(lines[1].percentUsed, 41);
+	assert.ok(
+		lines[1].previousPercentLastSeenAt !== null && nearTime(lines[1].previousPercentLastSeenAt, T0 + 180_000),
+		`the changed line does not name when 40 was last seen: ${lines[1].previousPercentLastSeenAt}`,
+	);
+});
+
+/** The README's usage history section: from its heading to the text that follows it. */
+const historySectionOf = (): string => {
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	const sectionStart = readme.indexOf("### The usage history");
+	const sectionEnd = readme.indexOf("\nMoved out of the Factory", sectionStart);
+
+	assert.ok(sectionStart >= 0 && sectionEnd > sectionStart, "the README has no usage history section");
+
+	return readme.slice(sectionStart, sectionEnd);
+};
+
+test("the README's history section describes the file and each field it holds", async () => {
+	const workspace = makeWorkspace();
+	const { port } = await startStandIn(bothGood);
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+
+	const [line] = historyLinesOf(workspace);
+	const section = historySectionOf();
+
+	assert.ok(section.includes("usage-history.jsonl"), "the history section does not name the history file");
+
+	// Each field is described by its own entry inside the history section, not merely named somewhere in the README.
+	for (const key of Object.keys(line)) {
+		assert.ok(section.includes(`- \`${key}\` \u2014`), `the history section does not describe the field ${key}`);
+	}
+});
+
+test("the README's DuckDB query reads the history file the reader wrote", async (t) => {
+	const workspace = makeWorkspace();
+	const { port } = await startStandIn(bothGood);
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+
+	const section = historySectionOf();
+	const matched = /SELECT [^;]+;/.exec(section);
+
+	assert.ok(matched !== null, "the history section has no SELECT query for DuckDB to run");
+
+	const sql = matched[0].replace("$HOME/.local/state/pi-chains/usage-history.jsonl", workspace.historyFile);
+
+	assert.ok(sql.includes(workspace.historyFile), "the README query does not name the history file");
+
+	const outcome = duckDbQueryRowsOf(sql);
+
+	if (outcome === undefined) {
+		t.skip("no DuckDB could be found here (no duckdb program, and uv run --with duckdb did not run)");
+
+		return;
+	}
+
+	assert.ok(!("problem" in outcome), `DuckDB rejected the README query: ${"problem" in outcome ? outcome.problem : ""}`);
+	assert.deepEqual(outcome.rows, [{ loginId: "claude", windowId: "five_hour", percentUsed: 61 }]);
 });
 
 test("the reader imports neither pi nor the Chain extension, nor anything but Node, the file helper and its own folder", () => {

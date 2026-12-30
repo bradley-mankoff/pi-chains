@@ -97,6 +97,30 @@ OpenCode Go is asked at `https://opencode.ai/inference/go/v1/usage`; why that ad
 
 A check that fails is data in the answer, not a failure of the command: the command exits 0 whenever it could answer — every login then reports its own `check.state` — and refuses only a name no login answers to, or a login file that is not valid JSON (named, exit 1).
 
+### The usage history
+
+Beside the saved numbers, the reader keeps `${XDG_STATE_HOME:-~/.local/state}/pi-chains/usage-history.jsonl`, a file of one JSON line per changed window reading, readable only by the person (owner-only permissions) and holding no key, token or account name. The file is only ever added to and never trimmed or rewritten, so every earlier line stays exactly as it was written, and what a token truly costs on each subscription can be worked out later from the whole file. A line is added when a login's window is first read, and whenever its percent used, its reset time or the login's plan changes; a failed or signed-out check adds no line, because it brought no new reading. The reader decides what changed from the saved readings alone and never reads the history to answer a caller, and a history file that cannot be written never fails a check: the saved numbers and the answer still stand, and that one line is simply not kept.
+
+Two reset movements are not a change and add no line. A reset time that shifts by 10 seconds or less between two readings is the same reset named again, not a new one. A later reset time on a window that stays at 0 percent used is not a change either, however far it moves: OpenCode Go names a new reset on every reply while its five-hour window is unused, which would otherwise add a line every minute. The saved readings also keep each window's last reading and the time it was last seen, beside the latest windows, so a window that one reply omits and the next shows again is remembered as seen before — unchanged, it adds no line, and changed, its line names when its old number was last seen — even though it stays out of the answer while a reply omits it.
+
+Each line holds:
+
+- `checkedAt` — when this reading was made, as an ISO time.
+- `loginId` — the login's reader id (`claude`, `opencode-go`, and so on).
+- `piLogins` — the pi login names that share this usage.
+- `plan` — the login's plan where the provider gives one, else `null`.
+- `windowId` — the window this reading is for, such as `five_hour` or `weekly`.
+- `percentUsed` — how much of the window is used, exactly as the provider gave it.
+- `resetsAt` — when the window resets, as an ISO time, or `null` when the provider gave no reset time.
+- `source` — where the reading came from: `check` when the reader asked the provider for it, `answer` when the number came with an answer instead. Lines written so far come from checks, because the reader's providers are only read that way today.
+- `previousPercentLastSeenAt` — the last time the percent before this one was still seen, as an ISO time, or `null` when there was no number before it. It tells an unchanged stretch apart from a stretch when nobody looked: a last-seen at the previous check means the reader kept seeing the old number until this change, while a last-seen long before the line means the old number was not seen again in between.
+
+The file is JSON lines, so DuckDB reads it directly. This query lists one login's five-hour readings in the order they were kept:
+
+```bash
+duckdb -c "SELECT checkedAt, loginId, windowId, percentUsed, resetsAt, previousPercentLastSeenAt FROM read_json_auto('$HOME/.local/state/pi-chains/usage-history.jsonl') WHERE loginId = 'claude' AND windowId = 'five_hour' ORDER BY checkedAt;"
+```
+
 Moved out of the Factory (github.com/bradley-mankoff/factory) at its commit 9aaed8d on 2026-11-08, because pi extensions and herdr plugins are tools of the Human's own setup rather than parts of the Factory (Factory Bead fac-qpv.8). The Factory installs it as a dependency.
 
 Install: `pi install git:github.com/bradley-mankoff/pi-chains`

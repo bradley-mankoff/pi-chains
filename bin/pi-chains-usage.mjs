@@ -27,9 +27,11 @@
  * valid JSON.
  *
  * The saved numbers live in `${XDG_STATE_HOME:-~/.local/state}/pi-chains/usage.json`,
- * readable only by the person and holding no key or token. Credentials are read at
- * check time from pi's login file and Claude Code's Keychain item, and are never
- * printed or saved.
+ * readable only by the person and holding no key or token. Beside it,
+ * `usage-history.jsonl` keeps one added line for each changed window reading (see
+ * "The usage history" in README.md), never trimmed and holding no key, token or
+ * account name. Credentials are read at check time from pi's login file and Claude
+ * Code's Keychain item, and are never printed or saved.
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
