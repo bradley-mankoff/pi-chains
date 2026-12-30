@@ -2569,11 +2569,7 @@ const codexRateLimitsEvent = (
 };
 
 /** The local HH:MM a guessed reset time is worded with, for the instant a mark holds. */
-const localTimeOf = (iso: string): string => {
-	const at = new Date(Date.parse(iso));
-
-	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
-};
+const localTimeOf = (iso: string): string => resetsHHMM(Date.parse(iso));
 
 test("a Codex refusal event with a reset time holds the login back until exactly that time, in today's wording (pi-chains-okq.28.1)", () => {
 	const limit = limitFor("codex-a");

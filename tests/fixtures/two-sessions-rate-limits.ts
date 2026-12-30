@@ -28,29 +28,11 @@
  * depends on that delay outlasting the second session's routing and answer.
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { sessionOn, waitForSignal } from "./two-sessions.ts";
 
-const root = join(import.meta.dirname, "..", "..");
-const cwd = process.cwd();
-const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? cwd, ".pi", "agent");
-const signalPath = process.env.CHAINS_TEST_STREAM_EVENT_SIGNAL;
 const statusPath = process.env.CHAINS_TEST_STATUS_LOG;
 const requestLogPath = process.env.CHAINS_TEST_LOG;
-
-/** Wait until the signal file names the line, so the second session's event (codex-b/terra, its only use here) has been handed over; give up after 30 seconds. */
-const waitForSignal = async (line: string): Promise<void> => {
-	const deadline = Date.now() + 30_000;
-
-	while (Date.now() < deadline) {
-		if (signalPath && existsSync(signalPath) && readFileSync(signalPath, "utf8").split("\n").includes(line)) {return;}
-
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
-
-	throw new Error(`the stream event (${line}) never reached the signal file`);
-};
 
 /** Whether one request-log line names a request to this provider and model. */
 const isRequestTo = (line: string, provider: string, model: string): boolean => {
@@ -122,39 +104,8 @@ const uiContextOf = (session: string): ExtensionUIContext => {
 	return ui;
 };
 
-/** One session in this process on chain/<role>, bound to its stand-in interface in tui mode and put on that role. */
-const sessionOn = async (role: string, label: string) => {
-	const settingsManager = SettingsManager.create(cwd, agentDir);
-	const resourceLoader = new DefaultResourceLoader({
-		cwd,
-		agentDir,
-		settingsManager,
-		additionalExtensionPaths: [join(root, "tests", "fixtures", "test-provider.ts"), join(root, "extensions", "chains.ts")],
-	});
-
-	await resourceLoader.reload();
-
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		resourceLoader,
-		settingsManager,
-		sessionManager: SessionManager.inMemory(cwd),
-	});
-
-	await session.bindExtensions({ uiContext: uiContextOf(label), mode: "tui" });
-
-	const model = session.modelRuntime.getModel("chain", role);
-
-	if (!model) {throw new Error(`no chain/${role} model is registered in this pi process; chain models here: ${session.modelRuntime.getModels("chain").map((m) => m.id).join(", ")}`);}
-
-	await session.setModel(model);
-
-	return session;
-};
-
-const first = await sessionOn("work", "first");
-const second = await sessionOn("scout", "second");
+const first = await sessionOn("work", uiContextOf("first"));
+const second = await sessionOn("scout", uiContextOf("second"));
 
 // The first session's request goes out first, but its rate_limits event is held back
 // by the provider for a fixed delay (2500 ms here), not until it is signalled. The

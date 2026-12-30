@@ -18,59 +18,11 @@
  * place of the pi binary, with tests/fixtures/test-provider.ts and
  * extensions/chains.ts as its extension paths.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { sessionOn, waitForSignal } from "./two-sessions.ts";
 
-const root = join(import.meta.dirname, "..", "..");
-const cwd = process.cwd();
-const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? cwd, ".pi", "agent");
-const signalPath = process.env.CHAINS_TEST_STREAM_EVENT_SIGNAL;
 const accountsFile = process.env.CHAINS_TEST_ACCOUNTS ?? "";
-
-/** Wait until the signal file names the line at least `count` times, so that request has been handed over; give up after 30 seconds. */
-const waitForSignal = async (line: string, count: number): Promise<void> => {
-	const deadline = Date.now() + 30_000;
-
-	while (Date.now() < deadline) {
-		if (signalPath && existsSync(signalPath) && readFileSync(signalPath, "utf8").split("\n").filter((named) => named === line).length >= count) {return;}
-
-		await new Promise((resolve) => setTimeout(resolve, 20));
-	}
-
-	throw new Error(`the stream event (${line}) never reached the signal file ${count} times`);
-};
-
-/**
- * One session in this process on chain/<role>, created and put on that role. Each
- * session gets its own resource loader, reloaded for it, as in two-sessions.ts.
- */
-const sessionOn = async (role: string) => {
-	const settingsManager = SettingsManager.create(cwd, agentDir);
-	const resourceLoader = new DefaultResourceLoader({
-		cwd,
-		agentDir,
-		settingsManager,
-		additionalExtensionPaths: [join(root, "tests", "fixtures", "test-provider.ts"), join(root, "extensions", "chains.ts")],
-	});
-
-	await resourceLoader.reload();
-
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir,
-		resourceLoader,
-		settingsManager,
-		sessionManager: SessionManager.inMemory(cwd),
-	});
-	const model = session.modelRuntime.getModel("chain", role);
-
-	if (!model) {throw new Error(`no chain/${role} model is registered in this pi process; chain models here: ${session.modelRuntime.getModels("chain").map((m) => m.id).join(", ")}`);}
-
-	await session.setModel(model);
-
-	return session;
-};
 
 const first = await sessionOn("work");
 const second = await sessionOn("scout");

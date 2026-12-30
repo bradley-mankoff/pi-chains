@@ -59,7 +59,7 @@ import type { CapturedContext } from "./shared-file.js";
 import { logRoutingEvent } from "./routing-log.js";
 import type { RoutingSeat } from "./routing-log.js";
 import { reportOnce } from "./reporting.js";
-import { TOKEN_HARBOR_BASE_URL_PREFIX } from "./usage-limits.js";
+import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
 
 /** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
 export type MoveThresholds = Record<string, number>;
@@ -200,7 +200,9 @@ const headerNumber = (headers: Record<string, string>, name: string): number | u
 const resetNamedOf = (value: unknown): number | undefined => {
 	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 
-	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
+	const epoch = epochMsOf(number);
+
+	if (epoch !== undefined) {return epoch;}
 
 	if (typeof value === "string") {
 		const parsed = Date.parse(value);
@@ -236,10 +238,7 @@ export type CodexWindow = { percent: number; resetsAt: number | undefined; windo
  * really names a reset, never at an invented one.
  */
 export const codexWindowsOf = (rawHeaders: Record<string, string>): Array<CodexWindow> => {
-	const headers: Record<string, string> = {};
-
-	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
-
+	const headers = headersByLowerCaseName(rawHeaders);
 	const windows: Array<CodexWindow> = [];
 
 	for (const slot of ["primary", "secondary"]) {
@@ -342,15 +341,11 @@ const readingsFromAnswerHeaders = (
 	rawHeaders: Record<string, string>,
 	now: number,
 ): AnswerReadings => {
-	// Header names arrive in any case, so they are read here by lower-case name.
-	const headers: Record<string, string> = {};
-
-	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
-
 	// The account's own threshold when "accounts" names it; each branch below falls back to its provider's default.
 	const accountThreshold = moveThresholds[account];
 
 	if (CLAUDE_APIS.has(api)) {
+		const headers = headersByLowerCaseName(rawHeaders);
 		const threshold = accountThreshold ?? defaultMoveAtPercent([api], []);
 		const fiveHourUtilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
 		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
@@ -368,7 +363,7 @@ const readingsFromAnswerHeaders = (
 		// An answer's reading carries a reset time even where the headers name none: one
 		// window out, as it always has. A refusal's windows take no such default (see
 		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
-		for (const window of codexWindowsOf(headers)) {
+		for (const window of codexWindowsOf(rawHeaders)) {
 			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
 
 			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS };}

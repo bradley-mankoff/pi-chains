@@ -364,21 +364,16 @@ export const usageLimitDescription = (input: {
 	return { resetsAt: input.now + DEFAULT_RESET, resetSource: "guessed", reason, rawReason };
 };
 
-/** The value a header map carries under a name, in any case: an empty value is no value. */
-const headerValueOf = (headers: Record<string, string>, name: string): string | undefined => {
-	for (const [key, value] of Object.entries(headers)) {
-		if (key.toLowerCase() !== name) {continue;}
+/** A header set by lower-case name, because header names arrive in any case. */
+export const headersByLowerCaseName = (headers: Record<string, string>): Record<string, string> =>
+	Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
 
-		const text = value.trim();
-
-		return text === "" ? undefined : text;
-	}
-
-	return undefined;
-};
+/** The raw reason name a header or an error body carries, where it carries a readable one: an empty value is no name. */
+const rawReasonNameOf = (value: unknown): string | undefined => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
 
 /** The provider's raw reason name a header set carries: Codex's x-codex-rate-limit-reached-type, where it sends one. */
-export const rawReasonOfHeaders = (headers: Record<string, string>): string | undefined => headerValueOf(headers, "x-codex-rate-limit-reached-type");
+export const rawReasonOfHeaders = (headers: Record<string, string>): string | undefined =>
+	rawReasonNameOf(headersByLowerCaseName(headers)["x-codex-rate-limit-reached-type"]);
 
 /** What a Codex refusal event carries that a refusal description needs: its reset time, its headers, and its raw reason name and reason. */
 export type CodexRefusal = {
@@ -389,12 +384,9 @@ export type CodexRefusal = {
 	reason: UsageLimitReason | undefined;
 };
 
-/** A reason name an error body carries, where it carries a readable one. */
-const bodyNameOf = (value: unknown): string | undefined => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
-
-/** An epoch time in milliseconds, from epoch seconds (or milliseconds already) as a refusal names it. */
-const epochMs = (value: unknown): number | undefined =>
-	typeof value === "number" && Number.isFinite(value) && value > 0 ? (value > 10_000_000_000 ? Math.round(value) : Math.round(value * 1000)) : undefined;
+/** An epoch time in milliseconds, from the epoch seconds (or milliseconds already) a provider names. Undefined for anything but a positive number. */
+export const epochMsOf = (value: unknown): number | undefined =>
+	typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value > 10_000_000_000 ? value : value * 1000) : undefined;
 
 /**
  * A Codex refusal event as the published client reads it (tests/fixtures/codex-refusal.json
@@ -434,7 +426,7 @@ export const codexRefusalOf = (data: unknown, now: number): CodexRefusal | undef
 		}
 	}
 
-	let resetsAt = epochMs(error.resets_at);
+	let resetsAt = epochMsOf(error.resets_at);
 
 	if (resetsAt === undefined && typeof error.resets_in_seconds === "number" && Number.isFinite(error.resets_in_seconds) && error.resets_in_seconds >= 0) {
 		resetsAt = now + Math.round(error.resets_in_seconds * 1000);
@@ -444,7 +436,7 @@ export const codexRefusalOf = (data: unknown, now: number): CodexRefusal | undef
 	// the error body's code, else its type (the plain published shape names only
 	// type: "usage_limit_reached"). A name pi-chains does not know is kept as the raw
 	// name and read as a full window, so the next odd refusal can be explained from the log.
-	const rawReason = rawReasonOfHeaders(headers) ?? bodyNameOf(error.code) ?? bodyNameOf(error.type);
+	const rawReason = rawReasonOfHeaders(headers) ?? rawReasonNameOf(error.code) ?? rawReasonNameOf(error.type);
 	const status = typeof data.status === "number" && Number.isFinite(data.status) ? data.status : 429;
 
 	return { resetsAt, status, headers, rawReason, reason: usageLimitReasonOf(rawReason) };

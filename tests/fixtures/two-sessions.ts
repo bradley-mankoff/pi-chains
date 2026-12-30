@@ -17,27 +17,31 @@
  * and extensions/chains.ts as its extension paths. The first session's stream event is
  * waited for in CHAINS_TEST_STREAM_EVENT_SIGNAL before the second session prompts, so
  * the interleaving does not rest on sleeps.
+ *
+ * two-sessions-compact.ts and two-sessions-rate-limits.ts take waitForSignal and sessionOn
+ * from here, so the scenario itself runs only when this file is the script launched.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 const root = join(import.meta.dirname, "..", "..");
 const cwd = process.cwd();
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME ?? cwd, ".pi", "agent");
 const signalPath = process.env.CHAINS_TEST_STREAM_EVENT_SIGNAL;
 
-/** Wait until the signal file names the line, so the first session's refusal event has been handed over; give up after 30 seconds. */
-const waitForSignal = async (line: string): Promise<void> => {
+/** Wait until the signal file names the line at least `count` times, so that request's stream event has been handed over; give up after 30 seconds. */
+export const waitForSignal = async (line: string, count = 1): Promise<void> => {
 	const deadline = Date.now() + 30_000;
 
 	while (Date.now() < deadline) {
-		if (signalPath && existsSync(signalPath) && readFileSync(signalPath, "utf8").split("\n").includes(line)) {return;}
+		if (signalPath && existsSync(signalPath) && readFileSync(signalPath, "utf8").split("\n").filter((named) => named === line).length >= count) {return;}
 
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 
-	throw new Error(`the first session's stream event (${line}) never reached the signal file`);
+	throw new Error(`the stream event (${line}) never reached the signal file ${count} time(s)`);
 };
 
 /**
@@ -45,8 +49,9 @@ const waitForSignal = async (line: string): Promise<void> => {
  * session gets its own resource loader, reloaded for it: a loader shared between the
  * two creations hands the second session an extension runner whose registrations were
  * already drained into the first session's model runtime, leaving it no Chain models.
+ * Given a stand-in interface, the session is bound to it in tui mode first.
  */
-const sessionOn = async (role: string) => {
+export const sessionOn = async (role: string, uiContext?: ExtensionUIContext) => {
 	const settingsManager = SettingsManager.create(cwd, agentDir);
 	const resourceLoader = new DefaultResourceLoader({
 		cwd,
@@ -64,6 +69,9 @@ const sessionOn = async (role: string) => {
 		settingsManager,
 		sessionManager: SessionManager.inMemory(cwd),
 	});
+
+	if (uiContext) {await session.bindExtensions({ uiContext, mode: "tui" });}
+
 	const model = session.modelRuntime.getModel("chain", role);
 
 	if (!model) {throw new Error(`no chain/${role} model is registered in this pi process; chain models here: ${session.modelRuntime.getModels("chain").map((m) => m.id).join(", ")}`);}
@@ -73,18 +81,20 @@ const sessionOn = async (role: string) => {
 	return session;
 };
 
-const first = await sessionOn("work");
-const second = await sessionOn("scout");
+if (process.argv[1] === import.meta.filename) {
+	const first = await sessionOn("work");
+	const second = await sessionOn("scout");
 
-// The first session's request is refused in flight: its stream event has been handed to
-// the extension (and waits in the provider) before the second session is prompted at all.
-const firstPrompt = first.prompt("say hello");
+	// The first session's request is refused in flight: its stream event has been handed to
+	// the extension (and waits in the provider) before the second session is prompted at all.
+	const firstPrompt = first.prompt("say hello");
 
-await waitForSignal("codex-a/terra");
-await second.prompt("say hello");
-await second.waitForIdle();
-await firstPrompt;
-await first.waitForIdle();
+	await waitForSignal("codex-a/terra");
+	await second.prompt("say hello");
+	await second.waitForIdle();
+	await firstPrompt;
+	await first.waitForIdle();
 
-second.dispose();
-first.dispose();
+	second.dispose();
+	first.dispose();
+}

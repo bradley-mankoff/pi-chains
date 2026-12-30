@@ -376,6 +376,7 @@ import {
 	USAGE_STATUS_KEY,
 	clearServingSeat,
 	clearUsageStatus,
+	localTimeOf,
 	modelStatusText,
 	publishUsageStatus,
 	registerUsageStatusPublisher,
@@ -1806,13 +1807,6 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 /** The "until about HH:MM UTC" phrase for a reset time. */
 const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
-
-/** A reset time in local HH:MM, as the guessed-time wording shows it. */
-const localTimeOf = (at: number): string => {
-	const date = new Date(at);
-
-	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-};
 
 /** The given-time wording a held-back login takes in each line that names it: at the move, when every login is held back, and as a seat's unavailable reason. */
 type HeldBackForm = "until" | "resets" | "about";
@@ -3807,7 +3801,7 @@ export default function chains(pi: ExtensionAPI): void {
 	// A new turn drops every refusal this session still holds: one held at a turn's start
 	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
 	// and a later failure must be described by its own request alone.
-	pi.on("turn_start", (_event, ctx) => dropSessionPendingRefusals(sessionIdOf(ctx) ?? ""));
+	pi.on("turn_start", (_event, ctx) => dropSessionPendingRefusals(sessionKeyOf(ctx)));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
 	pi.on("provider_stream_event", (event, ctx) => onProviderStreamEvent(event, ctx, live));
