@@ -65,7 +65,15 @@
  *
  * When a request fails because the account has run out, this extension continues the session
  * from agent_before_settle, so the next request goes to the next
- * seat or the next entry of the Chain. An expired mark is ignored.
+ * seat or the next entry of the Chain. When Codex refuses, pi hands this extension the raw
+ * provider stream event before it reduces the refusal to one sentence, and over HTTP the
+ * response headers carry the same windows and reason: the refusal is described once
+ * (lib/chain/usage-limits.ts) from the most exact source it offers — its own reset time,
+ * else the reset of a window it reports as full, else a time in the error text — and only
+ * a refusal naming no time takes the twenty-minute guess, which every line about that
+ * login then calls a guess. The refusal event's own login and model, never the last routed
+ * seat, say which login it belongs to and which session's settle may use it. An expired
+ * mark is ignored.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time. When a run ends that way — the route threw that used-up error and the turn then
  * settled without the person aborting it — that error message stays on the session's branch
@@ -273,6 +281,7 @@ import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	ACCOUNTS_KEY,
+	CODEX_API,
 	TIER_APIS,
 	isPercent,
 	isPathSegment,
@@ -306,24 +315,27 @@ import {
 	takeTurn,
 	unavailableMarksOf,
 } from "../lib/chain/shared-file.js";
-import type { CapturedContext, Claim, Marks, PlannedMarks, UnavailableMarks } from "../lib/chain/shared-file.js";
+import type { CapturedContext, Claim, Mark, Marks, PlannedMarks, UnavailableMarks } from "../lib/chain/shared-file.js";
 import {
-	DEFAULT_RESET,
 	TOKEN_HARBOR_BASE_URL_PREFIX,
 	TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE,
+	codexRefusalOf,
 	fetchTokenHarborAllowance,
 	isFreeLimitKey,
 	isUnavailableRefusal,
 	isUsageLimit,
 	limitKeyOf,
 	limitLabel,
-	resetAfter,
+	rawReasonOfHeaders,
 	tokenHarborErrorCode,
+	usageLimitDescription,
+	usageLimitReasonOf,
 } from "../lib/chain/usage-limits.js";
-import type { ModelLookup } from "../lib/chain/usage-limits.js";
+import type { ModelLookup, RefusalWindow, UsageLimitDescription, UsageLimitReason } from "../lib/chain/usage-limits.js";
 import {
 	abortPendingOpenCodeGoUsageFetches,
 	applyUsageBarFile,
+	codexWindowsOf,
 	handPickedAccountOf,
 	recordProviderResponse,
 } from "../lib/chain/readings.js";
@@ -356,6 +368,7 @@ import type {
 	InputEventResult,
 	ModelSelectEvent,
 	ModelRouteReason,
+	ProviderStreamEvent,
 	SessionStartEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -466,6 +479,86 @@ const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+
+/**
+ * What one request's refusal carried beyond its error text, held from the response or the
+ * stream event that reported it until the settle that marks its login: the reset time the
+ * refusal itself named, the windows it reported, and its raw reason name and reason.
+ * Undefined fields name nothing. The event it came from is never kept.
+ */
+type PendingRefusal = {
+	resetsAt: number | undefined;
+	windows: Array<RefusalWindow>;
+	rawReason: string | undefined;
+	reason: UsageLimitReason | undefined;
+};
+
+/**
+ * One held pending refusal, and which of the request's two reports it came from: a
+ * response's headers open a request's holding, and the stream event that follows on
+ * the same request merges into it once. Anything later for that seat is a new
+ * request's refusal and replaces it, so a refusal from an earlier request — a
+ * hand-picked one no settle consumed, an aborted one — never describes a later
+ * request's failure.
+ */
+type HeldRefusal = { refusal: PendingRefusal; fromResponse: boolean; eventMerged: boolean };
+
+/**
+ * The refusals in flight in this pi process, keyed by session, login and model: the session
+ * a stream event belongs to is the one whose handler received it, and its login and model
+ * are the event's own, never the last routed seat, so two sessions sharing one process
+ * never use each other's refusal. A response starts its seat's holding afresh and the
+ * stream event that follows it merges in; an answered turn drops the seat's holding
+ * (on whatever model answered), a new turn drops the session's, and the settle that marks
+ * the login takes it — so only the failing request's own refusal can describe its mark.
+ */
+const pendingRefusals = new Map<string, HeldRefusal>();
+
+const pendingRefusalKey = (session: string, provider: string, model: string): string => `${session}\u0000${provider}/${model}`;
+
+/** Hold a response's refusal for one seat of one session, replacing whatever an earlier request left held. */
+const storeResponseRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	pendingRefusals.set(pendingRefusalKey(session, provider, model), { refusal, fromResponse: true, eventMerged: false });
+};
+
+/**
+ * Hold a stream refusal event's refusal for one seat of one session: merged into the
+ * holding its own request's response opened, where the event names what the headers
+ * did not (a reset time, windows, a reason name kept from the headers where the event
+ * carries none of its own); replacing any other holding, which belongs to an earlier
+ * request.
+ */
+const storeStreamRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	const key = pendingRefusalKey(session, provider, model);
+	const held = pendingRefusals.get(key);
+
+	if (held?.fromResponse && !held.eventMerged) {
+		pendingRefusals.set(key, {
+			refusal: {
+				resetsAt: refusal.resetsAt ?? held.refusal.resetsAt,
+				windows: refusal.windows.length > 0 ? refusal.windows : held.refusal.windows,
+				rawReason: refusal.rawReason ?? held.refusal.rawReason,
+				reason: refusal.reason ?? held.refusal.reason,
+			},
+			fromResponse: false,
+			eventMerged: true,
+		});
+
+		return;
+	}
+
+	pendingRefusals.set(key, { refusal, fromResponse: false, eventMerged: true });
+};
+
+/** Take one seat's pending refusal for one session, leaving none behind for the next request. */
+const takePendingRefusal = (session: string, provider: string, model: string): PendingRefusal | undefined => {
+	const key = pendingRefusalKey(session, provider, model);
+	const held = pendingRefusals.get(key);
+
+	pendingRefusals.delete(key);
+
+	return held?.refusal;
+};
 
 /**
  * The seats whose model their Token Harbor login's plan does not include, keyed by seatKey
@@ -1221,9 +1314,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 					const limitKey = limitAt(registry, entries, at);
 					const mark = marks[limitKey];
 
-					return mark === undefined
-						? `${limitLabel(limitKey)} is unavailable`
-						: `${limitLabel(limitKey)} resets at ${new Date(mark.resetsAt).toISOString()}`;
+					// The held-back words, guessed or given, come from the one wording place;
+					// the line still begins "chain/<role> is used up", which the timed resume
+					// recognises a stop by.
+					return mark === undefined ? `${limitLabel(limitKey)} is unavailable` : heldBackWording(limitKey, mark, "resets");
 				}),
 			),
 		];
@@ -1585,6 +1679,68 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 /** The "until about HH:MM UTC" phrase for a reset time. */
 const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
 
+/** A reset time in local HH:MM, as the guessed-time wording shows it. */
+const localTimeOf = (at: number): string => {
+	const date = new Date(at);
+
+	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+};
+
+/** The given-time wording a held-back login takes in each line that names it: at the move, when every login is held back, and as a seat's unavailable reason. */
+type HeldBackForm = "until" | "resets" | "about";
+
+/**
+ * The one place words a held-back login, given its limit key and its mark or refusal
+ * description, in the form the line naming it has always used: the line at the move and
+ * the notice on standard error (heldBackMoveLines), the line when every login is held
+ * back, and the reason a seat cannot take a request. A given time keeps today's wording
+ * in each form. A guessed time says the provider gave no reset time and shows local
+ * time in every form, and a workspace out of credits or at its spending cap is named as
+ * that instead. A mark carrying neither field — written before they existed — reads as
+ * a given time, as it did when written. It reads the same from the mark another pane
+ * wrote, so every pane words it alike.
+ */
+const heldBackWording = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, form: HeldBackForm): string => {
+	if (held.resetSource === "guessed") {
+		const account = isFreeLimitKey(limitKey) ? limitLabel(limitKey) : limitKey;
+		const tryingAgain = `Trying it again at about ${localTimeOf(held.resetsAt)}`;
+
+		if (held.reason === "credits") {return `${account}: the workspace is out of credits. ${tryingAgain}`;}
+
+		if (held.reason === "spending_cap") {return `${account}: the workspace is at its spending cap. ${tryingAgain}`;}
+
+		return `${account} refused the request and gave no reset time. ${tryingAgain}`;
+	}
+
+	if (form === "resets") {return `${limitLabel(limitKey)} resets at ${new Date(held.resetsAt).toISOString()}`;}
+
+	if (form === "about") {return `${limitLabel(limitKey)} is used up ${untilAbout(held.resetsAt)}`;}
+
+	return `${limitLabel(limitKey)} is used up until ${new Date(held.resetsAt).toISOString()}`;
+};
+
+/**
+ * The two lines a move to the next seat or entry shows for a held-back login — standard
+ * error's, and the session's notice carrying today's words on what the session does next
+ * after them — worded by heldBackWording inside this one place.
+ */
+const heldBackMoveLines = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, role: string) => {
+	const wording = heldBackWording(limitKey, held, "until");
+	const carryOn = "Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.";
+
+	if (held.resetSource === "guessed") {
+		return {
+			stderr: `chains: ${wording}. Continuing on chain/${role}, on the next seat or the next entry`,
+			session: `chain/${role}: ${wording}. ${carryOn}`,
+		};
+	}
+
+	return {
+		stderr: `chains: ${wording}; continuing on chain/${role}, on the next seat or the next entry`,
+		session: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${wording}. ${carryOn}`,
+	};
+};
+
 /**
  * Why a seat that did not fail this turn cannot take the next request, in plain words, as of one
  * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
@@ -1599,7 +1755,11 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 
 	const limitKey = limitAt(registry, entries, at);
 
-	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
+	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {
+		const mark = marks[limitKey];
+
+		return heldBackWording(limitKey, mark, "about");
+	}
 
 	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
@@ -1955,22 +2115,53 @@ const onProviderResponse = (
 	const captured: CapturedContext = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	// This answer came from this account, so its reading is credited to routed.account below.
-	// The login shown is the serving seat's, routed or predicted, when the record holds one for
-	// this role: a late reading for an earlier login (an OpenCode Go fetch arriving after a
-	// fall, say) never changes the login the footer names, and sessions sharing a process never
-	// show each other's seat. The publisher is captured while the ctx is live and publishes only
-	// in TUI mode: a session with no interface (print or RPC) publishes no status, and an
-	// OpenCode Go reading applied after the handler returns publishes through the same captured
-	// publisher.
-	const shownAccount = servingSeatOf(sessionKey, model)?.login ?? routed.account;
+	// A Codex answer over HTTP carries its windows and reason name in its response headers:
+	// hold them for this request's settle, where they describe its mark if it was refused.
+	// A later refusal event for the same request merges into them.
+	if (routed.api === CODEX_API) {
+		const rawReason = rawReasonOfHeaders(event.headers);
+
+		storeResponseRefusal(sessionKey, routed.provider, routed.model, {
+			resetsAt: undefined,
+			windows: codexWindowsOf(event.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason,
+			reason: usageLimitReasonOf(rawReason),
+		});
+	}
+
+	recordAnswer(routed, event.headers, event.status, ctx, moveThresholds, now, captured, sessionKey);
+};
+
+/**
+ * Record one answer's readings for the request it came from, publishing the session's
+ * footer status from them. This answer came from this account, so its reading is credited
+ * to routed.account. The login shown is the serving seat's, routed or predicted, when the
+ * record holds one for this role: a late reading for an earlier login (an OpenCode Go
+ * fetch arriving after a fall, say) never changes the login the footer names, and sessions
+ * sharing a process never show each other's seat. The publisher is captured while the ctx
+ * is live and publishes only in TUI mode: a session with no interface (print or RPC)
+ * publishes no status, and an OpenCode Go reading applied after the handler returns
+ * publishes through the same captured publisher. Used for an answer's HTTP headers and
+ * for a Codex refusal event's headers alike, through recordProviderResponse.
+ */
+const recordAnswer = (
+	routed: RoutedRequest,
+	headers: Record<string, string>,
+	status: number,
+	ctx: ExtensionContext,
+	moveThresholds: MoveThresholds,
+	now: number,
+	captured: CapturedContext,
+	sessionKey: string,
+): void => {
+	const shownAccount = (ctx.model ? servingSeatOf(sessionKey, ctx.model)?.login : undefined) ?? routed.account;
 
 	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
 
 	recordProviderResponse({
 		routed,
-		headers: event.headers,
-		status: event.status,
+		headers,
+		status,
 		// The account's key lookup, started by readings only when its fetch is due, while this
 		// ctx is still live; awaiting the promise it returns never touches the ctx again.
 		apiKeyLookup: () => apiKeyLookupOf(ctx, routed.provider),
@@ -1979,6 +2170,55 @@ const onProviderResponse = (
 		now,
 		publishStatus: () => publishUsageStatus(sessionKey),
 	});
+};
+
+/**
+ * One raw provider stream event, before pi reduces it to an answer or an error sentence.
+ * A Codex refusal event is read here, while pi still carries its reset time, its windows
+ * and its reason: its windows go through recordProviderResponse exactly as an HTTP
+ * answer's headers do, and the refusal itself is held by the event's own provider and
+ * model until this session's settle describes the mark from it. The login is the event's,
+ * never the last routed seat, so two sessions sharing one process never use each other's
+ * refusal. Any other event — a usage event beside a successful answer included — is not
+ * this handler's: pi-chains opens no request of its own and changes nothing in pi to
+ * hear it. It holds no ctx past this call, and a reading it records may still publish
+ * after the session was disposed, through the publisher captured while the ctx was live.
+ */
+const onProviderStreamEvent = (event: ProviderStreamEvent, ctx: ExtensionContext, live: LiveChains): void => {
+	if (event.api !== CODEX_API) {return;}
+
+	const now = Date.now();
+	const refusal = codexRefusalOf(event.data, now);
+
+	if (refusal === undefined) {return;}
+
+	const captured = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	storeStreamRefusal(sessionKey, event.provider, event.model, {
+		resetsAt: refusal.resetsAt,
+		windows: codexWindowsOf(refusal.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+		rawReason: refusal.rawReason,
+		reason: refusal.reason,
+	});
+
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	const registryModel = ctx.modelRegistry.find(event.provider, event.model);
+
+	const routed: RoutedRequest = {
+		role: model.provider === "chain" ? model.id : "hand-picked",
+		account: event.provider,
+		model: event.model,
+		api: event.api,
+		provider: event.provider,
+		baseUrl: registryModel?.baseUrl ?? "",
+		serviceTier: undefined,
+	};
+
+	recordAnswer(routed, refusal.headers, refusal.status, ctx, live.moveThresholds, now, captured, sessionKey);
 };
 
 /**
@@ -2040,8 +2280,13 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	// A turn that answered ends any pending timed resume, on whatever model it answered: the
 	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
 	// a timer waits, without ever passing an input handler that would have cancelled it, and
-	// leaving that timer would fire an unrequested resume turn at the reset time.
-	if (answered) {clearResumeTimerFor(resumes, ctx);}
+	// leaving that timer would fire an unrequested resume turn at the reset time. It also
+	// drops the answering seat's held refusal, on whatever model answered — a refusal a
+	// hand-picked or summary request left held must not describe a later request's failure.
+	if (answered) {
+		clearResumeTimerFor(resumes, ctx);
+		pendingRefusals.delete(pendingRefusalKey(sessionKeyOf(ctx), message.provider, message.model));
+	}
 
 	const model = ctx.model;
 
@@ -2969,15 +3214,20 @@ const onBeforeAgentStart = (
 };
 
 /**
- * Mark one seat's usage limit used up until `resetsAt`, log the mark, and ask pi for one more
- * request so the next seat or entry answers. Undefined when the mark cannot be written:
- * without it the next request would reach the same used-up account again, so the turn stops.
+ * Mark one seat's usage limit used up, as one refusal description says: when the login is
+ * tried again, whether that time was given or guessed, and why. Log the mark — its line
+ * carries the reason, whether the time was given or guessed, and the provider's raw
+ * reason name where there is one, never the whole refusal event — and ask pi for one more
+ * request so the next seat or entry answers. The words on screen and on standard error
+ * are the held-back wording for that description, with today's words on what the session
+ * does next after them. Undefined when the mark cannot be written: without it the next
+ * request would reach the same used-up account again, so the turn stops.
  */
-const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, resetsAt: number): AgentBeforeSettleEventResult | undefined => {
+const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, refusal: UsageLimitDescription): AgentBeforeSettleEventResult | undefined => {
 	const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 
 	try {
-		markUsedUp(limitKey, resetsAt, ctx.mode);
+		markUsedUp(limitKey, refusal, ctx.mode);
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
@@ -2987,20 +3237,32 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
 		return undefined;
 	}
 
-	logRoutingEvent({ event: "mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt });
+	const details: RoutingEventDetails = {
+		event: "mark_set",
+		role,
+		...capturedOf(ctx),
+		from: routingSeatOf(entries, seat),
+		to: null,
+		resetsAt: refusal.resetsAt,
+		resetSource: refusal.resetSource,
+	};
 
-	const resetsAtText = new Date(resetsAt).toISOString();
+	if (refusal.reason !== undefined) {details.reason = refusal.reason;}
 
-	if (ctx.mode !== "tui") {
-		console.error(`chains: ${limitLabel(limitKey)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
-	}
+	if (refusal.rawReason !== undefined) {details.rawReason = refusal.rawReason;}
+
+	logRoutingEvent(details);
+
+	const lines = heldBackMoveLines(limitKey, refusal, role);
+
+	if (ctx.mode !== "tui") {console.error(lines.stderr);}
 
 	return {
 		entries: [
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${limitLabel(limitKey)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				content: lines.session,
 				display: true,
 			},
 		],
@@ -3078,12 +3340,33 @@ const onBeforeSettle = async (
 			return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		return markSeatUsedUp(ctx, model.id, entries, seat, allowance?.resetAt ?? Date.now() + DEFAULT_RESET);
+		// Through the one refusal description, as for every provider: the allowance
+		// check's reset time counts only where it lies ahead, and a reset already past
+		// (this Mac's clock ahead of Token Harbor's) falls through to the guess instead
+		// of expiring the mark as written and hammering the login without end.
+		const refusal = usageLimitDescription({ message: last.errorMessage, now: Date.now(), resetsAt: allowance?.resetAt });
+
+		return markSeatUsedUp(ctx, model.id, entries, seat, refusal);
 	}
 
-	if (!isUsageLimit(last.errorMessage)) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+	// This seat's own pending refusal, from its stream event or its response headers:
+	// taken now, so no later request can use it. A workspace out of credits or at its
+	// spending cap is a usage limit even when pi's reduced sentence does not say so; any
+	// other refusal is one only when the error text says the login ran out.
+	const pending = takePendingRefusal(sessionKeyOf(ctx), accountAt(entries, seat), entries[seat.entry].model);
+	const namedCreditsOrCap = pending?.reason === "credits" || pending?.reason === "spending_cap";
 
-	return markSeatUsedUp(ctx, model.id, entries, seat, resetAfter(last.errorMessage, Date.now()));
+	if (!isUsageLimit(last.errorMessage) && !namedCreditsOrCap) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+
+	const description = usageLimitDescription({
+		message: last.errorMessage,
+		now: Date.now(),
+		resetsAt: pending?.resetsAt,
+		windows: pending?.windows,
+		rawReason: pending?.rawReason,
+	});
+
+	return markSeatUsedUp(ctx, model.id, entries, seat, description);
 };
 
 export default function chains(pi: ExtensionAPI): void {
@@ -3146,8 +3429,19 @@ export default function chains(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
 	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
+	// A new turn drops every refusal this session still holds: one held at a turn's start
+	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
+	// and a later failure must be described by its own request alone.
+	pi.on("turn_start", (_event, ctx) => {
+		const sessionKey = sessionIdOf(ctx) ?? "";
+
+		for (const key of pendingRefusals.keys()) {
+			if (key.startsWith(`${sessionKey}\u0000`)) {pendingRefusals.delete(key);}
+		}
+	});
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("provider_stream_event", (event, ctx) => onProviderStreamEvent(event, ctx, live));
 	pi.on("before_provider_request", (event, ctx) => onBeforeProviderRequest(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, pi, live, pendingMoves, resumes));
 	// The person typing a command pi never shows as input cancels a pending resume timer
@@ -3165,6 +3459,11 @@ export default function chains(pi: ExtensionAPI): void {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+
+		for (const key of pendingRefusals.keys()) {
+			if (key.startsWith(`${sessionKey}\u0000`)) {pendingRefusals.delete(key);}
+		}
+
 		clearServingSeat(sessionKey);
 		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);

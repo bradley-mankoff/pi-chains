@@ -1,0 +1,22 @@
+{
+	"source": "Shape from OpenAI's published client (openai/codex, codex-rs/codex-api/src/endpoint/responses_websocket.rs, the parse_wrapped_websocket_error_event_maps_to_transport_http test): a wrapped WebSocket error event whose error names type usage_limit_reached, message, plan_type and resets_at (epoch seconds), with the x-codex rate-limit headers beside it. The reset times and the rate-limit-reached-type header here are the test's to set; the field names and nesting are the published ones.",
+	"event": {
+		"type": "error",
+		"status": 429,
+		"error": {
+			"type": "usage_limit_reached",
+			"message": "The usage limit has been reached",
+			"plan_type": "plus",
+			"resets_at": 1790000000
+		},
+		"headers": {
+			"x-codex-primary-used-percent": "100.0",
+			"x-codex-primary-window-minutes": 300,
+			"x-codex-primary-reset-at": 1790003600,
+			"x-codex-secondary-used-percent": "53",
+			"x-codex-secondary-window-minutes": 10080,
+			"x-codex-secondary-reset-at": 1790604800,
+			"x-codex-rate-limit-reached-type": "rate_limit_reached"
+		}
+	}
+}

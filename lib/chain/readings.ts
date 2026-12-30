@@ -6,7 +6,9 @@
  * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
  * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
- * window is the one whose length is 300 minutes, never the one in a named position. OpenCode Go
+ * window is the one whose length is 300 minutes, never the one in a named position. A Codex
+ * refusal event carries those same headers beside its error instead of in a response;
+ * codexWindowsOf reads either set, so a refusal's full windows are read the same way. OpenCode Go
  * reports no usage in its response headers, and the opencode.allowance field each of its responses
  * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
  * rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
@@ -185,12 +187,11 @@ const headerNumber = (headers: Record<string, string>, name: string): number | u
 };
 
 /**
- * When a window resets, from the value a provider sends for it — a header, for Claude and
- * Codex, or a usage meter, for OpenCode Go: epoch seconds (or epoch milliseconds, or a date
- * string), else one window from the reading (`windowMs`, the five-hour window by default, a
- * week for a weekly reading).
+ * The reset time a value names, where it names a readable one: epoch seconds (or epoch
+ * milliseconds, or a date string). Undefined where it names none, so a caller that must
+ * not invent a reset — a refusal's full windows — can tell the two apart.
  */
-const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => {
+const resetNamedOf = (value: unknown): number | undefined => {
 	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 
 	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
@@ -201,11 +202,50 @@ const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): 
 		if (Number.isFinite(parsed)) {return parsed;}
 	}
 
-	return now + windowMs;
+	return undefined;
 };
+
+/**
+ * When a window resets, from the value a provider sends for it — a header, for Claude and
+ * Codex, or a usage meter, for OpenCode Go: the time it names, else one window from the
+ * reading (`windowMs`, the five-hour window by default, a week for a weekly reading).
+ */
+const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => resetNamedOf(value) ?? now + windowMs;
 
 /** A Claude unified utilization as a percent spent: a fraction, or already a percent past 1. */
 const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : utilization * 100);
+
+/** One Codex window a header set reports, whichever slot carries it: how much of it is spent, in percent, when it resets where it names a reset time, and its length in minutes where it names one. */
+export type CodexWindow = { percent: number; resetsAt: number | undefined; windowMinutes: number | undefined };
+
+/**
+ * The Codex windows a header set reports, in its primary and secondary slots, each read on
+ * its own: the percent spent, the length and the reset the headers name. A window with no
+ * readable percent is absent, as in an answer's readings. This is the one reading of
+ * Codex's windows: an answer's headers over HTTP and a refusal event's headers (which the
+ * event carries beside its error, in place of response headers) both turn into these
+ * windows here, and a window is known by its length, never by its slot. A window naming no
+ * readable reset carries no reset time: an answer's reading then puts the reset one window
+ * out, as it always has, but a refusal's full windows are read only where the refusal
+ * really names a reset, never at an invented one.
+ */
+export const codexWindowsOf = (rawHeaders: Record<string, string>): Array<CodexWindow> => {
+	const headers: Record<string, string> = {};
+
+	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
+
+	const windows: Array<CodexWindow> = [];
+
+	for (const slot of ["primary", "secondary"]) {
+		const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
+
+		if (percent === undefined) {continue;}
+
+		windows.push({ percent, resetsAt: resetNamedOf(headers[`x-codex-${slot}-reset-at`]), windowMinutes: headerNumber(headers, `x-codex-${slot}-window-minutes`) });
+	}
+
+	return windows;
+};
 
 /**
  * Both window readings in one provider answer, each read on its own so either can be absent
@@ -250,17 +290,13 @@ const readingsFromAnswerHeaders = (
 		let fiveHour: FiveHourReading | undefined;
 		let weekly: WeeklyReading | undefined;
 
-		for (const slot of ["primary", "secondary"]) {
-			const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
+		// An answer's reading carries a reset time even where the headers name none: one
+		// window out, as it always has. A refusal's windows take no such default (see
+		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
+		for (const window of codexWindowsOf(headers)) {
+			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
 
-			if (percent === undefined) {continue;}
-
-			const windowMinutes = headerNumber(headers, `x-codex-${slot}-window-minutes`);
-			const resetValue = headers[`x-codex-${slot}-reset-at`];
-
-			if (windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent, resetsAt: resetOf(resetValue, now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
-
-			if (windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent, resetsAt: resetOf(resetValue, now, WEEK_MS) };}
+			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS };}
 		}
 
 		return { fiveHour, weekly };

@@ -21,8 +21,11 @@
  * (lib/chain/usage-limits.ts); this part only stores the mark under the key it is given. When a
  * request fails because the account has run out, the extension marks that account used up here,
  * with the reset time the provider's message gives or twenty minutes when it gives none
- * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). An expired mark is
- * ignored.
+ * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). The mark also
+ * carries whether that time was given or guessed ("resetSource") and why the login was
+ * refused ("reason": window, credits or spending_cap), when the refusal described them;
+ * a mark without them reads as a given time, and an older pi-chains ignores them. An
+ * expired mark is ignored.
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
@@ -46,9 +49,18 @@ import { errorMessage, isObject, readJsonObject, writeFileInOneMove } from "../f
 import type { JsonObject } from "../files.mjs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reportOnce } from "./reporting.js";
+import type { ResetSource, UsageLimitReason } from "./usage-limits.js";
 
-/** When an account's usage comes back, and when a session last tried it, in epoch milliseconds. */
-export type Mark = { resetsAt: number; triedAt?: number };
+/**
+ * When an account's usage comes back, and when a session last tried it, in epoch
+ * milliseconds, and whether the reset time was given by the provider or guessed and why
+ * the login was refused, when the mark carries them. A mark written before those fields
+ * existed carries neither and reads as a given time, as it did when it was written.
+ */
+export type Mark = { resetsAt: number; triedAt?: number; resetSource?: ResetSource; reason?: UsageLimitReason };
+
+/** One used-up mark as the shared file stores it, with the times as ISO strings. */
+type StoredMark = { resetsAt: string; triedAt: string; resetSource?: ResetSource; reason?: UsageLimitReason };
 
 export type Marks = Record<string, Mark>;
 
@@ -110,8 +122,13 @@ const readMark = (value: unknown): Mark | undefined => {
 	if (!Number.isFinite(resetsAt)) {return undefined;}
 
 	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
+	const mark: Mark = { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
 
-	return { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
+	if (value.resetSource === "given" || value.resetSource === "guessed") {mark.resetSource = value.resetSource;}
+
+	if (value.reason === "window" || value.reason === "credits" || value.reason === "spending_cap") {mark.reason = value.reason;}
+
+	return mark;
 };
 
 export const marksOf = (file: SharedFile) => {
@@ -207,10 +224,14 @@ const writeSharedFile = (file: SharedFile): void => {
 };
 
 /**
- * Mark one account used up, keeping the other accounts and fields, and dropping expired marks. The
- * request that ran out was a try, so the mark's triedAt is now and the next retry waits RETRY_AFTER.
+ * Mark one account used up until one refusal description's reset time, keeping the other
+ * accounts and fields and dropping expired marks. The request that ran out was a try, so
+ * the mark's triedAt is now and the next retry waits RETRY_AFTER. Whether the time was
+ * given or guessed and why the login was refused ride on the mark when the description
+ * carries them, so another pane words the held-back login the same way; an older
+ * pi-chains ignores those fields.
  */
-export const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionContext["mode"]): void => {
+export const markUsedUp = (account: string, refusal: { resetsAt: number; resetSource?: ResetSource; reason?: UsageLimitReason }, mode?: ExtensionContext["mode"]): void => {
 	const file = readAccountsFile(mode);
 	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
 	const now = Date.now();
@@ -221,7 +242,16 @@ export const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionCo
 		if (mark === undefined || mark.resetsAt <= now) {delete accounts[key];}
 	}
 
-	accounts[account] = { resetsAt: new Date(resetsAt).toISOString(), triedAt: new Date(now).toISOString() };
+	const stored: StoredMark = {
+		resetsAt: new Date(refusal.resetsAt).toISOString(),
+		triedAt: new Date(now).toISOString(),
+	};
+
+	if (refusal.resetSource !== undefined) {stored.resetSource = refusal.resetSource;}
+
+	if (refusal.reason !== undefined) {stored.reason = refusal.reason;}
+
+	accounts[account] = stored;
 	writeSharedFile({ ...file, accounts });
 };
 

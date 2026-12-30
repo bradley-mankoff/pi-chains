@@ -9,8 +9,12 @@
  * resume timer set, a resume fired, an unavailable mark set, an unavailable mark cleared and a Chains
  * file re-read that validated.
  * Each line names the time, the event, the session, the role, the account and model the session
- * left and the account and model it moved to, and the reset time when there is one. Lines older
- * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
+ * left and the account and model it moved to, and the reset time when there is one. A mark_set
+ * line also names why the login was refused (its reason), whether the reset time was given or
+ * guessed (resetSource), and the provider's raw reason name where it gave one (rawReason)
+ * beside its reason; it never carries the whole refusal event, which can hold account
+ * details. Lines older than 30 days are dropped when the log is written. Appending holds a
+ * lock beside the log, so
  * sessions in different pi processes neither lose nor interleave each other's lines. A write
  * that fails is reported once, as a failed accounts write is, and never stops a request.
  */
@@ -20,6 +24,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { acquireFileLock, errorMessage, isObject, writeFileInOneMove } from "../files.mjs";
 import { accountsPath } from "./shared-file.js";
 import { reportOnce } from "./reporting.js";
+import type { ResetSource } from "./usage-limits.js";
 
 /** The service tier Codex fast mode sends a request at: the only tier pi-chains ever sets. */
 export type ServiceTier = "priority";
@@ -54,6 +59,8 @@ type RoutingLine = {
 	to: RoutingSeat | null;
 	reason?: string;
 	resetsAt?: string;
+	resetSource?: ResetSource;
+	rawReason?: string;
 	utilization?: number;
 	serviceTier?: ServiceTier;
 };
@@ -73,6 +80,8 @@ export type RoutingEventDetails = {
 	to: RoutingSeat | null;
 	reason?: string;
 	resetsAt?: number;
+	resetSource?: ResetSource;
+	rawReason?: string;
 	utilization?: number;
 	serviceTier?: ServiceTier;
 };
@@ -168,6 +177,10 @@ export const logRoutingEvent = (details: RoutingEventDetails): void => {
 	if (details.reason !== undefined) {line.reason = details.reason;}
 
 	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
+
+	if (details.resetSource !== undefined) {line.resetSource = details.resetSource;}
+
+	if (details.rawReason !== undefined) {line.rawReason = details.rawReason;}
 
 	if (details.utilization !== undefined) {line.utilization = details.utilization;}
 
