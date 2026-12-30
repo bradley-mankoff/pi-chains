@@ -89,9 +89,9 @@
  * whose API no pi folder's files name is accepted back unchanged, as get
  * showed it.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import {
 	ACCOUNTS_KEY,
 	THINKING_LEVELS,
@@ -99,13 +99,12 @@ import {
 	canonicalStoredChain,
 	defaultMoveAtPercent,
 	effectiveChainsFile,
-	isObject,
 	isPercent,
 	parseStoredChains,
 	projectChainsPath,
-	readJsonObject,
 	setOwn,
 } from "../lib/chains-rules.mjs";
+import { isObject, readJsonObject, writeFileInOneMove } from "../lib/files.mjs";
 
 const SCHEMA = "bar-config/1";
 const SOURCE = "pi-chains";
@@ -974,14 +973,8 @@ const applySet = (file, discovery, values, scope) => {
  */
 const writeChainsFile = (path, file) => {
 	const target = existsSync(path) ? realpathSync(path) : path;
-	const dir = dirname(target);
 
-	mkdirSync(dir, { recursive: true });
-
-	const temp = join(dir, `.${basename(target)}.${process.pid}.tmp`);
-
-	writeFileSync(temp, `${JSON.stringify(file, null, 2)}\n`);
-	renameSync(temp, target);
+	writeFileInOneMove(target, `${JSON.stringify(file, null, 2)}\n`);
 };
 
 const main = () => {

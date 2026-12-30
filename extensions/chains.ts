@@ -63,19 +63,25 @@
  * mistake is visible without stopping the session. When no entry of the role names a model the
  * folder has, the request fails with that message.
  *
- * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
- * its limit. The exceptions are OpenCode Go and Token Harbor logins, which each have two limits:
- * OpenCode Go's paid Go limit and the free-model limit, whose models' ids end in "-free", and
- * Token Harbor's Pass allowance and the free allowance for models whose ids end in ":free".
- * A free model's used-up mark and retry are kept under "<account>:free", and the paid meter's
- * planned marks never reach it, so a paid-limit mark leaves the free models available and a
- * free-limit mark leaves the paid ones. When a request fails because the account has run out,
- * this extension marks that account used up in
- * ${XDG_STATE_HOME:-~/.local/state}/pi-chains/accounts.json, shared by every pi session on the
- * Mac, with the reset time the provider's message gives or twenty minutes when it gives none
- * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark).
- * It then continues the session from agent_before_settle, so the next request goes to the next
- * seat or the next entry of the Chain. An expired mark is ignored.
+ * When a request fails because the account has run out, this extension continues the session
+ * from agent_before_settle, so the next request goes to the next
+ * seat or the next entry of the Chain. When Codex refuses, pi hands this extension the raw
+ * provider stream event before it reduces the refusal to one sentence, and over HTTP the
+ * response headers carry the same windows and reason: the refusal is described once
+ * (lib/chain/usage-limits.ts) from the most exact source it offers — its own reset time,
+ * else the reset of a window it reports as full, else a time in the error text — and only
+ * a refusal naming no time takes the twenty-minute guess, which every line about that
+ * login then calls a guess. The refusal event's own login and model, never the last routed
+ * seat, say which login it belongs to and which session's settle may use it. Once that
+ * time has passed the login is tried again, even when the same refusal or a later reading
+ * also left a planned mark whose window resets later: while the used-up mark still stands
+ * in the file, the planned mark does not hold the login back, and the answer that clears
+ * the used-up mark lets the planned move apply as before (pi-chains-okq.28.5). On pi's
+ * normal Codex connection no HTTP response is reported at all: beside a successful
+ * answer, a codex.rate_limits stream event carries the same windows, and they are read
+ * through recordProviderResponse exactly as an HTTP answer's headers are
+ * (lib/chain/readings.ts), so the footer shows a Codex login's usage and a nearly spent
+ * five-hour window moves the next message early, with no usage-bar file.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time. When a run ends that way — the route threw that used-up error and the turn then
  * settled without the person aborting it — that error message stays on the session's branch
@@ -119,138 +125,6 @@
  * cancelled it. The timer is cleared on session_shutdown, so a print-mode run that
  * stopped for usage still exits at once.
  *
- * A mark also records when the account was last tried. A used-up account whose mark is at least
- * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
- * its triedAt to now before the request goes out, so other sessions skip it for RETRY_AFTER. A
- * request that answers removes the mark. One that runs out again marks the account afresh. So a
- * plan upgrade or an early reset is noticed within RETRY_AFTER, with no step from the person.
- *
- * An account can also carry a planned mark, which means its 5-hour window is nearly spent rather
- * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
- * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
- * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
- * window is the one whose length is 300 minutes, never the one in a named position. OpenCode Go
- * reports no usage in its response headers, and the opencode.allowance field each of its responses
- * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
- * rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
- * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
- * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
- * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
- * key, and its rolling and weekly meters are read (the monthly one never is): the rolling
- * reading writes the planned mark below, and the weekly one is read only so the footer status
- * can show whichever window is more used. The fetch never blocks the answer: pi awaits this
- * event before the answer streams. The fetch runs beside it with a 5-second timeout, at most
- * once a minute per account. The rolling reading writes the planned mark whenever it arrives,
- * taking effect on the session's next request. A slow or hung service delays nothing, and Escape is
- * never held up by it. Everything the reading needs is captured from the handler's ctx while it
- * is live, session shutdown aborts the fetch, and the chain that applies it cannot throw. A
- * reading that arrives after its session was disposed never crashes the process. The fetch is still the one extra request this reading costs. The
- * service is the only source that gives the rolling percent. An account is an OpenCode Go account by
- * its models' base URL, which starts with https://opencode.ai/inference/go/ (the models on this
- * Mac use /openai/v1, /anthropic, /google/v1beta and /systemone/v1 under it), never by its name
- * or its API, since its models speak several APIs. Such an account is read only through the usage
- * service, never through the Claude or Codex header path. An answer with no reading — no key, a
- * failed fetch, no rolling or weekly meter — changes nothing
- * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
- * exception is the footer status below, which says the account's usage is unknown.
- *
- * A Token Harbor login is known the same way, by its models' base URL starting with
- * https://tokenharbor.ai/, never by its name. Token Harbor does not document the wording of
- * its refusal when a Pass's allowance is spent, so when a request on one of its logins fails
- * this extension reads Token Harbor's free allowance check (GET
- * https://tokenharbor.ai/api/cli/free-tier with the login's key): plan_exhausted says the Pass
- * allowance is spent, exhausted the separate free allowance for models whose id ends in
- * ":free", and reset_at when both come back. If the allowance the failed model draws on is
- * spent, that allowance alone is marked used up until reset_at and the Chain falls to its next
- * seat or entry as for any usage limit; otherwise, or when the check cannot be read, a refusal
- * in the observed does-not-exist or lack-access wording marks that login and model unavailable
- * (below), and any other failure stays an ordinary one. The check is made only after a failed
- * request, never for the footer or on a timer: the footer reads Token Harbor's weekly use from
- * usage-bar's file, as it does for every login usage-bar covers. A refusal whose code
- * model_not_in_plan marks
- * nothing, because the Pass is fine: the Chain falls to its next seat or entry, one plain line
- * says the model is not included in the person's Token Harbor plan (once per model per
- * process), and that model on that login is skipped for the rest of the process, until the
- * Chains file changes or pi restarts. Token Harbor's two 402 refusals are told apart by their
- * code, never by their shared status.
- *
- * The pane publishes one footer status under the key chains-usage, describing whatever model
- * the pane is using at that moment: the account's name, how much of one of its windows is spent
- * in percent and when that window resets ("claude-bridge 5h 42% · resets 19:30"), colored
- * green, orange or red by how full the window shown is, or "<account> 5h usage unknown" in
- * gray when the account is known but no reading for it is still ahead of its reset time. The
- * window shown is the one more used at that moment — the weekly one (named "wk") when its
- * percent used is higher than the five-hour one's (named "5h"), otherwise the five-hour one,
- * so a tie and an unknown weekly reading each keep the five-hour text. A reset more than a day
- * away also names its weekday ("resets Thu 19:30"); one within a day shows only the time. The
- * choice is made again each time the text is published, so the shown window changes as the
- * readings change. Weekly readings come from the same sources as five-hour ones: usage-bar's
- * file (its weekly item) while the file is current, otherwise the 7-day headers of a Claude
- * answer, the 10,080-minute window of a Codex answer, or OpenCode Go's weekly meter. Planned
- * moves keep following the five-hour window alone; a weekly reading never writes a planned
- * mark. The account follows the model in use. On a Chain role the two footer texts change
- * together at the moment the router sends a request to a seat: where the router chooses the
- * seat, before the request goes out, it records the session's serving seat — role, login,
- * model and thinking level, keyed by session id so sessions sharing a process never show each
- * other's seat. That one record is written on every routed request for the Chain role the
- * session is on, in every mode (terminal, print, JSON and RPC), though only a terminal session
- * publishes the texts. A direct request an extension makes for a role the session is not on —
- * the pane is on another role or on a hand-picked model — leaves the record and both texts
- * untouched. Both texts are then published from the record, on a first request, a fall to
- * another seat in the middle of a turn and a climb back up the Chain alike, whether or not the
- * login's provider reports its response, which the Muse Code and Antigravity bridges never do.
- * Between requests both texts keep naming the last seat used, and when every seat of a Chain
- * fails both keep naming the last one tried, until another model or role is selected.
- * Selecting one clears the record, and on a Chain role a predicted seat then takes its place
- * in the same record: the seat the next request would go to, by the same choice the router
- * makes for a new message from the person, skipping used-up and planned accounts, stored as
- * predicted so the record tells it from a seat a request was really sent to, and never taking
- * a session's turn on a group of logins. The router's choice replaces the prediction as soon
- * as a request goes out. A usage reading is credited to the login whose answer carried it, and a
- * late reading for an earlier login never changes the login shown; a login with no reading
- * shows usage unknown, as below. Before the first routed request the account is the one the
- * Chain would send that request to, by that same choice; the predicted seat is set at session
- * start and on a model switch, before any request goes out, and both texts are published from
- * it — the model text's form below decides when its arrow shows. For a model picked by hand the
- * account is the model's provider, when pi-chains can map the model to an account: a Claude or
- * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
- * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
- * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such a
- * hand-picked model records its reading exactly as a routed answer does — Claude or Codex
- * headers, or the OpenCode Go usage check — into the same per-account readings, so it shows its
- * percent after it answers and its five-hour reading feeds the planned marks below. A model
- * pi-chains cannot map to an account, no model, and a Chain with no account that may take the
- * next request clear the status rather than leave a stale account showing. The planned move
- * reads the account's five-hour reading,
- * recorded before either it or the status uses it, so they never disagree on that window.
- * Publishing the status adds no provider request of its own. The numbers are the ones an
- * answer already carried (OpenCode Go's are the usage check this extension already makes).
- * When the reset time of the window a status shows passes, that window turns unknown until a
- * new reading arrives, and the text falls back to the other window's reading when it has one,
- * else to unknown. Only a TUI session publishes — a
- * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
- * because chains draws no footer itself. Pi shows the status on its own third footer line,
- * and a footer add-on can place the chains-usage key wherever it likes.
- *
- * Beside it, the pane publishes a second footer status under the key chains-model: the whole
- * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role alone
- * when the conversation holds no successful answer yet and when no seat may take a request,
- * "(chain) pm → claude-opus-5-5 • high" once a request has gone to that seat (the arrow names
- * the serving seat's model and thinking level, published from the same record as the usage text
- * at the moment the router sends the request, so a fallback or a climb replaces it then, in the
- * middle of a turn as much as at its end, and the last seat tried stays named when every seat
- * fails). Before any request, the arrow instead names the predicted next seat — its model and
- * thinking level — when the conversation already holds a successful answer, whichever role or
- * hand-picked model gave it, including on a role that has not itself answered yet; with no such
- * answer the role stands alone until the first request goes out, while the usage text beside it
- * already names the predicted seat's login. "(provider) model • <level>" is the form for a model
- * picked by hand, with "• thinking off" for a reasoning model at the off level. It updates at
- * session start, on a model switch and a thinking-level change, when the router sends a request
- * to a seat, before each run and at each turn's end — publishing from the serving seat record,
- * predicted or routed, rather than from the latest successful answer. With no
- * model it clears the status, and only a TUI session publishes it, as the usage status does.
- * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
- *
  * Beside the footer texts, pi-chains announces the serving seat on pi's event bus, on the
  * channel pi-chains:serving, at the moment the router sends a request to a seat and before
  * the answer arrives, so another extension can know which login is serving a session while
@@ -278,17 +152,17 @@
  * it is its provider's default: 95 percent for an account whose models use a Claude API —
  * anthropic-messages, or claude-bridge through pi-claude-bridge — the $100/month plan, 90 for one
  * whose models use the Codex API, the $20 to $25/month and business plans, and 95 for OpenCode Go,
- * the $10/month plan. A reading at or above that threshold writes a
- * planned mark for that account into the same shared file,
- * under "planned", with the reset time the reading gives. A later reading below the threshold, or
- * the reset time passing, clears it. The router treats an account with a planned mark as unable to
+ * the $10/month plan.
+ *
+ * The router treats an account with a planned mark as unable to
  * take a request while any other seat or entry of the Chain can — falling, the climb back and
  * staying on a new message from the person all skip it — but a request inside the running turn
  * (a continuation after a tool result, a retry, or a direct request) stays on the seat that
  * answered last even when that account carries a planned mark. The turn finishes on the account
  * that answered last. An account with nowhere else to go keeps working. A planned mark gets no
- * retry probe, and a used-up mark on the same account takes precedence over it. Weekly and
- * monthly windows are never read here, and accounts on other APIs keep today's behaviour.
+ * retry probe, and a used-up mark on the same account takes precedence over it while it
+ * stands in the file — a live mark for its retry probe, and a mark whose time has passed
+ * until a request answers on that account and clears it.
  *
  * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), pi-chains
  * asks pi-cached-compaction alone whether the conversation is compacted before the move, while
@@ -317,55 +191,51 @@
  * conversation was compacted as the add-on answered, and writes one planned-move line to the shared
  * routing log.
  *
- * Every routing decision is also written to one routing log shared by every pi session on the
- * Mac, beside the accounts file: ${XDG_STATE_HOME:-~/.local/state}/pi-chains/routing.jsonl. One
- * JSON line a routing event: a fall after an account ran out, a fall after any other error, a climb
- * back on any request but a pi retry (the line names the request's reason), a mark set, a mark
- * cleared, a planned mark set, a planned mark cleared, a planned move, a retry probe claimed, a
- * resume timer set, a resume fired, an unavailable mark set, an unavailable mark cleared and a Chains
- * file re-read that validated.
- * Each line names the time, the event, the session, the role, the account and model the session
- * left and the account and model it moved to, and the reset time when there is one. Lines older
- * than 30 days are dropped when the log is written. Appending holds a lock beside the log, so
- * sessions in different pi processes neither lose nor interleave each other's lines. A write
- * that fails is reported once, as a failed accounts write is, and never stops a request.
+ * A conversation summary that gets through proves its login works, as an ordinary answer does,
+ * so it clears the used-up and unavailable marks of the login and model that served it, each
+ * clearing writing its usual routing line, and the person's next message goes through on that
+ * login. For a summary pi makes itself — a compaction or a branch summary — that is the seat the
+ * Chain chose for the summary request, remembered for this session when the router routes that
+ * direct request, or the hand-picked model selected when pi announced the summary when no Chain
+ * was involved, which pi sends its summary to itself. For one an extension makes, the request
+ * goes outside the router to the physical model that answered last in the conversation being
+ * summarized, as pi-cached-compaction sends its summary there, so that seat is remembered for
+ * this session when pi announces the compaction or the tree navigation. Which maker a summary
+ * had decides which of those seats is cleared, so a login that served nothing is never cleared
+ * in its place. Which selection counts for a compaction and for a branch summary is stated
+ * once, at SummaryCandidates below. A summary that fails or is cancelled
+ * clears nothing, and a tree navigation with no summary entry clears nothing. The remembered seat is
+ * keyed by session, so sessions sharing one process never clear each other's logins, and the
+ * clearing works from the remembered login and model themselves, so switching model before or
+ * during a summary —
+ * to a hand-picked model, or to a role that does not list the seat that served it — never
+ * leaves that login marked.
  *
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present, is
- * no ordinary failure: this extension marks that one login and model unavailable in the same
- * shared accounts file, in its own "unavailable" map beside the used-up marks and with the time
- * the seat was last tried, writes the provider's original refusal text only as the reason on its
- * routing-log line beside the mark, and continues the session on the next seat or entry without the
- * five-minute cooldown for that seat. If that mark cannot be written, the failure is reported
- * once and the refusal falls as an ordinary failure instead, with the cooldown, so the
- * continuation cannot reselect the refused seat. Every session on this Mac then skips that seat when
- * choosing where a request goes — at the first routing of a request, in the fall after an error, on a
- * planned move, on a climb back and in the footer's next-account preview — while the same login's
- * other models and the same model's other seats stay usable. Fifteen minutes after the seat was last
- * tried it comes back through the same retry shape a used-up account uses: the first request that
- * reaches it writes its try time to the shared file before the request goes out, claiming the probe,
- * so every other session keeps skipping the seat while the claim stands; a successful probe removes
- * the mark (an unavailable_mark_cleared line) and later sessions use the seat again, and a failed
- * probe leaves the seat marked with the claimed try time, due again fifteen minutes after that try.
+ * no ordinary failure: this extension marks that one login and model unavailable in the shared
+ * marks file (lib/chain/shared-file.ts), writes the provider's original refusal text only as the
+ * reason on its routing-log line beside the mark, and continues the session on the next seat or
+ * entry without the five-minute cooldown for that seat. If that mark cannot be written, the
+ * failure is reported once and the refusal falls as an ordinary failure instead, with the
+ * cooldown, so the continuation cannot reselect the refused seat. Every session on this Mac then
+ * skips that seat when choosing where a request goes — at the first routing of a request, in the
+ * fall after an error, on a planned move, on a climb back and in the footer's next-account
+ * preview — while the same login's other models and the same model's other seats stay usable.
  * A planned move never lands on a marked seat and neither does the footer's preview name one, claim
  * or no claim: neither is the request that claims the probe, and a request carrying a planned move
  * does not claim one on the way to its destination. A role whose every seat is marked unavailable
  * stops with the same used-up stop the router throws when every entry is used up, naming each
  * marked seat, and an unavailable mark sets no resume timer of its own: the next request after
  * the probe interval may claim a probe, while a used-up mark in the same role keeps its
- * reset-time resume. Restarting pi does not clear a mark, and editing
- * the Chains file does not clear one either. The first time in a pi process that seat choice skips a
- * marked seat, claims its retry probe, or a refusal first marks the seat, one plain warning line
+ * reset-time resume. The first time in a pi process that seat choice skips a marked
+ * seat, claims its retry probe, or a refusal first marks the seat, one plain warning line
  * names the role, the unavailable login and model, that its provider refused it as
  * does-not-exist or lack-access, and the next seat or model taking over (or that every seat in the
  * role is unavailable, when none can take the request); the announced set lives only in that
  * process, so a repeat in the session adds no further warning line for that seat, even after a
  * successful probe clears the mark and a later refusal marks the seat again, and a fresh session
- * shows the line again. The warning
- * wording is not one pi's retry rules retry. A refusal naming a different model,
- * any other wording and every ordinary failure mark no seat unavailable. On a Token Harbor seat
- * its model-not-in-plan code keeps precedence over this classification, and its spent-allowance
- * check keeps its own, so such a refusal gains no unavailable mark.
+ * shows the line again. The warning wording is not one pi's retry rules retry.
  *
  * A request that fails for any other reason, such as a reset connection, an overloaded server or
  * a rate-limit warning, marks no account, because the account may still have usage. Instead this
@@ -432,43 +302,90 @@
  * sent at the priority tier names "serviceTier": "priority" on its routing line.
  *
  * An entry's model is "provider/model", the provider first, so a model id may itself contain
- * slashes. An entry with "seats" names the model alone, because every seat serves it. The
- * accounts file is a JSON object whose "accounts" holds each used-up provider, when it resets
- * and when it was last tried, { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } },
- * whose "planned" holds each account past its 5-hour threshold, when that window resets and the
- * reading that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } },
- * whose "unavailable" holds each login and model its provider refused as does-not-exist or
- * lack-access, with when the seat was last tried,
- * { "unavailable": { "test/alpha": { "triedAt": "..." } } }, and whose "seatTurns" counts the
- * sessions that have started on a seat. A mark with no triedAt was written before triedAt
- * existed, and counts as tried long ago.
+ * slashes. An entry with "seats" names the model alone, because every seat serves it.
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	ACCOUNTS_KEY,
-	ANTHROPIC_API,
-	CLAUDE_APIS,
-	CLAUDE_BRIDGE_API,
 	CODEX_API,
-	MUSE_CODE_API,
-	OPENCODE_GO_BASE_URL_PREFIX,
 	TIER_APIS,
-	defaultMoveAtPercent,
-	errorMessage,
-	isObject,
 	isPercent,
 	isPathSegment,
 	mergeProjectChains,
 	ownerRepoOfOrigin,
 	parseStoredChains,
 	projectChainsPath,
-	readJsonObject,
 } from "../lib/chains-rules.mjs";
-import type { ChainEntry, JsonObject, ParsedStoredChains, THINKING_LEVELS } from "../lib/chains-rules.mjs";
+import { errorMessage, isObject, readJsonObject, writeFileInOneMove } from "../lib/files.mjs";
+import type { ChainEntry, ParsedStoredChains, ThinkingLevel } from "../lib/chains-rules.mjs";
+import type { JsonObject } from "../lib/files.mjs";
+import {
+	accountsPath,
+	claimRetry,
+	claimUnavailableRetry,
+	clearExpiredPlannedMarks,
+	clearMark,
+	clearUnavailableMark,
+	isAvailable,
+	isDue,
+	isPlanned,
+	isTriedLongAgo,
+	isUsedUp,
+	markUnavailable,
+	markUsedUp,
+	marksOf,
+	peekSeatTurn,
+	plannedMarksOf,
+	readAccountsFile,
+	readTurn,
+	takeTurn,
+	unavailableMarksOf,
+} from "../lib/chain/shared-file.js";
+import type { CapturedContext, Claim, Mark, Marks, PlannedMarks, UnavailableMarks } from "../lib/chain/shared-file.js";
+import {
+	TOKEN_HARBOR_BASE_URL_PREFIX,
+	TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE,
+	codexRefusalOf,
+	fetchTokenHarborAllowance,
+	isFreeLimitKey,
+	isUnavailableRefusal,
+	isUsageLimit,
+	limitKeyOf,
+	limitLabel,
+	rawReasonOfHeaders,
+	tokenHarborErrorCode,
+	usageLimitDescription,
+	usageLimitReasonOf,
+} from "../lib/chain/usage-limits.js";
+import type { ModelLookup, RefusalWindow, UsageLimitDescription, UsageLimitReason } from "../lib/chain/usage-limits.js";
+import {
+	abortPendingOpenCodeGoUsageFetches,
+	applyUsageBarFile,
+	codexRateLimitsHeadersOf,
+	codexWindowsOf,
+	handPickedAccountOf,
+	recordProviderResponse,
+} from "../lib/chain/readings.js";
+import type { MoveThresholds } from "../lib/chain/readings.js";
+import {
+	MODEL_STATUS_KEY,
+	USAGE_STATUS_KEY,
+	clearServingSeat,
+	clearUsageStatus,
+	modelStatusText,
+	publishUsageStatus,
+	registerUsageStatusPublisher,
+	replaceServingSeat,
+	servingSeatOf,
+} from "../lib/chain/footer.js";
+import type { ServingSeat, UsageStatusPublisher } from "../lib/chain/footer.js";
+import { logRoutingEvent } from "../lib/chain/routing-log.js";
+import type { RoutingEventDetails, RoutingSeat, ServiceTier } from "../lib/chain/routing-log.js";
+import { reportOnce, reportWarning } from "../lib/chain/reporting.js";
 import type {
 	AgentBeforeSettleEvent,
 	AgentBeforeSettleEventResult,
@@ -478,16 +395,18 @@ import type {
 	BeforeProviderRequestEvent,
 	ExtensionAPI,
 	ExtensionContext,
-	ExtensionMode,
 	InputEvent,
 	InputEventResult,
 	ModelSelectEvent,
 	ModelRouteReason,
+	ProviderStreamEvent,
+	SessionBeforeCompactEvent,
+	SessionBeforeTreeEvent,
+	SessionCompactEvent,
 	SessionStartEvent,
+	SessionTreeEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-
-type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 /**
  * One entry of a Chain (GLOSSARY.md): one model at one thinking level, reached through one or
@@ -501,24 +420,6 @@ type Chains = Record<string, Chain>;
 
 /** Where one seat sits in a Chain: the entry, and the seat within it. */
 type SeatRef = { entry: number; seat: number };
-
-/** When an account's usage comes back, and when a session last tried it, in epoch milliseconds. */
-type Mark = { resetsAt: number; triedAt?: number };
-
-type Marks = Record<string, Mark>;
-
-/** An account past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
-type PlannedMark = { resetsAt: number; utilization?: number };
-
-/** When a seat its provider refused was last tried, in epoch milliseconds. An unavailable mark carries no reset time, because the provider names none. */
-type UnavailableMark = { triedAt?: number };
-
-type UnavailableMarks = Record<string, UnavailableMark>;
-
-type PlannedMarks = Record<string, PlannedMark>;
-
-/** The shared accounts file: the used-up marks, the planned marks, the unavailable marks and the seat turns, plus any fields a later version keeps. */
-type SharedFile = JsonObject;
 
 /**
  * One read of the Chains file: the Chains by role, each account's move threshold from "accounts",
@@ -595,161 +496,14 @@ type LiveChains = {
 	missingModelWarnings: Set<string>;
 };
 
-/** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
-type MoveThresholds = Record<string, number>;
-
-/** The wall clock a time zone shows at an instant, in pieces. */
-type ZoneParts = { year: number; month: number; day: number; hour: number; minute: number; second: number };
-
-/** A retry a session claimed: its account, and the triedAt it wrote to the shared file. seatKey is set when the claim also covers a marked seat's probe, naming that seat by login and model. */
-type Claim = { account: string; triedAt: number; seatKey?: string };
-
 /** What a session keeps on its branch between requests: its turn at the seats, and the retry or probe it claimed. */
 type RouterState = { turn?: number; claim?: Claim };
-
-/** The service tier Codex fast mode sends a request at: the only tier pi-chains ever sets. */
-type ServiceTier = "priority";
 
 /** The request the router last sent: its role, account, model, the API and base URL its models use, and the tier it goes out at, if any. */
 type RoutedRequest = { role: string; account: string; model: string; api: string; provider: string; baseUrl: string; serviceTier: ServiceTier | undefined };
 
 /** The request the router last sent, kept where the response handler can attribute a reading to it. */
 type LastRoutedHolder = { current: RoutedRequest | undefined };
-
-/**
- * The seat a session's footer texts name: its role, the login (the seat's provider name as the
- * Chains file writes it), the model (its id, with no provider) and the Chain entry's thinking
- * level. The router records it when it chooses the seat, before the request goes out, and both
- * footer texts are published from it from then on, so they name the same seat whether or not the
- * login's provider reports its response. Before any request, the seat the next request would go
- * to is predicted at session start and on a switch to the role and stored in this same value,
- * with `predicted` set so the record tells a prediction from a seat a request was really sent
- * to; the router's choice replaces it as soon as a request goes out. One value per session,
- * keyed by session id, so sessions sharing a process never show each other's seat.
- */
-type ServingSeat = { role: string; login: string; model: string; thinking: ThinkingLevel; predicted: boolean };
-
-/** Each session's serving seat, by session id: written where the router chooses a seat for the role the session is on and where the next seat is predicted for that role, and cleared when another model or role is selected. */
-const servingSeats = new Map<string, ServingSeat>();
-
-/** The session's serving seat, when `model` is the Chain role it was recorded for. */
-const servingSeatOf = (sessionKey: string, model: { provider: string; id: string }): ServingSeat | undefined => {
-	const serving = servingSeats.get(sessionKey);
-
-	return serving && model.provider === "chain" && model.id === serving.role ? serving : undefined;
-};
-
-/**
- * One usage window's reading: how much of the window is spent, in percent, and when it resets.
- * `color` is the ANSI color the footer draws it in when the reading names one, as usage-bar's
- * file does; undefined draws the band the percent falls in.
- */
-type WindowReading = { percent: number; resetsAt: number; color?: string };
-
-/**
- * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
- * against. Planned moves keep following the five-hour window alone.
- */
-type FiveHourReading = WindowReading & { threshold: number };
-
-/**
- * One weekly (7-day) reading: a window reading with no move threshold. It never writes a
- * planned mark and is read only so the footer status can show whichever window is more used.
- */
-type WeeklyReading = WindowReading;
-
-/** Both windows one provider answer (or usage check) reports, each read on its own so either can be absent without losing the other. */
-type AnswerReadings = { fiveHour: FiveHourReading | undefined; weekly: WeeklyReading | undefined };
-
-/**
- * The footer status key this extension publishes its usage under: pi shows it on its
- * own third footer line, and a footer add-on that places status keys (such as pi-footer)
- * finds it by this key alone. The text is plain text with its own ANSI color.
- */
-const USAGE_STATUS_KEY = "chains-usage";
-
-/**
- * The footer status key this extension publishes its model display under: the whole display
- * pi's own footer shows today, such as "(chain) pm → claude-opus-5-5 • high". A footer add-on
- * that replaces pi's footer finds it by this key alone and places it where pi's footer did.
- * The text is plain text in gray, the way pi's footer dims the display it replaces.
- */
-const MODEL_STATUS_KEY = "chains-model";
-
-/** ANSI escapes for the status text: a fg color by band, gray for unknown, and the reset that ends either. Orange has no standard ANSI code, so it takes the 256-color palette's. */
-const ANSI_RESET = "\u001b[0m";
-const ANSI_GREEN = "\u001b[32m";
-const ANSI_ORANGE = "\u001b[38;5;208m";
-const ANSI_RED = "\u001b[31m";
-const ANSI_GRAY = "\u001b[90m";
-
-/** One seat a routing line names: the account a session reached a model through, and the model. */
-type RoutingSeat = { account: string; model: string };
-
-/** The kind of routing event one log line records: a fall, a climb back, a mark set or cleared, a planned mark set or cleared, a retry probe, a resume timer set or fired, or a Chains file re-read that validated — its reason naming any roles the re-read added or removed when it re-registered them. */
-type RoutingEventKind =
-	| "climb_back"
-	| "fall_after_error"
-	| "fall_after_usage_limit"
-	| "mark_cleared"
-	| "mark_set"
-	| "planned_mark_cleared"
-	| "planned_mark_set"
-	| "planned_move"
-	| "retry_probe"
-	| "resume_fired"
-	| "resume_timer_set"
-	| "chains_reloaded"
-	| "unavailable_mark_cleared"
-	| "unavailable_mark_set";
-
-/** One routing log line: one routing event, with the session, role and seats it moved between. */
-type RoutingLine = {
-	time: string;
-	event: RoutingEventKind;
-	session: string | null;
-	role: string;
-	from: RoutingSeat | null;
-	to: RoutingSeat | null;
-	reason?: string;
-	resetsAt?: string;
-	utilization?: number;
-	serviceTier?: ServiceTier;
-};
-
-/**
- * What one routing event's caller knows: the event's kind and the seats it moved between. It
- * carries the mode and session id read from the caller's ctx, never the ctx itself, so a
- * routing line written after that ctx went stale (a usage reading applied when it arrives,
- * after the session was disposed) still names its session and never throws.
- */
-type RoutingEventDetails = {
-	event: RoutingEventKind;
-	role: string;
-	mode: ExtensionMode | undefined;
-	session: string | null;
-	from: RoutingSeat | null;
-	to: RoutingSeat | null;
-	reason?: string;
-	resetsAt?: number;
-	utilization?: number;
-	serviceTier?: ServiceTier;
-};
-
-/**
- * The mode and session id read from a handler's ctx while it is still live, held as plain values
- * because the ctx may be stale by the time they are used: a usage reading applied when its fetch
- * arrives, after the session was disposed, when any use of that ctx throws. These never throw,
- * so a late reading may still write its planned mark — it belongs to the account, not the session.
- */
-type CapturedContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
-
-/**
- * How far ahead an account is marked when its usage-limit message names no reset time. Twenty minutes:
- * Bead pi-chains-c9r saw a Codex seat marked for the one-hour default answer again 20 minutes later,
- * so an hour outlived the outage by 40 minutes. The 15-minute retry (RETRY_AFTER) still probes sooner.
- */
-const DEFAULT_RESET = 20 * 60 * 1000;
 
 /**
  * How long a seat that failed with an error other than a usage limit is skipped, in this pi process.
@@ -760,6 +514,151 @@ const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+
+/**
+ * What one request's refusal carried beyond its error text, held from the response or the
+ * stream event that reported it until the settle that marks its login: the reset time the
+ * refusal itself named, the windows it reported, and its raw reason name and reason.
+ * Undefined fields name nothing. The event it came from is never kept.
+ */
+type PendingRefusal = {
+	resetsAt: number | undefined;
+	windows: Array<RefusalWindow>;
+	rawReason: string | undefined;
+	reason: UsageLimitReason | undefined;
+};
+
+/**
+ * One held pending refusal, and whether a stream event has merged into it: a
+ * response's headers open a request's holding unmerged, and the stream event that
+ * follows on the same request merges into it once. Anything later for that seat is a new
+ * request's refusal and replaces it, so a refusal from an earlier request — a
+ * hand-picked one no settle consumed, an aborted one — never describes a later
+ * request's failure.
+ */
+type HeldRefusal = { refusal: PendingRefusal; eventMerged: boolean };
+
+/**
+ * The refusals in flight in this pi process, keyed by session, login and model: the session
+ * a stream event belongs to is the one whose handler received it, and its login and model
+ * are the event's own, never the last routed seat, so two sessions sharing one process
+ * never use each other's refusal. A response starts its seat's holding afresh and the
+ * stream event that follows it merges in; an answered turn drops the seat's holding
+ * (on whatever model answered), a new turn drops the session's, and the settle that marks
+ * the login takes it — so only the failing request's own refusal can describe its mark.
+ */
+const pendingRefusals = new Map<string, HeldRefusal>();
+
+const pendingRefusalKey = (session: string, provider: string, model: string): string => `${session}\u0000${provider}/${model}`;
+
+/** Hold a response's refusal for one seat of one session, replacing whatever an earlier request left held. */
+const storeResponseRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	pendingRefusals.set(pendingRefusalKey(session, provider, model), { refusal, eventMerged: false });
+};
+
+/**
+ * Hold a stream refusal event's refusal for one seat of one session: merged into the
+ * holding its own request's response opened, where the event names what the headers
+ * did not (a reset time, windows, a reason name kept from the headers where the event
+ * carries none of its own); replacing any other holding, which belongs to an earlier
+ * request.
+ */
+const storeStreamRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	const key = pendingRefusalKey(session, provider, model);
+	const held = pendingRefusals.get(key);
+
+	if (held !== undefined && !held.eventMerged) {
+		pendingRefusals.set(key, {
+			refusal: {
+				resetsAt: refusal.resetsAt ?? held.refusal.resetsAt,
+				windows: refusal.windows.length > 0 ? refusal.windows : held.refusal.windows,
+				rawReason: refusal.rawReason ?? held.refusal.rawReason,
+				reason: refusal.reason ?? held.refusal.reason,
+			},
+			eventMerged: true,
+		});
+
+		return;
+	}
+
+	pendingRefusals.set(key, { refusal, eventMerged: true });
+};
+
+/**
+ * One seat a conversation summary in flight may be served by, as plain values (role, login
+ * and model). Which candidate serves a summary depends on who made it, which the successful
+ * summary's event names: for one an extension made, it is the seat that answered last in
+ * the conversation being summarized, where an extension sends its summary outside the
+ * router; for one pi made, it is the seat the Chain chose for the summary's direct request,
+ * or, when no Chain was involved, the hand-picked model selected when pi announced the
+ * summary, which pi sends its summary to itself. The successful summary's handler clears
+ * from the chosen candidate's values themselves, whatever model is selected by then, so
+ * only that session's serving seat is cleared, and a failed or cancelled summary drops all
+ * candidates without clearing anything.
+ */
+type SummarySeat = { role: string; login: string; model: string };
+
+/**
+ * The seats one summary in flight may be served by, by maker: answered last, hand-picked at
+ * announcement, and routed by the Chain. Which maker a summary had is named by its successful
+ * summary's event, and only the matching candidate is cleared, from its own login and model,
+ * whatever is selected by then; a failed or cancelled summary drops all candidates.
+ *
+ * Which selection counts differs, because pi reads its summary model at different times. For
+ * a compaction pi settles the model before it announces the compaction, so the role selected
+ * at the announcement is the one a routed request is matched against (`announcedRole`), and
+ * a hand-picked model selected then is the `selected` candidate. That selection is not always
+ * the branch's last `model_change` entry: pi writes no entry for `--model` on a resumed
+ * session, a tree move can leave the latest entry on the branch left behind, and pi never
+ * repairs a physical-to-physical change. The live selection therefore stands in, unless a
+ * switch during the announcement appended a `model_change` beyond the announcement event's
+ * branch entries — then the selection before the first such switch is used, recorded from
+ * that switch's `model_select` previousModel, with the event's last `model_change` entry as
+ * a fallback when no switch was recorded. For a branch summary pi reads its model only after
+ * the tree handlers have answered, so there the live selection at routing time is the one
+ * matched, `announcedRole` stays unused, and the `selected` candidate is the hand-picked
+ * model selected when pi-chains' handler runs. `announcement` names which pi announcement
+ * is in flight.
+ */
+type SummaryCandidates = {
+	answered?: SummarySeat;
+	selected?: SummarySeat;
+	routed?: SummarySeat;
+	announcement?: "compaction" | "tree";
+	announcedRole?: string;
+};
+
+const summarySeats = new Map<string, SummaryCandidates>();
+
+/**
+ * Per session, what was selected before each switch, keyed by how many `model_change`
+ * entries the session's branch held just after that switch: pi appends the switch's entry
+ * before it emits `model_select`, whose previousModel is the selection before it. A
+ * compaction announcement compares its snapshot's count against the live branch's, so the
+ * first switch during the announcement is the first recording past the snapshot's count.
+ */
+const selectionBeforeSwitch = new Map<string, Map<number, { provider: string; id: string }>>();
+
+/** Drop one seat's held refusal for one session, leaving none behind for the next request. */
+const dropPendingRefusal = (session: string, provider: string, model: string): void => {
+	pendingRefusals.delete(pendingRefusalKey(session, provider, model));
+};
+
+/** Drop every held refusal of one session: at a new turn, and when the session ends. */
+const dropSessionPendingRefusals = (session: string): void => {
+	for (const key of pendingRefusals.keys()) {
+		if (key.startsWith(`${session}\u0000`)) {pendingRefusals.delete(key);}
+	}
+};
+
+/** Take one seat's pending refusal for one session, leaving none behind for the next request. */
+const takePendingRefusal = (session: string, provider: string, model: string): PendingRefusal | undefined => {
+	const held = pendingRefusals.get(pendingRefusalKey(session, provider, model));
+
+	dropPendingRefusal(session, provider, model);
+
+	return held?.refusal;
+};
 
 /**
  * The seats whose model their Token Harbor login's plan does not include, keyed by seatKey
@@ -781,24 +680,8 @@ const notInPlanAnnounced = new Set<string>();
  */
 const unavailableAnnounced = new Set<string>();
 
-/** How long a routing line stays in the log: lines older than this are dropped when the log is written. */
-const ROUTING_LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
-
 /** The longest delay one setTimeout accepts (about 24.8 days): a reset further out re-arms itself when this runs out. */
 const MAX_TIMER_MS = 2_147_483_647;
-
-/** How long a writer waits to take the routing log's lock before appending without it, so its line is not lost. */
-const ROUTING_LOG_LOCK_WAIT_MS = 10_000;
-
-/** How old the routing log's lock must be before a writer takes it as abandoned and removes it. */
-const ROUTING_LOG_LOCK_STALE_MS = 10_000;
-
-/**
- * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
- * early reset is noticed within that time, and a trial that runs out again waits as long before the next.
- * Not a setting: the Human chose the number.
- */
-const RETRY_AFTER = 15 * 60 * 1000;
 
 /** The service tier Codex fast mode sends a request at, on either API that takes one. */
 const PRIORITY_TIER: ServiceTier = "priority";
@@ -806,87 +689,6 @@ const PRIORITY_TIER: ServiceTier = "priority";
 /** The tier an entry goes out at: the priority tier when it asks for fast mode on an API that takes one, and no tier otherwise. */
 const serviceTierOf = (entry: Entry, api: string | undefined): ServiceTier | undefined =>
 	entry.fast === true && api !== undefined && TIER_APIS.has(api) ? PRIORITY_TIER : undefined;
-
-/** How long an OpenCode Go usage fetch may run before it is aborted and its reading dropped: a slow service never delays a session. */
-const OPENCODE_GO_USAGE_TIMEOUT_MS = 5000;
-
-/** How often at most one account's usage service is fetched, in this pi process: answers in a tool loop do not each spend a fetch. */
-const OPENCODE_GO_USAGE_INTERVAL_MS = 60_000;
-
-/** When each account's usage service was last fetched, in this pi process, keyed by account. */
-const openCodeGoUsageFetchedAt = new Map<string, number>();
-
-/**
- * The usage fetches in flight, by the session that started each. Aborted on session shutdown,
- * so a print-mode run whose last answer started a slow fetch exits at once instead of being
- * held open by the fetch's socket (or its stand-in) until the fetch's own timeout, and a
- * reading from a finished session is dropped rather than applied through its stale ctx.
- */
-const pendingOpenCodeGoUsageFetches = new Map<string, Set<AbortController>>();
-
-/** Abort one session's usage fetches still in flight: that session is gone, so its fetches are dropped and hold nothing open. */
-const abortPendingOpenCodeGoUsageFetches = (sessionKey: string): void => {
-	const pending = pendingOpenCodeGoUsageFetches.get(sessionKey);
-
-	pendingOpenCodeGoUsageFetches.delete(sessionKey);
-
-	if (pending === undefined) {return;}
-
-	for (const controller of pending) {controller.abort();}
-};
-
-/**
- * OpenCode Go's usage service: the only source that publishes its rolling 5-hour percent spent
- * and reset time across every session on every Mac, beside the weekly and monthly meters.
- */
-const OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
-
-/** Token Harbor's base URL prefix: a Token Harbor login is known by its models' base URL, never by its name. */
-const TOKEN_HARBOR_BASE_URL_PREFIX = "https://tokenharbor.ai/";
-
-/** Token Harbor's free allowance check: read-only and free, called only after a failed request on one of its logins. */
-const TOKEN_HARBOR_ALLOWANCE_URL = "https://tokenharbor.ai/api/cli/free-tier";
-
-/** How long Token Harbor's allowance check may take before it is dropped: a slow check never holds a turn past this. */
-const TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS = 5000;
-
-/** Token Harbor's refusal code for a model the person's Pass does not include. Its other 402 refusal, a spent Pass, is told apart by its own code, never by the shared status. */
-const TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE = "model_not_in_plan";
-
-/**
- * The code Token Harbor's refusal names in its JSON body, read by pattern so the body's nesting
- * does not matter. Undefined when the body names none. The HTTP status is never read: both of
- * Token Harbor's refusals are 402.
- */
-const tokenHarborErrorCode = (message: string): string | undefined => /"code"\s*:\s*"([^"]+)"/.exec(message)?.[1];
-
-/**
- * Whether a refusal is the observed muse-sdk wording for a model the login cannot use: model
- * '<id>' does not exist or you lack access, case-insensitively. Where the wording carries an id,
- * the id must name this seat's own model; a refusal naming a different model, and every other
- * wording, is not this refusal and stays an ordinary failure. No other provider's wording is
- * classified here.
- */
-const isUnavailableRefusal = (message: string, model: string): boolean => {
-	const match = /model\s+(?:'([^']+)'\s+)?does not exist or you lack access/i.exec(message);
-
-	return match !== null && (match[1] === undefined || match[1].toLowerCase() === model.toLowerCase());
-};
-
-/** The reported length of the 5-hour window, in minutes, by which Codex names it. */
-const FIVE_HOUR_WINDOW_MINUTES = 300;
-
-/** How far ahead a 5-hour reading without a readable reset time puts the reset: one window from the reading. */
-const FIVE_HOUR_MS = FIVE_HOUR_WINDOW_MINUTES * 60 * 1000;
-
-/** The reported length of the 7-day (weekly) window, in minutes, by which Codex names it. */
-const WEEKLY_WINDOW_MINUTES = 10_080;
-
-/** How far ahead a weekly reading without a readable reset time puts the reset: one window from the reading. */
-const WEEK_MS = WEEKLY_WINDOW_MINUTES * 60 * 1000;
-
-/** One day in milliseconds: a reset further than this away names its weekday in the footer status. */
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The channel on pi's event bus a planned move announces itself on, asking pi-cached-compaction whether to compact first. */
 const BEFORE_MODEL_CHANGE_CHANNEL = "cached-compaction:before-model-change";
@@ -931,13 +733,6 @@ const chainsPath = (): string => {
 	return join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "chains.json");
 };
 
-/** The Mac's used-up account marks: one file for every pi session, whatever its agent folder. */
-const accountsPath = (): string =>
-	join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-chains", "accounts.json");
-
-/** The Mac's routing log: one file beside the accounts file, shared by every pi session. */
-const routingLogPath = (): string => join(dirname(accountsPath()), "routing.jsonl");
-
 /** What one git command in a working folder printed, trimmed, or undefined when git is unavailable, the folder is in no repo, or the command failed. */
 const gitText = (cwd: string, args: Array<string>): string | undefined => {
 	try {
@@ -979,32 +774,6 @@ const findProjectChainsPath = (cwd: string): string | undefined => {
 };
 
 /**
- * The final usage-limit messages the providers send (tests/fixtures/usage-limits.json has the
- * recorded ones and where they came from). A rate-limit warning such as Claude's
- * "Claude subscription rate limit reached (five_hour) — resets at 7:30:00 PM" is not here:
- * the bridge sends it before the account is used up, and pi retries it normally.
- */
-const USAGE_LIMIT_MESSAGES: Array<RegExp> = [
-	// Codex's "The usage limit has been reached", and OpenCode Go's "Monthly usage limit reached".
-	/usage limit/i,
-	// claude-bridge's final message.
-	/quota exceeded/i,
-	/spend limit/i,
-	// The Antigravity bridge's final message when the Gemini plan's weekly quota runs out. agy
-	// also sends a bare RESOURCE_EXHAUSTED for problems that are not the person's quota, which
-	// stays an ordinary failure: only this wording names a quota that ran out.
-	/Antigravity quota exhausted/i,
-	// Meta's Muse Code plan, reached through pi-muse-subscription: its 5-hour and weekly
-	// allowances are one account-wide quota. The bridge passes Meta's text on as the request's
-	// error message, with the reset as an ISO time in the text when it names one; a plain
-	// "Rate limit exceeded." and the bridge's "Muse Code is not signed in" stay ordinary failures.
-	/Subscription quota exhausted/i,
-	// The error types in pi-ai's NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN, and the
-	// available-balance text its comment names for OpenCode Go's rolling and weekly limits.
-	/GoUsageLimitError|FreeUsageLimitError|available balance/i,
-];
-
-/**
  * Where a physical model sits in a Chain, if it sits in one: the account that answered names its
  * seat.
  */
@@ -1027,35 +796,6 @@ const accountAt = (entries: Chain, at: SeatRef): string => entries[at.entry].sea
  */
 const hasModel = (registry: ModelLookup, entries: Chain, at: SeatRef): boolean =>
 	Boolean(registry.find(accountAt(entries, at), entries[at.entry].model));
-
-/** The suffix of the key a login's free-model limit is marked under, for OpenCode Go and Token Harbor alike. */
-const FREE_LIMIT_SUFFIX = ":free";
-
-/** Whether a limit key is a login's free-model limit, the ":free" key, rather than the login's own. */
-const isFreeLimitKey = (key: string): boolean => key.endsWith(FREE_LIMIT_SUFFIX);
-
-/** What the limit key needs of pi's model registry: the base URL of an account's model. */
-type ModelLookup = { find(provider: string, id: string): { baseUrl?: string } | undefined };
-
-/**
- * The key a model's usage limit is marked under. Every account has one limit for all its models, so
- * its key is its name; OpenCode Go and Token Harbor each have two, the paid (or Pass) limit and the
- * free-model limit, so their free models are marked under "<account>:free" and leave the paid key
- * alone, and the paid models leave the free key alone. A login's kind is its models' base URL,
- * never its name: OpenCode Go's free models' ids end in "-free", Token Harbor's in ":free".
- */
-const limitKeyOf = (registry: ModelLookup, account: string, model: string): string => {
-	const baseUrl = registry.find(account, model)?.baseUrl ?? "";
-
-	const freeModel =
-		(baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX) && model.endsWith("-free")) ||
-		(baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX) && model.endsWith(FREE_LIMIT_SUFFIX));
-
-	return freeModel ? `${account}${FREE_LIMIT_SUFFIX}` : account;
-};
-
-/** A limit key in words: an account's name, or "<account>'s free-model limit" for its ":free" key, which is no account. */
-const limitLabel = (key: string): string => (isFreeLimitKey(key) ? `${key.slice(0, -FREE_LIMIT_SUFFIX.length)}'s free-model limit` : key);
 
 /** The usage-limit key of one seat: its account's name, or the account's free-model key for a free model. */
 const limitAt = (registry: ModelLookup, entries: Chain, at: SeatRef): string =>
@@ -1159,950 +899,6 @@ const normalisedProjectChains = (path: string | undefined): NormalisedProjectCha
 const sourceOfRole = (role: string, files: ChainsFiles): string =>
 	files.project !== undefined && role in files.project.chains ? files.project.path : files.macPath;
 
-// One report per process, so a broken file does not fill a Run's log on every request.
-const reported = new Set<string>();
-
-/**
- * Report a problem once, unless the session runs in the TUI: a mid-session stderr write lands
- * where the cursor is, over the input box, until the next render wipes it, while the
- * display:true chat message already tells the TUI user. Print, json and rpc keep stderr, their
- * only channel. A skipped TUI report is not marked, so a later session in another mode still
- * reports it.
- */
-const reportOnce = (problem: string, mode?: ExtensionMode): void => {
-	if (mode === "tui") {return;}
-
-	if (reported.has(problem)) {return;}
-
-	reported.add(problem);
-	console.error(problem);
-};
-
-/**
- * Report a problem where the session can see it: a warning line in the pane in the TUI,
- * where a mid-session stderr write would land over the input box, and stderr in print,
- * json and rpc sessions.
- */
-const reportWarning = (problem: string, ctx: ExtensionContext): void => {
-	if (ctx.mode === "tui") {
-		try {
-			ctx.ui.notify(problem, "warning");
-		} catch {
-			// A report that cannot be shown never stops the request.
-		}
-
-		return;
-	}
-
-	console.error(problem);
-};
-
-/** Read the accounts file's unparsed contents, so a write keeps any other fields in it. */
-const readAccountsFile = (mode?: ExtensionMode): SharedFile => {
-	const read = readJsonObject(accountsPath());
-
-	if (!("problem" in read)) {return read.file;}
-
-	reportOnce(`chains: ${read.problem}; treating every account as having usage`, mode);
-
-	return {};
-};
-
-/**
- * One account's mark from the file, or undefined when the value is not a readable reset time. A mark
- * whose triedAt is missing or unreadable has no triedAt, so it counts as tried long ago.
- */
-const readMark = (value: unknown): Mark | undefined => {
-	if (!isObject(value) || typeof value.resetsAt !== "string") {return undefined;}
-
-	const resetsAt = Date.parse(value.resetsAt);
-
-	if (!Number.isFinite(resetsAt)) {return undefined;}
-
-	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
-
-	return { resetsAt, triedAt: Number.isFinite(triedAt) ? triedAt : undefined };
-};
-
-const marksOf = (file: SharedFile) => {
-	const marks: Marks = {};
-
-	if (isObject(file.accounts)) {
-		for (const [account, value] of Object.entries(file.accounts)) {
-			const mark = readMark(value);
-
-			if (mark !== undefined) {marks[account] = mark;}
-		}
-	}
-
-	return marks;
-};
-
-const isUsedUp = (marks: Marks, account: string, now: number): boolean =>
-	marks[account] !== undefined && marks[account].resetsAt > now;
-
-/** One account's planned mark from the file, or undefined when the value is not a readable reset time. */
-const readPlannedMark = (value: unknown): PlannedMark | undefined => {
-	if (!isObject(value) || typeof value.resetsAt !== "string") {return undefined;}
-
-	const resetsAt = Date.parse(value.resetsAt);
-
-	if (!Number.isFinite(resetsAt)) {return undefined;}
-
-	const utilization = typeof value.utilization === "number" && Number.isFinite(value.utilization) ? value.utilization : undefined;
-
-	return utilization === undefined ? { resetsAt } : { resetsAt, utilization };
-};
-
-const plannedMarksOf = (file: SharedFile) => {
-	const planned: PlannedMarks = {};
-
-	if (isObject(file.planned)) {
-		for (const [account, value] of Object.entries(file.planned)) {
-			const mark = readPlannedMark(value);
-
-			if (mark !== undefined) {planned[account] = mark;}
-		}
-	}
-
-	return planned;
-};
-
-/** One seat's unavailable mark from the file, or undefined when the value is not a readable mark. A mark whose triedAt is missing or unreadable has no triedAt, so it counts as tried long ago. */
-const readUnavailableMark = (value: unknown): UnavailableMark | undefined => {
-	if (!isObject(value)) {return undefined;}
-
-	const triedAt = typeof value.triedAt === "string" ? Date.parse(value.triedAt) : Number.NaN;
-
-	return Number.isFinite(triedAt) ? { triedAt } : {};
-};
-
-const unavailableMarksOf = (file: SharedFile) => {
-	const unavailable: UnavailableMarks = {};
-
-	if (isObject(file.unavailable)) {
-		for (const [key, value] of Object.entries(file.unavailable)) {
-			const mark = readUnavailableMark(value);
-
-			if (mark !== undefined) {unavailable[key] = mark;}
-		}
-	}
-
-	return unavailable;
-};
-
-/** Whether an account carries a planned mark whose 5-hour window has not yet reset. */
-const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
-	planned[account] !== undefined && planned[account].resetsAt > now;
-
-/** Whether a mark was last tried at least RETRY_AFTER ago, or carries no readable try time and so counts as tried long ago. */
-const isTriedLongAgo = (triedAt: number | undefined, now: number): boolean => triedAt === undefined || now - triedAt >= RETRY_AFTER;
-
-/** Whether a used-up account is due a retry: it has not been tried in the last RETRY_AFTER. */
-const isDue = (marks: Marks, account: string, now: number): boolean => {
-	const mark = marks[account];
-
-	if (mark === undefined || mark.resetsAt <= now) {return false;}
-
-	return isTriedLongAgo(mark.triedAt, now);
-};
-
-/** Whether a request may go to an account now: it has usage, or it is used up but due a retry. */
-const isAvailable = (marks: Marks, account: string, now: number): boolean =>
-	!isUsedUp(marks, account, now) || isDue(marks, account, now);
-
-/** Write text to a file in one move: a temporary file beside it, renamed over it, so no reader sees half of it. */
-const writeFileInOneMove = (path: string, text: string): void => {
-	mkdirSync(dirname(path), { recursive: true });
-	const temp = `${path}.${process.pid}.tmp`;
-
-	writeFileSync(temp, text);
-	renameSync(temp, path);
-};
-
-/** Replace the shared file in one move, so another agent never reads half of it. */
-const writeSharedFile = (file: SharedFile): void => {
-	writeFileInOneMove(accountsPath(), `${JSON.stringify(file, null, 2)}\n`);
-};
-
-/**
- * Mark one account used up, keeping the other accounts and fields, and dropping expired marks. The
- * request that ran out was a try, so the mark's triedAt is now and the next retry waits RETRY_AFTER.
- */
-const markUsedUp = (account: string, resetsAt: number, mode?: ExtensionMode): void => {
-	const file = readAccountsFile(mode);
-	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
-	const now = Date.now();
-
-	for (const [key, value] of Object.entries(accounts)) {
-		const mark = readMark(value);
-
-		if (mark === undefined || mark.resetsAt <= now) {delete accounts[key];}
-	}
-
-	accounts[account] = { resetsAt: new Date(resetsAt).toISOString(), triedAt: new Date(now).toISOString() };
-	writeSharedFile({ ...file, accounts });
-};
-
-/**
- * Mark one seat unavailable, keeping the other marks and fields. A seat with no mark, or with a
- * mark carrying no readable try time, gets the time its refusal settled as its triedAt: that
- * request was a try. A seat already marked with a try time keeps that triedAt, because a probe
- * claim wrote that time before the probe request went out, and a probe that fails with the same
- * refusal wording must leave the claimed try time standing: the seat is due again RETRY_AFTER
- * after the claim, not after its settlement.
- */
-const markUnavailable = (key: string, mode?: ExtensionMode): void => {
-	const file = readAccountsFile(mode);
-	const unavailable = isObject(file.unavailable) ? { ...file.unavailable } : {};
-	const existing = readUnavailableMark(unavailable[key]);
-
-	unavailable[key] = { triedAt: new Date(existing?.triedAt ?? Date.now()).toISOString() };
-	writeSharedFile({ ...file, unavailable });
-};
-
-/** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
-const clearMark = (account: string, mode?: ExtensionMode): boolean => {
-	const file = readAccountsFile(mode);
-
-	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return false;}
-
-	const accounts = { ...file.accounts };
-	delete accounts[account];
-	writeSharedFile({ ...file, accounts });
-
-	return true;
-};
-
-/** Remove one seat's unavailable mark, keeping the other marks and fields: a request that answered proves the model is usable again. Returns whether a mark was removed, so the caller logs the clearing once. */
-const clearUnavailableMark = (key: string, mode?: ExtensionMode): boolean => {
-	const file = readAccountsFile(mode);
-
-	if (!isObject(file.unavailable) || file.unavailable[key] === undefined) {return false;}
-
-	const unavailable = { ...file.unavailable };
-	delete unavailable[key];
-	writeSharedFile({ ...file, unavailable });
-
-	return true;
-};
-
-/**
- * Write one account's planned mark, keeping the other accounts, fields and planned marks and dropping
- * planned marks whose reset time has passed. Returns whether the account had no live planned mark
- * already, so the caller logs a mark being set once, not on every reading past the threshold.
- */
-const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionMode): boolean => {
-	const file = readAccountsFile(mode);
-	const planned = isObject(file.planned) ? { ...file.planned } : {};
-	const now = Date.now();
-
-	const existing = readPlannedMark(planned[account]);
-	const wasPlanned = existing !== undefined && existing.resetsAt > now;
-
-	for (const [key, value] of Object.entries(planned)) {
-		const mark = readPlannedMark(value);
-
-		if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
-	}
-
-	planned[account] = { resetsAt: new Date(resetsAt).toISOString(), utilization };
-	writeSharedFile({ ...file, planned });
-
-	return !wasPlanned;
-};
-
-/**
- * Remove one account's planned mark, keeping everything else. Returns whether a live planned mark was
- * there to clear, so the caller logs a clearing once. A mark whose reset time has passed is already
- * cleared in effect — the router logs and drops it when it first finds it expired, before any
- * reading from that account can arrive — so this removes its entry without a line of its own.
- */
-const clearPlannedMark = (account: string, mode?: ExtensionMode): boolean => {
-	const file = readAccountsFile(mode);
-
-	if (!isObject(file.planned) || file.planned[account] === undefined) {return false;}
-
-	const wasPlanned = isPlanned(plannedMarksOf(file), account, Date.now());
-	const planned = { ...file.planned };
-	delete planned[account];
-	writeSharedFile({ ...file, planned });
-
-	return wasPlanned;
-};
-
-/**
- * Remove the planned marks whose reset time has passed, among the accounts named, keeping everything
- * else. Returns each expired mark with its account, so the caller writes one planned_mark_cleared
- * routing line per mark. The entries leave the shared file here, so no later session finds them
- * again and logs a second line for the same expiry.
- */
-const clearExpiredPlannedMarks = (
-	accounts: ReadonlySet<string>,
-	mode?: ExtensionMode,
-): Array<{ account: string; mark: PlannedMark }> => {
-	const file = readAccountsFile(mode);
-
-	if (!isObject(file.planned)) {return [];}
-
-	const now = Date.now();
-	const planned = { ...file.planned };
-	const expired: Array<{ account: string; mark: PlannedMark }> = [];
-
-	for (const account of accounts) {
-		const mark = readPlannedMark(planned[account]);
-
-		if (mark !== undefined && mark.resetsAt <= now) {
-			expired.push({ account, mark });
-			delete planned[account];
-		}
-	}
-
-	if (expired.length === 0) {return [];}
-
-	writeSharedFile({ ...file, planned });
-
-	return expired;
-};
-
-/**
- * Claim a retry of a due account: its mark's triedAt becomes now, so the sessions that read the file
- * next skip the account for RETRY_AFTER. A write that fails is reported and the request still goes,
- * which costs one extra trial and never a session's work: the same trade takeTurn makes.
- */
-const claimRetry = (account: string, now: number, mode?: ExtensionMode): Claim | undefined => {
-	try {
-		const file = readAccountsFile(mode);
-		const accounts = isObject(file.accounts) ? file.accounts : {};
-		const mark = accounts[account];
-
-		if (!isObject(mark)) {return undefined;}
-
-		writeSharedFile({ ...file, accounts: { ...accounts, [account]: { ...mark, triedAt: new Date(now).toISOString() } } });
-
-		return { account, triedAt: now };
-	} catch (error) {
-		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${errorMessage(error)}`, mode);
-
-		return undefined;
-	}
-};
-
-/**
- * Claim a due probe of a marked seat: its mark's triedAt becomes now before the request goes out, so
- * the sessions that read the file next skip the seat for RETRY_AFTER, and a failed probe leaves the
- * claimed try time standing. Returns whether the claim was written. A write that fails is reported
- * and the request still goes, as for a claimed retry. */
-const claimUnavailableRetry = (key: string, now: number, mode?: ExtensionMode): boolean => {
-	try {
-		const file = readAccountsFile(mode);
-		const unavailable = isObject(file.unavailable) ? file.unavailable : {};
-		const mark = unavailable[key];
-
-		if (!isObject(mark)) {return false;}
-
-		writeSharedFile({ ...file, unavailable: { ...unavailable, [key]: { ...mark, triedAt: new Date(now).toISOString() } } });
-
-		return true;
-	} catch (error) {
-		reportOnce(`chains: cannot claim a probe of ${key} in ${accountsPath()}: ${errorMessage(error)}`, mode);
-
-		return false;
-	}
-};
-
-/** A turn, or a count of turns, as the shared file and the branch store it: a whole number from zero. */
-const readTurn = (value: unknown): number | undefined =>
-	typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
-
-/**
- * The Mac's count of sessions that started on a seat, and this session's turn at them. The
- * count lives in the shared file so sessions in different processes take turns; a session's
- * turn is the count's value before its own, and two seats give alternate turns. Two sessions
- * that start at the same instant can take the same turn, which costs a turn's evenness and
- * never a session's work.
- */
-const takeTurn = (mode?: ExtensionMode): number => {
-	const file = readAccountsFile(mode);
-	const turns = readTurn(file.seatTurns) ?? 0;
-
-	try {
-		writeSharedFile({ ...file, seatTurns: turns + 1 });
-	} catch (error) {
-		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${errorMessage(error)}`, mode);
-	}
-
-	return turns;
-};
-
-/** The wall clock a time zone shows at an instant, in pieces. */
-const zoneParts = (date: Date, timeZone: string): ZoneParts => {
-	const parts = new Intl.DateTimeFormat("en-US", {
-		timeZone,
-		hourCycle: "h23",
-		year: "numeric",
-		month: "2-digit",
-		day: "2-digit",
-		hour: "2-digit",
-		minute: "2-digit",
-		second: "2-digit",
-	}).formatToParts(date);
-
-	const part = (type: string): number => Number(parts.find((piece) => piece.type === type)?.value);
-
-	return {
-		year: part("year"),
-		month: part("month"),
-		day: part("day"),
-		hour: part("hour"),
-		minute: part("minute"),
-		second: part("second"),
-	};
-};
-
-/** How far the zone's clock is from UTC at an instant, in milliseconds. */
-const zoneOffset = (date: Date, timeZone: string): number => {
-	const parts = zoneParts(date, timeZone);
-
-	return (
-		Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second) -
-		Math.floor(date.getTime() / 1000) * 1000
-	);
-};
-
-/** The instant at which the zone's clock reads this wall time. */
-const zonedTime = (year: number, month: number, day: number, hour: number, minute: number, timeZone: string): Date => {
-	const wall = Date.UTC(year, month - 1, day, hour, minute);
-	let at = wall - zoneOffset(new Date(wall), timeZone);
-	// A second pass lands the right side of a daylight-saving change.
-	at = wall - zoneOffset(new Date(at), timeZone);
-
-	return new Date(at);
-};
-
-/**
- * The time zone a message names in parentheses, when it names a real one, else this Mac's
- * zone: a parenthesis with a slash in it is not necessarily a time zone.
- */
-const zoneOf = (message: string): string => {
-	const local = Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
-	const named = /\(([A-Za-z]+\/[A-Za-z_+-]+)\)/.exec(message)?.[1];
-
-	if (!named) {return local;}
-
-	try {
-		new Intl.DateTimeFormat("en-US", { timeZone: named });
-
-		return named;
-	} catch {
-		return local;
-	}
-};
-
-/** One letter of a reset length, d, h, m or s, in milliseconds. */
-const unitMs = (unit: string): number => {
-	switch (unit.toLowerCase()) {
-		case "d": return 86_400_000;
-		case "h": return 3_600_000;
-		case "m": return 60_000;
-		default: return 1000;
-	}
-};
-
-/**
- * The length a message says usage comes back in, "resets in 1d 4h", "resets in 16h 9m" or
- * Antigravity's run-together "resets in 153h38m14s", in milliseconds: days, hours, minutes and
- * seconds in any combination. Undefined when it names none.
- */
-const resetLengthOf = (message: string): number | undefined => {
-	const named = /resets?\s+in\s+((?:\d+\s*[dhms](?![a-z])\s*)+)/i.exec(message)?.[1];
-
-	if (!named) {return undefined;}
-
-	let total = 0;
-
-	for (const part of named.matchAll(/(\d+)\s*([dhms])(?![a-z])/gi)) {
-		total += Number(part[1]) * unitMs(part[2]);
-	}
-
-	return total;
-};
-
-/** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
-const resetAfter = (message: string, now: number): number => {
-	// An ISO time in the text is exact, so it wins: Muse Code's refusal names its reset this way
-	// ("Your usage window resets at 2026-12-20T19:36:00.000Z."), since its structured reset field
-	// never reaches pi through the bridge.
-	const iso = /resets?\s+at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b/i.exec(message)?.[1];
-
-	if (iso !== undefined) {
-		const at = Date.parse(iso);
-
-		if (Number.isFinite(at)) {return at;}
-	}
-
-	const length = resetLengthOf(message);
-
-	if (length !== undefined) {return now + length;}
-
-	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
-
-	if (!clock) {return now + DEFAULT_RESET;}
-
-	const timeZone = zoneOf(message);
-	const today = zoneParts(new Date(now), timeZone);
-	const hour = (Number(clock[1]) % 12) + (clock[3].toLowerCase() === "pm" ? 12 : 0);
-	const minute = Number(clock[2]);
-	let at = zonedTime(today.year, today.month, today.day, hour, minute, timeZone);
-
-	if (at.getTime() <= now) {at = zonedTime(today.year, today.month, today.day + 1, hour, minute, timeZone);}
-
-	return at.getTime();
-};
-
-const isUsageLimit = (message: string): boolean => USAGE_LIMIT_MESSAGES.some((pattern) => pattern.test(message));
-
-/** One header's number, by its lower-cased name: header names arrive in any case. */
-const headerNumber = (headers: Record<string, string>, name: string): number | undefined => {
-	const value = headers[name];
-
-	if (value === undefined) {return undefined;}
-
-	const number = Number(value);
-
-	return Number.isFinite(number) ? number : undefined;
-};
-
-/**
- * When a window resets, from the value a provider sends for it — a header, for Claude and
- * Codex, or a usage meter, for OpenCode Go: epoch seconds (or epoch milliseconds, or a date
- * string), else one window from the reading (`windowMs`, the five-hour window by default, a
- * week for a weekly reading).
- */
-const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => {
-	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
-
-	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
-
-	if (typeof value === "string") {
-		const parsed = Date.parse(value);
-
-		if (Number.isFinite(parsed)) {return parsed;}
-	}
-
-	return now + windowMs;
-};
-
-/** A Claude unified utilization as a percent spent: a fraction, or already a percent past 1. */
-const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : utilization * 100);
-
-/**
- * Both window readings in one provider answer, each read on its own so either can be absent
- * without losing the other: the 5-hour reading, which carries the account's planned-move
- * threshold, and the weekly (7-day) reading, read only for the footer status's choice between
- * the two windows and never driving a planned move. The API decides which headers mean what
- * and which provider's default threshold the 5-hour reading carries, never the account's name
- * — the account's own entry under "accounts" overrides that default: Claude accounts speak a
- * Claude API (anthropic-messages, or claude-bridge through pi-claude-bridge) and report each
- * window's utilization as a fraction in its unified headers; Codex accounts speak the Codex
- * API and report each window as a percent with its length, the 5-hour window being the
- * 300-minute one and the weekly one the 10,080-minute one, in either slot, found by length
- * and never by slot alone. Another API reports neither window.
- */
-const readingsFromAnswerHeaders = (
-	api: string,
-	account: string,
-	moveThresholds: MoveThresholds,
-	rawHeaders: Record<string, string>,
-	now: number,
-): AnswerReadings => {
-	// Header names arrive in any case, so they are read here by lower-case name.
-	const headers: Record<string, string> = {};
-
-	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
-
-
-	// The account's own threshold when "accounts" names it; each branch below falls back to its provider's default.
-	const accountThreshold = moveThresholds[account];
-
-	if (CLAUDE_APIS.has(api)) {
-		const threshold = accountThreshold ?? defaultMoveAtPercent([api], []);
-		const fiveHourUtilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
-		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
-
-		return {
-			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), threshold },
-			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS) },
-		};
-	}
-
-	if (api === CODEX_API) {
-		let fiveHour: FiveHourReading | undefined;
-		let weekly: WeeklyReading | undefined;
-
-		for (const slot of ["primary", "secondary"]) {
-			const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
-
-			if (percent === undefined) {continue;}
-
-			const windowMinutes = headerNumber(headers, `x-codex-${slot}-window-minutes`);
-			const resetValue = headers[`x-codex-${slot}-reset-at`];
-
-			if (windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent, resetsAt: resetOf(resetValue, now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
-
-			if (windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent, resetsAt: resetOf(resetValue, now, WEEK_MS) };}
-		}
-
-		return { fiveHour, weekly };
-	}
-
-	return { fiveHour: undefined, weekly: undefined };
-};
-
-/**
- * Each account's latest 5-hour reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
- * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (fiveHourReadingOf).
- */
-const fiveHourReadings = new Map<string, FiveHourReading>();
-
-/**
- * Each account's latest weekly reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
- * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (weeklyReadingOf).
- */
-const weeklyReadings = new Map<string, WeeklyReading>();
-
-/**
- * How to publish one session's footer status, captured from its handler ctx while that ctx is
- * live: setStatus may still be called after the handler returns (a late OpenCode Go reading,
- * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
- * the captured ctx throws that stale-ctx error instead, which the publisher catches.
- */
-type UsageStatusPublisher = (text: string | undefined) => void;
-
-/**
- * One session's footer status: the account it currently describes (undefined when the model in
- * use maps to no account, so publishing clears the status), how to publish it, and the timer
- * that turns a shown reset time to unknown when it passes.
- */
-type UsageStatus = { account: string | undefined; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
-
-/** Each session's footer status, by session id. */
-const usageStatuses = new Map<string, UsageStatus>();
-
-/** A JSON text read as an object, or undefined when it does not parse or is not an object. */
-const jsonObjectOrUndefined = (text: string): JsonObject | undefined => {
-	let value: unknown;
-
-	try {
-		value = JSON.parse(text);
-	} catch {
-		return undefined;
-	}
-
-	return isObject(value) ? value : undefined;
-};
-
-/** A path's stats, or undefined when nothing is there to stat. */
-const statOrUndefined = (path: string) => {
-	try {
-		return statSync(path);
-	} catch {
-		return undefined;
-	}
-};
-
-/**
- * usage-bar's snapshot file, the one reader of account usage on a Mac where usage-bar runs (the bars standard):
- * $XDG_STATE_HOME/bars/usage-bar.json, or ~/.local/state/bars/usage-bar.json when XDG_STATE_HOME is unset.
- */
-const usageBarPath = (): string => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "bars", "usage-bar.json");
-
-/**
- * One read of usage-bar's file, identified by its path, modification time and size, so a file that has changed is read again and an
- * unchanged one is not. `madeAt` is when the snapshot was made (its generatedAt, or the file's modification time when it names none),
- * `refreshMs` how often usage-bar refreshes it (undefined when the file names no valid refreshSeconds), `fiveHourByAccount` each
- * account its meters sections cover with that account's five-hour reading, and `weeklyByAccount` the same for its weekly reading.
- */
-type UsageBarVersion = { key: string; madeAt: number; refreshMs: number | undefined; fiveHourByAccount: Map<string, FiveHourReading>; weeklyByAccount: Map<string, WeeklyReading> };
-
-/** The file version this process last read, and the key of the version whose readings it last applied to the planned marks. */
-type UsageBarState = { version?: UsageBarVersion; appliedKey?: string };
-
-const usageBarState: UsageBarState = {};
-
-/** The ANSI color of each color word usage-bar writes (its severity bands: green, orange, red). A word not listed here draws the band its percent falls in. */
-const USAGE_BAR_COLORS = new Map<string, string>([
-	["green", ANSI_GREEN],
-	["orange", ANSI_ORANGE],
-	["red", ANSI_RED],
-]);
-
-/** The ANSI color a usage-bar color word names, or undefined when it names none — no word, or a word outside green/orange/red — so the caller falls back to the band the percent falls in. */
-const usageBarColorOf = (colorWord: string | undefined): string | undefined => (colorWord === undefined ? undefined : USAGE_BAR_COLORS.get(colorWord));
-
-/**
- * The planned-move threshold a usage-bar section's logins default to, by the kind of login the section is: OpenCode Go's, a Codex seat's
- * (`codex:<pi auth key>`), or a Claude login's. These are the defaults the answers' readings use, so a login reads the same from either source.
- */
-const usageBarDefaultThreshold = (sectionId: string): number => {
-	if (sectionId === "opencode-go") {return defaultMoveAtPercent([], [OPENCODE_GO_BASE_URL_PREFIX]);}
-
-	if (sectionId.startsWith("codex:")) {return defaultMoveAtPercent([CODEX_API], []);}
-
-	if (sectionId === "claude") {return defaultMoveAtPercent([ANTHROPIC_API], []);}
-
-	return defaultMoveAtPercent([], []);
-};
-
-/** One meter item of one section, by its id, as usage-bar writes it: its fraction used, its reset time and its color word. Undefined when the section has none it can read. */
-const usageBarMeterOf = (items: Array<unknown>, id: string): { percent: number; resetsAt: number; color: string | undefined } | undefined => {
-	const item = items.find((candidate) => isObject(candidate) && candidate.id === id);
-
-	if (!isObject(item)) {return undefined;}
-
-	const { fraction, resetsAt, value } = item;
-
-	if (typeof fraction !== "number" || !Number.isFinite(fraction) || typeof resetsAt !== "string") {return undefined;}
-
-	const resetMs = Date.parse(resetsAt);
-
-	if (!Number.isFinite(resetMs)) {return undefined;}
-
-	return { percent: fraction * 100, resetsAt: resetMs, color: isObject(value) && typeof value.color === "string" ? value.color : undefined };
-};
-
-/** The text of a usage-bar file as one version: its five-hour and weekly readings by account. A text that is not bar-snapshot/1 holds none. */
-const parseUsageBarFile = (text: string, key: string, mtimeMs: number): UsageBarVersion => {
-	const fiveHourByAccount = new Map<string, FiveHourReading>();
-	const weeklyByAccount = new Map<string, WeeklyReading>();
-	const parsed = jsonObjectOrUndefined(text);
-
-	if (parsed === undefined || parsed.schema !== "bar-snapshot/1" || !Array.isArray(parsed.sections)) {
-		return { key, madeAt: mtimeMs, refreshMs: undefined, fiveHourByAccount, weeklyByAccount };
-	}
-
-	const generated = typeof parsed.generatedAt === "string" ? Date.parse(parsed.generatedAt) : Number.NaN;
-	const refreshSeconds = parsed.refreshSeconds;
-	const refreshMs = typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0 ? refreshSeconds * 1000 : undefined;
-
-	for (const section of parsed.sections) {
-		if (!isObject(section) || section.kind !== "meters" || !Array.isArray(section.piProviders) || !Array.isArray(section.items)) {continue;}
-
-		const fiveHourMeter = usageBarMeterOf(section.items, "five_hour");
-		const weeklyMeter = usageBarMeterOf(section.items, "weekly");
-
-		if (fiveHourMeter === undefined && weeklyMeter === undefined) {continue;}
-
-		const threshold = usageBarDefaultThreshold(typeof section.id === "string" ? section.id : "");
-
-		for (const account of section.piProviders) {
-			if (typeof account !== "string") {continue;}
-
-			if (fiveHourMeter !== undefined) {fiveHourByAccount.set(account, { percent: fiveHourMeter.percent, resetsAt: fiveHourMeter.resetsAt, threshold, color: usageBarColorOf(fiveHourMeter.color) });}
-
-			if (weeklyMeter !== undefined) {weeklyByAccount.set(account, { percent: weeklyMeter.percent, resetsAt: weeklyMeter.resetsAt, color: usageBarColorOf(weeklyMeter.color) });}
-		}
-	}
-
-	return { key, madeAt: Number.isFinite(generated) ? generated : mtimeMs, refreshMs, fiveHourByAccount, weeklyByAccount };
-};
-
-/** usage-bar's file now, read again only when its identity changed; undefined when the file is missing or cannot be read. */
-const usageBarFileNow = (): UsageBarVersion | undefined => {
-	const path = usageBarPath();
-	const stats = statOrUndefined(path);
-
-	if (stats === undefined) {
-		usageBarState.version = undefined;
-
-		return undefined;
-	}
-
-	const key = `${path}\u0000${stats.mtimeMs}\u0000${stats.size}`;
-
-	if (usageBarState.version?.key === key) {return usageBarState.version;}
-
-	let text: string;
-
-	try {
-		text = readFileSync(path, "utf8");
-	} catch {
-		return undefined;
-	}
-
-	usageBarState.version = parseUsageBarFile(text, key, stats.mtimeMs);
-
-	return usageBarState.version;
-};
-
-/**
- * usage-bar's file as one version, while it is current: its age under twice its refreshSeconds, the age
- * measured from its generatedAt. Undefined when the file is missing, is not bar-snapshot/1, or is stale.
- */
-const currentUsageBarVersion = (now: number): UsageBarVersion | undefined => {
-	const version = usageBarFileNow();
-
-	if (version === undefined || version.refreshMs === undefined) {return undefined;}
-
-	return now - version.madeAt < 2 * version.refreshMs ? version : undefined;
-};
-
-/**
- * The five-hour reading an account's footer status and planned move use: usage-bar's while its file is current and covers the account, else
- * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
- */
-const fiveHourReadingOf = (account: string, now: number): FiveHourReading | undefined =>
-	currentUsageBarVersion(now)?.fiveHourByAccount.get(account) ?? fiveHourReadings.get(account);
-
-/**
- * The weekly reading an account's footer status uses: usage-bar's while its file is current and covers the account, else
- * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
- */
-const weeklyReadingOf = (account: string, now: number): WeeklyReading | undefined =>
-	currentUsageBarVersion(now)?.weeklyByAccount.get(account) ?? weeklyReadings.get(account);
-
-/**
- * Apply usage-bar's file to the planned marks: when the file has changed since this process last applied it and is current, each account it
- * covers gets its five-hour reading applied as one of pi-chains' own readings is, so its planned mark follows the file's number. The routing
- * lines name usage-bar as the role. A file that has not changed since its last application changes nothing, so the marks are not rewritten
- * on every session event.
- */
-const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number): void => {
-	const version = usageBarFileNow();
-
-	if (version === undefined || version.key === usageBarState.appliedKey) {return;}
-
-	usageBarState.appliedKey = version.key;
-
-	const fiveHourByAccount = currentUsageBarVersion(now)?.fiveHourByAccount;
-
-	if (fiveHourByAccount === undefined) {return;}
-
-	for (const [account, reading] of fiveHourByAccount) {
-		applyPlannedMark({ ...reading, threshold: moveThresholds[account] ?? reading.threshold }, { role: "usage-bar", account, model: "" }, captured);
-	}
-};
-
-/**
- * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
- * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
- * 229-233), the canonical source, is green below 60 percent, orange from 60, red from 85,
- * and gray for unknown (handled where a reading is missing, not here).
- */
-const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
-
-/** One window a footer's text can show: its name in the text ("5h" or "wk") and its reading. */
-type ShownWindow = { label: "5h" | "wk"; reading: WindowReading };
-
-/**
- * The window a login's footer status shows right now: the weekly one when its percent used is
- * higher than the five-hour one's, otherwise the five-hour one — so a tie, an unknown weekly
- * reading and an unknown five-hour reading each keep the five-hour window, and a login with
- * only a weekly reading shows that. A reading whose reset time has passed counts as unknown,
- * so a passed weekly reset turns that window unknown and the choice falls back to the other.
- * The choice is made again on every call, so the shown window changes as the readings change.
- */
-const shownWindowOf = (account: string, now: number): ShownWindow | undefined => {
-	const fiveHour = fiveHourReadingOf(account, now);
-	const weekly = weeklyReadingOf(account, now);
-	const fiveHourLive = fiveHour !== undefined && fiveHour.resetsAt > now ? fiveHour : undefined;
-	const weeklyLive = weekly !== undefined && weekly.resetsAt > now ? weekly : undefined;
-
-	if (weeklyLive !== undefined && (fiveHourLive === undefined || weeklyLive.percent > fiveHourLive.percent)) {return { label: "wk", reading: weeklyLive };}
-
-	return fiveHourLive !== undefined ? { label: "5h", reading: fiveHourLive } : undefined;
-};
-
-/** The weekday names a reset more than a day away shows before its time, by the day's number. */
-const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/**
- * When a shown window resets, as a status shows it: its weekday and its time in local time
- * ("Thu 19:30") when the reset is more than a day away, else its time alone ("19:30").
- */
-const resetLabelOf = (resetsAt: number, now: number): string => {
-	const reset = new Date(resetsAt);
-	const time = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
-
-	return resetsAt - now > ONE_DAY_MS ? `${WEEKDAY_NAMES[reset.getDay()]} ${time}` : time;
-};
-
-/**
- * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>", or with
- * "wk" for the weekly window when it is the more used one (shownWindowOf), its reset naming
- * the weekday when it is more than a day away, in the shown window's band color — or the color
- * its reading names, as usage-bar's file does. Else "<account> 5h usage unknown" in gray when
- * neither window has a reading still ahead of its reset time. A reading whose reset time has
- * passed counts as unknown until a new one arrives, so the text never shows a reset time in
- * the past as if it were still ahead.
- */
-const usageStatusText = (account: string, shown: ShownWindow | undefined, now: number): string => {
-	if (shown === undefined) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
-
-	const { label, reading } = shown;
-	const percent = Math.round(reading.percent);
-
-	return `${reading.color ?? usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
-};
-
-/**
- * Publish one session's footer status for the account it currently describes, clearing the
- * status when it describes none, and re-arm the timer that turns the text to unknown when
- * the shown reset time passes. It never throws: a publisher called through a stale ctx
- * throws pi's stale-ctx error, and that becomes no status, never a crashed answer or a
- * crashed late reading.
- */
-const publishUsageStatus = (sessionKey: string): void => {
-	const status = usageStatuses.get(sessionKey);
-
-	if (status === undefined) {return;}
-
-	if (status.timer !== undefined) {
-		clearTimeout(status.timer);
-		status.timer = undefined;
-	}
-
-	const now = Date.now();
-	let shown: ShownWindow | undefined;
-
-	try {
-		let text: string | undefined;
-
-		if (status.account !== undefined) {
-			shown = shownWindowOf(status.account, now);
-			text = usageStatusText(status.account, shown, now);
-		}
-
-		status.publisher(text);
-	} catch {
-		return;
-	}
-
-	if (shown !== undefined) {
-		const timer = setTimeout(() => {
-			status.timer = undefined;
-			publishUsageStatus(sessionKey);
-		}, shown.reading.resetsAt - now);
-
-		timer.unref();
-		status.timer = timer;
-	}
-};
-
-/** Record which account a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
-const registerUsageStatusPublisher = (sessionKey: string, account: string | undefined, publisher: UsageStatusPublisher): void => {
-	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
-};
-
-/** Forget one session's footer status and its reset timer: the session is gone, so nothing may publish for it again. */
-const clearUsageStatus = (sessionKey: string): void => {
-	const status = usageStatuses.get(sessionKey);
-
-	if (status?.timer !== undefined) {clearTimeout(status.timer);}
-
-	usageStatuses.delete(sessionKey);
-};
-
 /** The "provider/model" a seat sends requests to, the key a failed seat is recorded under. */
 const seatKey = (entries: Chain, at: SeatRef): string => `${accountAt(entries, at)}/${entries[at.entry].model}`;
 
@@ -2141,9 +937,9 @@ const isUnavailableDue = (unavailable: UnavailableMarks, entries: Chain, at: Sea
 	return mark !== undefined && isTriedLongAgo(mark.triedAt, now);
 };
 
-/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
+/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark still stands for it in the file — a live mark, so its retry probe is not held back, or a mark whose time has passed, so the login gets its try at the time its refusal gave and the planned mark that outlasts that time does not hold it back. The answer clears the mark, and the planned mark then applies as before (pi-chains-okq.28.5). This is the one place that rule lives. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
-	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
+	isPlanned(planned, account, now) && marks[account] === undefined;
 
 /**
  * Whether an account may take a request without leaning on a planned mark: it has usage and carries no
@@ -2325,127 +1121,6 @@ const apiKeyLookupOf = (ctx: ExtensionContext, account: string): Promise<string 
 	} catch (error) {
 		return Promise.reject(error instanceof Error ? error : new Error(String(error)));
 	}
-};
-
-/** Whether one routing line is older than the log keeps, by the time the line itself names. A line with no readable time is kept. */
-const isAgedOutOfRoutingLog = (line: string, now: number): boolean => {
-	let parsed: unknown;
-
-	try {
-		parsed = JSON.parse(line);
-	} catch {
-		return false;
-	}
-
-	if (!isObject(parsed) || typeof parsed.time !== "string") {return false;}
-
-	const at = Date.parse(parsed.time);
-
-	return Number.isFinite(at) && at < now - ROUTING_LOG_MAX_AGE;
-};
-
-/**
- * Take the routing log's lock, a folder beside the log only one writer can create, waiting while
- * another pi process holds it and taking a lock left by a process that died. Returns false when
- * the lock is never taken in time: the caller then appends without pruning, so its line is not lost.
- */
-const acquireRoutingLogLock = (lockPath: string): boolean => {
-	const deadline = Date.now() + ROUTING_LOG_LOCK_WAIT_MS;
-
-	for (;;) {
-		try {
-			mkdirSync(lockPath);
-
-			return true;
-		} catch (error) {
-			if (!isObject(error) || error.code !== "EEXIST") {throw error;}
-		}
-
-		try {
-			if (Date.now() - statSync(lockPath).mtimeMs > ROUTING_LOG_LOCK_STALE_MS) {
-				rmSync(lockPath, { recursive: true, force: true });
-				continue;
-			}
-		} catch {
-			// The holder released the lock between the failed create and this look; the wait below retries.
-		}
-
-		if (Date.now() >= deadline) {return false;}
-
-		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-	}
-};
-
-/**
- * Append one routing line to the shared log, dropping lines older than ROUTING_LOG_MAX_AGE first.
- * The lock keeps several pi processes from losing or interleaving each other's lines while the
- * aged lines are rewritten away. A failed write is reported once and never thrown to the request.
- */
-const writeRoutingLog = (routingLine: RoutingLine, now: number, mode?: ExtensionMode): void => {
-	const path = routingLogPath();
-
-	try {
-		mkdirSync(dirname(path), { recursive: true });
-		const lockPath = `${path}.lock`;
-		const locked = acquireRoutingLogLock(lockPath);
-
-		try {
-			const text = `${JSON.stringify(routingLine)}\n`;
-
-			if (!locked) {
-				appendFileSync(path, text);
-
-				return;
-			}
-
-			let existing = "";
-
-			try {
-				existing = readFileSync(path, "utf8");
-			} catch (error) {
-				if (!isObject(error) || error.code !== "ENOENT") {throw error;}
-			}
-
-			const lines = existing.split("\n").filter(Boolean);
-			const kept = lines.filter((existingLine) => !isAgedOutOfRoutingLog(existingLine, now));
-
-			if (kept.length !== lines.length) {
-				const temp = `${path}.${process.pid}.tmp`;
-				writeFileSync(temp, kept.length > 0 ? `${kept.join("\n")}\n` : "");
-				renameSync(temp, path);
-			}
-
-			appendFileSync(path, text);
-		} finally {
-			if (locked) {rmSync(lockPath, { recursive: true, force: true });}
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot write the routing log ${path}: ${errorMessage(error)}`, mode);
-	}
-};
-
-/** Write one routing event to the shared log. It never throws: no request waits on the log. */
-const logRoutingEvent = (details: RoutingEventDetails): void => {
-	const now = Date.now();
-
-	const line: RoutingLine = {
-		time: new Date(now).toISOString(),
-		event: details.event,
-		session: details.session,
-		role: details.role,
-		from: details.from,
-		to: details.to,
-	};
-
-	if (details.reason !== undefined) {line.reason = details.reason;}
-
-	if (details.resetsAt !== undefined) {line.resetsAt = new Date(details.resetsAt).toISOString();}
-
-	if (details.utilization !== undefined) {line.utilization = details.utilization;}
-
-	if (details.serviceTier !== undefined) {line.serviceTier = details.serviceTier;}
-
-	writeRoutingLog(line, now, details.mode);
 };
 
 /** Whether two file stamps name the same unchanged file, a missing project file counting as no stamp. */
@@ -2739,9 +1414,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 					const limitKey = limitAt(registry, entries, at);
 					const mark = marks[limitKey];
 
-					return mark === undefined
-						? `${limitLabel(limitKey)} is unavailable`
-						: `${limitLabel(limitKey)} resets at ${new Date(mark.resetsAt).toISOString()}`;
+					// The held-back words, guessed or given, come from the one wording place;
+					// the line still begins "chain/<role> is used up", which the timed resume
+					// recognises a stop by.
+					return mark === undefined ? `${limitLabel(limitKey)} is unavailable` : heldBackWording(limitKey, mark, "resets");
 				}),
 			),
 		];
@@ -2841,9 +1517,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 			// An account with a live planned mark is skipped while any other seat or entry can take the
 			// request, by staying on a new message, by falling and by climbing back alike; a used-up
-			// mark on the same account takes precedence, so its retry probe is not held back by the
-			// planned one. When nothing else can take the request the planned account is used below,
-			// rather than failing. Staying inside a running turn is the one exception, below.
+			// mark still standing on the same account takes precedence, so neither its retry probe
+			// nor the try its time has come due is held back by the planned one. When nothing else
+			// can take the request the planned account is used below, rather than failing. Staying
+			// inside a running turn is the one exception, below.
 			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 
 			// The seat a planned move would continue this person's message on, when the seat that answered
@@ -2972,6 +1649,33 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// and its models' base URL, which is how an OpenCode Go account is known.
 			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
 
+			// Pi sends a summary it makes itself as a direct request for the role this session
+			// is on: remember this session's chosen seat as the routed candidate, so a pi-made
+			// summary's success clears this seat's marks and no other session's — never the
+			// process-wide last routed seat above. The first routed seat stands: pi resolves a
+			// summary's model once, and a later direct request in this session while the summary
+			// is in flight must not replace it. A direct request for a role this session is not
+			// on is never a summary candidate, whenever it is made — inside another extension's
+			// announcement handler, or while a summary is in flight. A direct request for this
+			// session's own role that is no summary leaves the same memory behind, which the
+			// next summary's announcement overwrites before anything clears from it.
+			//
+			// Which role counts as this session's own is stated at SummaryCandidates: the
+			// announced role for a compaction in flight, the live selection otherwise.
+			if (request.reason === "direct") {
+				const key = sessionKeyOf(ctx);
+				const held = summarySeats.get(key);
+				const selected = selectedModelOf(ctx);
+
+				const onSummaryRole = held?.announcement === "compaction"
+					? role === held.announcedRole
+					: selected?.provider === "chain" && selected.id === role;
+
+				if (onSummaryRole && !held?.routed) {
+					summarySeats.set(key, { ...held, routed: { role, login: account, model: entry.model } });
+				}
+			}
+
 			// The one place a routed serving seat is written, replacing any prediction: the router
 			// has chosen the seat and the request has not gone out, so both footer texts change
 			// now, whether or not the login's provider ever reports its response. The record is
@@ -2992,10 +1696,8 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			if (selected?.provider === "chain" && selected.id === role) {
 				const sessionId = sessionIdOf(ctx);
 				const sessionKey = sessionId ?? "";
-				const previousServing = servingSeats.get(sessionKey);
 				const servingSeat: ServingSeat = { role, login: account, model: entry.model, thinking: entry.thinking, predicted: false };
-
-				servingSeats.set(sessionKey, servingSeat);
+				const previousServing = replaceServingSeat(sessionKey, servingSeat);
 
 				if (
 					sessionId &&
@@ -3105,6 +1807,68 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 /** The "until about HH:MM UTC" phrase for a reset time. */
 const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
 
+/** A reset time in local HH:MM, as the guessed-time wording shows it. */
+const localTimeOf = (at: number): string => {
+	const date = new Date(at);
+
+	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+};
+
+/** The given-time wording a held-back login takes in each line that names it: at the move, when every login is held back, and as a seat's unavailable reason. */
+type HeldBackForm = "until" | "resets" | "about";
+
+/**
+ * The one place words a held-back login, given its limit key and its mark or refusal
+ * description, in the form the line naming it has always used: the line at the move and
+ * the notice on standard error (heldBackMoveLines), the line when every login is held
+ * back, and the reason a seat cannot take a request. A given time keeps today's wording
+ * in each form. A guessed time says the provider gave no reset time and shows local
+ * time in every form, and a workspace out of credits or at its spending cap is named as
+ * that instead. A mark carrying neither field — written before they existed — reads as
+ * a given time, as it did when written. It reads the same from the mark another pane
+ * wrote, so every pane words it alike.
+ */
+const heldBackWording = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, form: HeldBackForm): string => {
+	if (held.resetSource === "guessed") {
+		const account = isFreeLimitKey(limitKey) ? limitLabel(limitKey) : limitKey;
+		const tryingAgain = `Trying it again at about ${localTimeOf(held.resetsAt)}`;
+
+		if (held.reason === "credits") {return `${account}: the workspace is out of credits. ${tryingAgain}`;}
+
+		if (held.reason === "spending_cap") {return `${account}: the workspace is at its spending cap. ${tryingAgain}`;}
+
+		return `${account} refused the request and gave no reset time. ${tryingAgain}`;
+	}
+
+	if (form === "resets") {return `${limitLabel(limitKey)} resets at ${new Date(held.resetsAt).toISOString()}`;}
+
+	if (form === "about") {return `${limitLabel(limitKey)} is used up ${untilAbout(held.resetsAt)}`;}
+
+	return `${limitLabel(limitKey)} is used up until ${new Date(held.resetsAt).toISOString()}`;
+};
+
+/**
+ * The two lines a move to the next seat or entry shows for a held-back login — standard
+ * error's, and the session's notice carrying today's words on what the session does next
+ * after them — worded by heldBackWording inside this one place.
+ */
+const heldBackMoveLines = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, role: string) => {
+	const wording = heldBackWording(limitKey, held, "until");
+	const carryOn = "Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.";
+
+	if (held.resetSource === "guessed") {
+		return {
+			stderr: `chains: ${wording}. Continuing on chain/${role}, on the next seat or the next entry`,
+			session: `chain/${role}: ${wording}. ${carryOn}`,
+		};
+	}
+
+	return {
+		stderr: `chains: ${wording}; continuing on chain/${role}, on the next seat or the next entry`,
+		session: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${wording}. ${carryOn}`,
+	};
+};
+
 /**
  * Why a seat that did not fail this turn cannot take the next request, in plain words, as of one
  * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
@@ -3119,9 +1883,13 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 
 	const limitKey = limitAt(registry, entries, at);
 
-	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
+	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {
+		const mark = marks[limitKey];
 
-	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
+		return heldBackWording(limitKey, mark, "about");
+	}
+
+	if (isPlannedBlocked(planned, marks, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
 	return `${account} is unavailable`;
 };
@@ -3428,203 +2196,18 @@ const fallOrSkipUnavailableSeat = (
 		? skipUnavailableSeat(event, ctx, role, entries, seat, error)
 		: fallFromError(event, ctx, entries, seat, error);
 
-/** One OpenCode Go usage meter (its rolling or its weekly one): its percent spent and its reset time. Undefined when the meter holds no percent. */
-const openCodeGoMeter = (meter: unknown, now: number, windowMs: number): WindowReading | undefined => {
-	if (!isObject(meter)) {return undefined;}
-
-	const { percent, resetsAt } = meter;
-
-	if (typeof percent !== "number" || !Number.isFinite(percent)) {return undefined;}
-
-	return { percent, resetsAt: resetOf(resetsAt, now, windowMs) };
-};
-
 /**
- * An OpenCode Go account's readings from its usage service, fetched with the account's own key:
- * its rolling meter as the five-hour reading (the one that drives planned moves) and its weekly
- * meter as the weekly reading (read only so the footer status can show whichever window is more
- * used); the monthly meter beside them is never read. Each meter is read on its own, so a
- * missing rolling percent still gives the weekly reading and the other way round. Undefined when
- * the service gives no readings at all — no key for the account, or a failed or refused fetch —
- * and a missing reading changes nothing and reports nothing, as an answer with no usage headers
- * does for Claude and Codex.
+ * One provider answer, attributed to the account the router sent that request to, or, for a
+ * model picked by hand, to the account that model maps to (handPickedAccountOf): a hand-picked
+ * model's answer records its readings exactly as a routed answer does, into the same per-account
+ * readings, so they feed both the footer status and — the five-hour one alone — the planned
+ * marks. A hand-picked model that maps to no account records nothing, as its status shows nothing.
  *
- * It takes only what the handler captured while its ctx was live — the key lookup already
- * started, the account's threshold, and the fetch's abort signal — never the ctx itself: the fetch
- * may settle after the session was disposed, when any use of that ctx throws pi's stale-ctx
- * error, and that must become no reading, never an unhandled rejection.
- * The signal aborts the fetch at its timeout, and session shutdown aborts it sooner.
- */
-const openCodeGoReadings = async (
-	apiKeyLookup: Promise<string | undefined>,
-	threshold: number,
-	now: number,
-	signal: AbortSignal,
-): Promise<AnswerReadings | undefined> => {
-	try {
-		const apiKey = await apiKeyLookup;
-
-		if (!apiKey || signal.aborted) {return undefined;}
-
-		const response = await fetch(OPENCODE_GO_USAGE_URL, {
-			headers: { Authorization: `Bearer ${apiKey}` },
-			signal,
-		});
-
-		if (!response.ok) {return undefined;}
-
-		const payload: unknown = await response.json();
-
-		if (!isObject(payload)) {return undefined;}
-
-		const { usage } = payload;
-
-		if (!isObject(usage)) {return undefined;}
-
-		const rolling = openCodeGoMeter(usage.rolling, now, FIVE_HOUR_MS);
-		const weekly = openCodeGoMeter(usage.weekly, now, WEEK_MS);
-
-		return {
-			fiveHour: rolling === undefined ? undefined : { ...rolling, threshold },
-			weekly,
-		};
-	} catch {
-		return undefined;
-	}
-};
-
-/** Token Harbor's allowance check as read: whether the Pass allowance and the free allowance are spent, and when both reset. */
-type TokenHarborAllowance = { planExhausted: boolean; freeExhausted: boolean; resetAt: number | undefined };
-
-/**
- * One answer of Token Harbor's allowance check: its two spent flags and reset time, each read only
- * when it has the documented shape (a true flag is spent, an unreadable reset time is undefined).
- * Undefined when the answer is not a JSON object at all.
- */
-const readTokenHarborAllowance = (payload: unknown): TokenHarborAllowance | undefined => {
-	if (!isObject(payload)) {return undefined;}
-
-	const resetAt = typeof payload.reset_at === "string" ? Date.parse(payload.reset_at) : Number.NaN;
-
-	return {
-		planExhausted: payload.plan_exhausted === true,
-		freeExhausted: payload.exhausted === true,
-		resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
-	};
-};
-
-/**
- * Token Harbor's free allowance check, fetched with the login's own key: GET
- * https://tokenharbor.ai/api/cli/free-tier answers with plan_exhausted (the Pass allowance is
- * spent), exhausted (the free allowance, for models whose id ends in ":free", is spent) and
- * reset_at, when both come back. Undefined when the key cannot be had, the fetch fails or times
- * out, or the answer cannot be read: the caller then treats the failure as an ordinary one,
- * exactly as it does when both allowances have room. It bounds itself with
- * TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS, so a caller just awaits it. It reads no ctx: the key lookup
- * is the caller's, started while its ctx is live.
- */
-const fetchTokenHarborAllowance = async (apiKeyLookup: Promise<string | undefined>): Promise<TokenHarborAllowance | undefined> => {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS);
-
-	try {
-		const apiKey = await apiKeyLookup;
-
-		if (!apiKey) {return undefined;}
-
-		const response = await fetch(TOKEN_HARBOR_ALLOWANCE_URL, {
-			headers: { Authorization: `Bearer ${apiKey}` },
-			signal: controller.signal,
-		});
-
-		if (!response.ok) {return undefined;}
-
-		return readTokenHarborAllowance(await response.json());
-	} catch {
-		return undefined;
-	} finally {
-		clearTimeout(timeout);
-	}
-};
-
-/**
- * Apply one five-hour reading to the planned mark of the account it is attributed to, judged
- * against the reading's own threshold: at or above the threshold it writes the account's
- * planned mark, so every session's next request leaves the account; below it, it clears the
- * mark. Setting and clearing each write one routing line for `attribution.role`, with
- * `{ account: attribution.account, model: attribution.model }` as the line's `from` seat (and
- * its `to` seat when clearing). A failed write is reported once and never thrown into the
- * response being read.
- *
- * Recording the reading as the account's latest is each caller's work before it calls here,
- * and the two callers differ. `applyAnswerReadings` records an answer's five-hour reading in
- * `fiveHourReadings` for `attribution.account` — the account the router sent that request to,
- * carried by the `RoutedRequest` it passes — and then republishes that session's footer status
- * from the same account's readings. `applyUsageBarFile` instead passes
- * `{ role: "usage-bar", account, model: "" }` for each account usage-bar's current file covers,
- * with the account's move threshold substituted into the reading; it records nothing in
- * `fiveHourReadings`, because `fiveHourReadingOf` reads the current file version itself. This
- * function therefore only writes or clears the planned mark and its routing line: it records
- * no reading and publishes no status.
- *
- * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
- * that ctx was live, because an OpenCode Go reading is applied when its fetch arrives, which
- * may be after the session was disposed and its ctx went stale. The catch reports through the
- * same captured mode, so it cannot throw a second, stale-ctx error of its own.
- */
-const applyPlannedMark = (reading: FiveHourReading, attribution: Pick<RoutedRequest, "role" | "account" | "model">, captured: CapturedContext): void => {
-	const routingSeat: RoutingSeat = { account: attribution.account, model: attribution.model };
-
-	try {
-		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(attribution.account, reading.resetsAt, reading.percent, captured.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
-			}
-		} else if (clearPlannedMark(attribution.account, captured.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent });
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot update the planned mark on ${attribution.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
-	}
-};
-
-/**
- * Apply one answer's own readings for the account the router sent the request to: each becomes
- * that account's latest reading of its window, the five-hour one's planned mark applies (a
- * weekly reading never writes one), and the footer status is redrawn from both together, so
- * its choice between the windows sees the same answer's two readings at once.
- */
-const applyAnswerReadings = (readings: AnswerReadings, routedRequest: RoutedRequest, captured: CapturedContext): void => {
-	if (readings.fiveHour !== undefined) {fiveHourReadings.set(routedRequest.account, readings.fiveHour);}
-
-	if (readings.weekly !== undefined) {weeklyReadings.set(routedRequest.account, readings.weekly);}
-
-	if (readings.fiveHour !== undefined) {applyPlannedMark(readings.fiveHour, routedRequest, captured);}
-
-	publishUsageStatus(captured.session ?? "");
-};
-
-/**
- * One provider answer's readings (its five-hour window's and its weekly window's), attributed to
- * the account the router sent that request to, or, for a model picked by hand, to the account
- * that model maps to (handPickedAccountOf): a hand-picked model's answer records its readings
- * exactly as a routed answer does, into the same per-account readings, so they feed both the
- * footer status and — the five-hour one alone — the planned marks. A hand-picked
- * model that maps to no account records nothing, as its status shows nothing.
- * A successful answer on its own never touches a planned mark: those clear used-up marks
- * (onTurnEnd), and an account past its threshold answered successfully by definition.
- *
- * An OpenCode Go account — known by its models' base URL — starts a usage-service fetch beside
- * the answer and returns at once: pi awaits this handler before the answer streams, so awaiting
- * the fetch would delay every answer by a service round trip and hang the turn outright if the
- * service stalled. The fetch is throttled to once a minute per account and carries a 5-second
- * timeout; session shutdown aborts it at once, so a finished session is never held open by it.
- * Everything the fetch's reading needs is captured here, while the handler's ctx is live — the
- * routed request, the mode and session id, the account's threshold and its key lookup, started
- * now — because the reading arrives later, possibly after disposal made the ctx stale. The
- * chain ends in a catch that cannot throw, so a late reading can write its planned mark (it
- * belongs to the account) but never crash the process as an unhandled rejection. Every other
- * account's reading comes from this answer's headers, as before.
+ * This handler only chooses the routed request and captures the footer publisher from the live
+ * ctx; the readings themselves — usage-bar's file first, then the answer's headers or, for an
+ * OpenCode Go account, its usage service — are recordProviderResponse's in lib/chain/readings.ts,
+ * which also owns when usage-bar's file wins, the once-a-minute throttle, the fetch timeout and
+ * its abort on session shutdown.
  */
 const onProviderResponse = (
 	event: { status: number; headers: Record<string, string> },
@@ -3660,105 +2243,122 @@ const onProviderResponse = (
 	const captured: CapturedContext = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	// This answer came from this account, so its reading is credited to routed.account below.
-	// The login shown is the serving seat's, routed or predicted, when the record holds one for
-	// this role: a late reading for an earlier login (an OpenCode Go fetch arriving after a
-	// fall, say) never changes the login the footer names, and sessions sharing a process never
-	// show each other's seat. The publisher is captured while the ctx is live and publishes only
-	// in TUI mode: a session with no interface (print or RPC) publishes no status, and an
-	// OpenCode Go reading applied after the handler returns publishes through the same captured
-	// publisher.
-	const shownAccount = servingSeatOf(sessionKey, model)?.login ?? routed.account;
+	// A Codex answer over HTTP carries its windows and reason name in its response headers:
+	// hold them for this request's settle, where they describe its mark if it was refused.
+	// A later refusal event for the same request merges into them.
+	if (routed.api === CODEX_API) {
+		const rawReason = rawReasonOfHeaders(event.headers);
+
+		storeResponseRefusal(sessionKey, routed.provider, routed.model, {
+			resetsAt: undefined,
+			windows: codexWindowsOf(event.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason,
+			reason: usageLimitReasonOf(rawReason),
+		});
+	}
+
+	recordAnswer(routed, event.headers, event.status, ctx, moveThresholds, now, captured, sessionKey);
+};
+
+/**
+ * Record one answer's readings for the request it came from, publishing the session's
+ * footer status from them. This answer came from this account, so its reading is credited
+ * to routed.account. The login shown is the serving seat's, routed or predicted, when the
+ * record holds one for this role: a late reading for an earlier login (an OpenCode Go
+ * fetch arriving after a fall, say) never changes the login the footer names, and sessions
+ * sharing a process never show each other's seat. The publisher is captured while the ctx
+ * is live and publishes only in TUI mode: a session with no interface (print or RPC)
+ * publishes no status, and an OpenCode Go reading applied after the handler returns
+ * publishes through the same captured publisher. Used for an answer's HTTP headers, for a
+ * Codex refusal event's headers and for a Codex rate_limits event's headers alike, through
+ * recordProviderResponse.
+ */
+const recordAnswer = (
+	routed: RoutedRequest,
+	headers: Record<string, string>,
+	status: number,
+	ctx: ExtensionContext,
+	moveThresholds: MoveThresholds,
+	now: number,
+	captured: CapturedContext,
+	sessionKey: string,
+): void => {
+	const shownAccount = (ctx.model ? servingSeatOf(sessionKey, ctx.model)?.login : undefined) ?? routed.account;
 
 	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
 
-	// usage-bar's file is read first. While it is current and covers this login, its five-hour
-	// reading is the one this answer's headers and OpenCode Go's usage check would supply, so
-	// the planned move follows the file and no usage check is sent: an answer's headers are
-	// still read for a weekly reading when the file names no weekly item for the login, since
-	// reading headers that already arrived costs no request.
-	applyUsageBarFile(captured, moveThresholds, now);
+	recordProviderResponse({
+		routed,
+		headers,
+		status,
+		// The account's key lookup, started by readings only when its fetch is due, while this
+		// ctx is still live; awaiting the promise it returns never touches the ctx again.
+		apiKeyLookup: () => apiKeyLookupOf(ctx, routed.provider),
+		captured,
+		moveThresholds,
+		now,
+		publishStatus: () => publishUsageStatus(sessionKey),
+	});
+};
 
-	const usageBarVersion = currentUsageBarVersion(now);
-	const coveredByUsageBar = usageBarVersion?.fiveHourByAccount.has(routed.account) ?? false;
-	const weeklyCoveredByUsageBar = usageBarVersion?.weeklyByAccount.has(routed.account) ?? false;
+/**
+ * One raw provider stream event, before pi reduces it to an answer or an error sentence.
+ * A Codex refusal event is read here, while pi still carries its reset time, its windows
+ * and its reason: its windows go through recordProviderResponse exactly as an HTTP
+ * answer's headers do, and the refusal itself is held by the event's own provider and
+ * model until this session's settle describes the mark from it. Beside a successful
+ * answer, a Codex rate_limits event carries the answer's windows instead of response
+ * headers (the connection reports no HTTP response at all): its headers go through that
+ * same recordProviderResponse, so usage-bar's file still wins while it is current, a
+ * window is known by its length, and its five-hour reading sets the planned mark and the
+ * footer status exactly as an HTTP answer's does. It is a reading only — nothing is held
+ * for a settle, since no refusal rode on it. The login is each event's own, never the last
+ * routed seat, so two sessions sharing one process never use each other's refusal or
+ * reading. Any other event is not this handler's: pi-chains opens no request of its own
+ * and changes nothing in pi to hear it. It holds no ctx past this call, and a reading it
+ * records may still publish after the session was disposed, through the publisher captured
+ * while the ctx was live.
+ */
+const onProviderStreamEvent = (event: ProviderStreamEvent, ctx: ExtensionContext, live: LiveChains): void => {
+	if (event.api !== CODEX_API) {return;}
 
-	// An OpenCode Go account is known by its models' base URL, and its readings come only from its
-	// usage service on a successful answer, never from headers its models' APIs report.
-	if (routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
-		if (coveredByUsageBar) {
-			publishUsageStatus(sessionKey);
+	const now = Date.now();
+	const refusal = codexRefusalOf(event.data, now);
+	const rateLimitHeaders = refusal === undefined ? codexRateLimitsHeadersOf(event.data) : undefined;
 
-			return;
-		}
+	if (refusal === undefined && rateLimitHeaders === undefined) {return;}
 
-		if (event.status < 200 || event.status >= 300) {return;}
+	const captured = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
 
-		const fetchedAt = openCodeGoUsageFetchedAt.get(routed.account);
-
-		if (fetchedAt !== undefined && now - fetchedAt < OPENCODE_GO_USAGE_INTERVAL_MS) {
-			publishUsageStatus(sessionKey);
-
-			return;
-		}
-
-		openCodeGoUsageFetchedAt.set(routed.account, now);
-
-		const controller = new AbortController();
-		const pending = pendingOpenCodeGoUsageFetches.get(sessionKey) ?? new Set<AbortController>();
-
-		pending.add(controller);
-		pendingOpenCodeGoUsageFetches.set(sessionKey, pending);
-
-		// The fetch's own timeout, on a timer that alone does not hold the process open: the
-		// fetch's socket (or a shutdown's abort) is what ends it, never a session waiting on it.
-		const timeout = setTimeout(() => controller.abort(), OPENCODE_GO_USAGE_TIMEOUT_MS);
-		timeout.unref();
-
-		// The account's key lookup, started now while the ctx is live; awaiting this promise when
-		// the fetch runs never touches the ctx again.
-		const apiKeyLookup = apiKeyLookupOf(ctx, routed.provider);
-
-		const threshold = moveThresholds[routed.account] ?? defaultMoveAtPercent([], [routed.baseUrl]);
-
-		void openCodeGoReadings(apiKeyLookup, threshold, now, controller.signal)
-			.then((readings) => {
-				// A fetch aborted by session shutdown drops its readings, even if a stand-in
-				// service answers anyway: the next answer fetches again after the interval.
-				if (!controller.signal.aborted) {
-					if (readings) {applyAnswerReadings(readings, routed, captured);}
-					else {publishUsageStatus(sessionKey);}
-				}
-			})
-			.catch(() => undefined)
-			.finally(() => {
-				clearTimeout(timeout);
-				pending.delete(controller);
-
-				// Only this fetch's own set: shutdown may have cleared the map and a newer
-				// fetch (a reloaded session) registered a fresh set under the same key.
-				if (pending.size === 0 && pendingOpenCodeGoUsageFetches.get(sessionKey) === pending) {
-					pendingOpenCodeGoUsageFetches.delete(sessionKey);
-				}
-			});
-
-		return;
+	if (refusal !== undefined) {
+		storeStreamRefusal(sessionKey, event.provider, event.model, {
+			resetsAt: refusal.resetsAt,
+			windows: codexWindowsOf(refusal.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason: refusal.rawReason,
+			reason: refusal.reason,
+		});
 	}
 
-	const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, event.headers, now);
+	const model = ctx.model;
 
-	if (coveredByUsageBar) {
-		// The file's five-hour reading drives the planned move and the footer; this answer's
-		// headers supply only a weekly reading the file does not name for this login.
-		if (readings.weekly !== undefined && !weeklyCoveredByUsageBar) {weeklyReadings.set(routed.account, readings.weekly);}
+	if (!model) {return;}
 
-		publishUsageStatus(sessionKey);
+	const registryModel = ctx.modelRegistry.find(event.provider, event.model);
 
-		return;
-	}
+	const routed: RoutedRequest = {
+		role: model.provider === "chain" ? model.id : "hand-picked",
+		account: event.provider,
+		model: event.model,
+		api: event.api,
+		provider: event.provider,
+		baseUrl: registryModel?.baseUrl ?? "",
+		serviceTier: undefined,
+	};
 
-	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {applyAnswerReadings(readings, routed, captured);}
-	else {publishUsageStatus(sessionKey);}
+	// A rate_limits event beside an answer carries no refusal status: 200 names the answer
+	// it arrived beside, as an HTTP answer's status would.
+	recordAnswer(routed, refusal?.headers ?? rateLimitHeaders ?? {}, refusal?.status ?? 200, ctx, live.moveThresholds, now, captured, sessionKey);
 };
 
 /**
@@ -3796,6 +2396,29 @@ const onBeforeProviderRequest = (
 };
 
 /**
+ * Clear one seat's used-up and unavailable marks, each clearing writing its usual routing
+ * line: a request that got through on that seat proves its login has usage and its model is
+ * usable again, visible to every session at its next request. Used at a turn's end for the
+ * seat that answered and at a summary's end for the seat that served it. A write that fails
+ * is reported once and never stops the session.
+ */
+const clearMarksOfSeat = (ctx: ExtensionContext, role: string, login: string, model: string): void => {
+	try {
+		const servedSeat: RoutingSeat = { account: login, model };
+
+		if (clearMark(limitKeyOf(ctx.modelRegistry, login, model), ctx.mode)) {
+			logRoutingEvent({ event: "mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+
+		if (clearUnavailableMark(`${login}/${model}`, ctx.mode)) {
+			logRoutingEvent({ event: "unavailable_mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+	} catch (error) {
+		reportOnce(`chains: cannot clear the mark on ${limitKeyOf(ctx.modelRegistry, login, model)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
  * account that answered goes. An assistant message that finished without an error proves its account has
  * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
@@ -3820,8 +2443,13 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	// A turn that answered ends any pending timed resume, on whatever model it answered: the
 	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
 	// a timer waits, without ever passing an input handler that would have cancelled it, and
-	// leaving that timer would fire an unrequested resume turn at the reset time.
-	if (answered) {clearResumeTimerFor(resumes, ctx);}
+	// leaving that timer would fire an unrequested resume turn at the reset time. It also
+	// drops the answering seat's held refusal, on whatever model answered — a refusal a
+	// hand-picked or summary request left held must not describe a later request's failure.
+	if (answered) {
+		clearResumeTimerFor(resumes, ctx);
+		dropPendingRefusal(sessionKeyOf(ctx), message.provider, message.model);
+	}
 
 	const model = ctx.model;
 
@@ -3837,22 +2465,7 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 
 	if (!seat) {return;}
 
-	try {
-		const answeredSeat = routingSeatOf(entries, seat);
-		const cleared = clearMark(limitAt(ctx.modelRegistry, entries, seat), ctx.mode);
-
-		if (cleared) {
-			logRoutingEvent({ event: "mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-
-		// A successful probe answer removes the seat's unavailable mark the same way, visible to every
-		// session at its next request: the refusal was intermittent, or the model is reachable again.
-		if (clearUnavailableMark(seatKey(entries, seat), ctx.mode)) {
-			logRoutingEvent({ event: "unavailable_mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${limitAt(ctx.modelRegistry, entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
-	}
+	clearMarksOfSeat(ctx, model.id, accountAt(entries, seat), entries[seat.entry].model);
 };
 
 /** This session's branch, when pi can hand it over. */
@@ -3884,6 +2497,198 @@ const latestSuccessfulAnswerOf = (branch: ReturnType<ExtensionContext["sessionMa
 	return undefined;
 };
 
+/**
+ * The selection a branch's last model_change entry names, which a resume with `--model` or
+ * a tree move can leave stale (see SummaryCandidates for when it is used). Undefined when
+ * the branch names no selection.
+ */
+const latestSelectionOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>) => {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "model_change") {continue;}
+
+		return { provider: entry.provider, id: entry.modelId };
+	}
+
+	return undefined;
+};
+
+/** How many model_change entries a branch holds. */
+const modelChangeCountOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): number => {
+	let count = 0;
+
+	for (const entry of branch) {
+		if (entry.type === "model_change") {count++;}
+	}
+
+	return count;
+};
+
+/**
+ * When a switch during a compaction announcement settled a different selection than the
+ * live one, that settled selection (see SummaryCandidates for which selection counts);
+ * undefined while nothing was switched, so the caller keeps the live selection.
+ * Recordings at or before the event's count are dropped: their switches predate this
+ * announcement.
+ */
+const announcedSelectionOf = (
+	ctx: ExtensionContext,
+	branchEntries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>,
+): { provider: string; id: string } | undefined => {
+	const key = sessionKeyOf(ctx);
+	const snapshotCount = modelChangeCountOf(branchEntries);
+	const recorded = selectionBeforeSwitch.get(key);
+
+	if (recorded) {
+		for (const count of recorded.keys()) {
+			if (count <= snapshotCount) {recorded.delete(count);}
+		}
+
+		if (recorded.size === 0) {selectionBeforeSwitch.delete(key);}
+	}
+
+	const branch = branchOf(ctx);
+
+	if (!branch || modelChangeCountOf(branch) <= snapshotCount) {return undefined;}
+
+	for (const previous of recorded?.values() ?? []) {
+		return previous;
+	}
+
+	return latestSelectionOf(branchEntries);
+};
+
+/**
+ * The role a summary seat is named under: the selected role when it lists that seat, else
+ * the first role that does, else the selected role or "hand-picked". The clearing itself
+ * needs only the login and model.
+ */
+const roleOfSummarySeat = (
+	holders: ChainsHolders,
+	selected: { provider: string; id: string } | undefined,
+	login: string,
+	model: string,
+): string => {
+	const seat = { provider: login, model };
+	const selectedHolder = selected?.provider === "chain" ? holders[selected.id] : undefined;
+
+	if (selected?.provider === "chain" && selectedHolder && seatRefOf(selectedHolder.entries, seat)) {return selected.id;}
+
+	const containing = Object.entries(holders).find(([, holder]) => seatRefOf(holder.entries, seat) !== undefined)?.[0];
+
+	if (containing !== undefined) {return containing;}
+
+	return selected?.provider === "chain" ? selected.id : "hand-picked";
+};
+
+/**
+ * Remember this session's candidate summary seats when pi announces a compaction or a tree
+ * navigation. The answered candidate is the last answer in the conversation being
+ * summarized, by its own login and model, whatever model is selected now — a hand-picked
+ * physical model, or another role that does not list the seat that answered last, remembers
+ * it the same way. The selected candidate is a hand-picked physical model itself, which pi
+ * sends its own summary to when no Chain is involved. A summary pi makes on a Chain role
+ * adds the routed candidate at the router (see the direct request there). Neither candidate
+ * alone decides anything: the successful summary's event names its maker, and only the
+ * matching candidate is cleared. For a compaction, `announced` stands in for the live
+ * selection when a switch during the announcement settled it (see SummaryCandidates); a
+ * tree navigation passes no `announced` and keeps the live selection.
+ */
+const rememberSummarySeat = (
+	ctx: ExtensionContext,
+	holders: ChainsHolders,
+	answered: ReturnType<typeof latestSuccessfulAnswerOf>,
+	announcement: "compaction" | "tree",
+	announced?: { provider: string; id: string },
+): void => {
+	const key = sessionKeyOf(ctx);
+	const liveSelection = selectedModelOf(ctx);
+
+	const selected = announcement === "compaction" && announced ? announced : liveSelection;
+	const candidates: SummaryCandidates = { announcement };
+
+	if (answered) {
+		candidates.answered = { role: roleOfSummarySeat(holders, selected, answered.provider, answered.model), login: answered.provider, model: answered.model };
+	}
+
+	if (selected && selected.provider !== "chain") {
+		candidates.selected = { role: roleOfSummarySeat(holders, selected, selected.provider, selected.id), login: selected.provider, model: selected.id };
+	}
+
+	if (announcement === "compaction" && selected?.provider === "chain") {
+		candidates.announcedRole = selected.id;
+	}
+
+	if (candidates.answered || candidates.selected || candidates.announcedRole) {
+		summarySeats.set(key, candidates);
+	} else {
+		summarySeats.delete(key);
+	}
+};
+
+/**
+ * A summary got through: clear its serving seat's marks, as an ordinary answer does, and
+ * forget every candidate. An extension's summary was served by the seat that answered last,
+ * whatever else was routed since; a summary pi made was served by the seat the Chain chose,
+ * or by the hand-picked model selected at its announcement when no Chain was involved. The
+ * clearing works from the candidate's login and model themselves, not from whatever model
+ * is selected by then, so switching model before or during the summary leaves nothing held
+ * back. The memory is this session's own, so sessions sharing one process clear only their
+ * own login.
+ */
+const clearSummarySeatMarks = (ctx: ExtensionContext, fromExtension: boolean): void => {
+	const key = sessionKeyOf(ctx);
+	const held = summarySeats.get(key);
+
+	summarySeats.delete(key);
+
+	if (!held) {return;}
+
+	const seat = fromExtension ? held.answered : (held.routed ?? held.selected);
+
+	if (seat) {clearMarksOfSeat(ctx, seat.role, seat.login, seat.model);}
+};
+
+/** After a compaction: a summary that got through clears its serving seat's marks. */
+const onSessionCompact = (event: SessionCompactEvent, ctx: ExtensionContext): void => {
+	clearSummarySeatMarks(ctx, event.fromExtension);
+};
+
+/** Before a compaction: remember the candidate seats, and the announced selection when a switch during the announcement settled it (see announcedSelectionOf). */
+const onSessionBeforeCompact = (event: SessionBeforeCompactEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	rememberSummarySeat(ctx, holders, latestSuccessfulAnswerOf(event.branchEntries), "compaction", announcedSelectionOf(ctx, event.branchEntries));
+};
+
+/**
+ * Before tree navigation: remember the seat an extension's branch summary would go to, for
+ * the navigation's end to clear. The branch being left behind is the conversation summarized;
+ * when it holds no successful answer, the answer last in the whole branch stands in.
+ */
+const onSessionBeforeTree = (event: SessionBeforeTreeEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	const branch = branchOf(ctx);
+	const answered = latestSuccessfulAnswerOf(event.preparation.entriesToSummarize) ?? (branch ? latestSuccessfulAnswerOf(branch) : undefined);
+
+	rememberSummarySeat(ctx, holders, answered, "tree");
+};
+
+/**
+ * After a tree navigation: a branch summary that landed clears its seat's marks; a
+ * navigation with no summary clears nothing. Recorded switch selections are dropped too:
+ * their model_change counts belonged to the branch left behind.
+ */
+const onSessionTree = (event: SessionTreeEvent, ctx: ExtensionContext): void => {
+	selectionBeforeSwitch.delete(sessionKeyOf(ctx));
+
+	if (!event.summaryEntry) {
+		summarySeats.delete(sessionKeyOf(ctx));
+
+		return;
+	}
+
+	clearSummarySeatMarks(ctx, event.fromExtension === true);
+};
+
 /** This session's seat turn, when the router state pi keeps on its branch holds one. */
 const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefined => {
 	const branch = branchOf(ctx);
@@ -3904,27 +2709,29 @@ const sessionSeatTurnOf = (ctx: ExtensionContext, role: string): number | undefi
 };
 
 /**
- * The model display pi's own footer shows, as the chains-model text, for the model a
- * handler's ctx selects now: the provider in parentheses, the model or role id,
- * " • <level>" for a reasoning model (" • thinking off" at the off level), and for a
- * Chain role, " → <model> • <level>" naming its serving seat. Pi shows the provider only
- * when several are available and the line fits; the status always shows it, so a footer
- * add-on can place the display whole. Its thinking level is the level the handler was called
- * for when it names one (a thinking-level change), else the ctx's. The model and level named
- * after the arrow are always the serving seat's, never the latest successful answer's: a
- * routed seat's arrow shows from the moment its request goes out, and a seat that failed stays
- * named from the record until another request is routed or another model or role is selected.
- * A predicted seat's arrow shows only when the conversation already holds a successful answer,
- * whichever role or hand-picked model gave it — with none, the role stands alone until the
- * first request goes out, while the usage text already names the predicted seat's login — and
- * with no serving seat at all, as when no seat may take a request, the role stands alone too.
- * The text is gray, in pi-chains' own ANSI, as the usage status is. Undefined when no model is
- * selected, or the ctx has gone stale, so publishing becomes a clear that never throws.
+ * Publish one session's chains-model status from its ctx, clearing it when no model is
+ * selected. Only a TUI session publishes: a session with no interface (print or RPC mode)
+ * publishes nothing, as the usage status does. It never throws, so a stale ctx or a status
+ * pi refuses becomes no status, never a stopped session. The text itself is the footer part's
+ * (lib/chain/footer.ts); this adapter only reads what it needs from the live ctx: the model,
+ * its thinking level, the session's serving seat, and whether a predicted seat may be named —
+ * only when the conversation already holds a successful answer, which only this ctx's branch
+ * can say.
  */
-const modelStatusTextOf = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): string | undefined => {
+const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): void => {
+	if (modeOf(ctx) !== "tui") {return;}
+
 	const model = selectedModelOf(ctx);
 
-	if (!model) {return undefined;}
+	if (!model) {
+		try {
+			ctx.ui.setStatus(MODEL_STATUS_KEY, undefined);
+		} catch {
+			// A status that cannot be published never stops the session.
+		}
+
+		return;
+	}
 
 	let level: ThinkingLevel | undefined = thinkingLevel;
 
@@ -3936,34 +2743,11 @@ const modelStatusTextOf = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel)
 		}
 	}
 
-	let text = `(${model.provider}) ${model.id}`;
-
-	if (model.reasoning === true) {
-		text += level === undefined || level === "off" ? " • thinking off" : ` • ${level}`;
-	}
-
-	if (model.provider === "chain") {
-		const serving = servingSeatOf(sessionKeyOf(ctx), model);
-
-		if (serving && (!serving.predicted || latestSuccessfulAnswerOf(branchOf(ctx) ?? []))) {
-			text += ` → ${serving.model} • ${serving.thinking}`;
-		}
-	}
-
-	return `${ANSI_GRAY}${text}${ANSI_RESET}`;
-};
-
-/**
- * Publish one session's chains-model status from its ctx, clearing it when no model is
- * selected. Only a TUI session publishes: a session with no interface (print or RPC mode)
- * publishes nothing, as the usage status does. It never throws, so a stale ctx or a status
- * pi refuses becomes no status, never a stopped session.
- */
-const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): void => {
-	if (modeOf(ctx) !== "tui") {return;}
+	const serving = servingSeatOf(sessionKeyOf(ctx), model);
+	const showServing = serving !== undefined && (!serving.predicted || latestSuccessfulAnswerOf(branchOf(ctx) ?? []) !== undefined);
 
 	try {
-		ctx.ui.setStatus(MODEL_STATUS_KEY, modelStatusTextOf(ctx, thinkingLevel));
+		ctx.ui.setStatus(MODEL_STATUS_KEY, modelStatusText(model, level, serving, showServing));
 	} catch {
 		// A status that cannot be published never stops the session.
 	}
@@ -4019,39 +2803,6 @@ const plannedDestination = (
 };
 
 /**
- * The account a hand-picked model runs on: its provider, when pi-chains can map the model to an
- * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), a Muse
- * Code API (whose plan offers no usage endpoint, so its usage stays unknown), an OpenCode Go or
- * Token Harbor base URL (their accounts are known by that URL, never by name), or Antigravity, whose usage
- * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
- * other model, so the status clears instead of naming an account pi-chains knows nothing about.
- */
-const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
-	if (model.provider === "antigravity") {return model.provider;}
-
-	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API || model.api === MUSE_CODE_API) {return model.provider;}
-
-	const baseUrl = model.baseUrl ?? "";
-
-	if (baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
-
-	if (baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {return model.provider;}
-
-	return undefined;
-};
-
-/**
- * The seat turn the next session to reach a seat group would take, read from the shared file
- * without taking it: the preview a fresh pane shows is the choice the router will make when
- * the request goes out, and taking the turn early would spend it on a pane that may never
- * send the request — the router still takes its own turn, and stores it on the branch, when
- * it routes. A session that starts between this peek and that route takes the intervening
- * turn instead, so the preview can name the other seat; the text corrects itself when the
- * router sends the request, to the seat it chose.
- */
-const peekSeatTurn = (mode: ExtensionMode | undefined): number => readTurn(readAccountsFile(mode).seatTurns) ?? 0;
-
-/**
  * The seat a Chain role's next request from the person would go to, by the same choice the
  * router makes for such a request: climb to a higher entry that may take it, stay on the seat
  * that answered last while its account may take it, then round the Chain in the router's order —
@@ -4072,7 +2823,7 @@ const nextChainSeat = (
 	unavailable: UnavailableMarks,
 	previous: SeatRef | undefined,
 	turn: number | undefined,
-	mode: ExtensionMode | undefined,
+	mode: ExtensionContext["mode"] | undefined,
 ): SeatRef | undefined => {
 	const now = Date.now();
 
@@ -4109,7 +2860,7 @@ const publishCurrentFooterStatuses = (ctx: ExtensionContext, live: LiveChains, s
 	const captured = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	servingSeats.delete(sessionKey);
+	clearServingSeat(sessionKey);
 
 	// usage-bar's file may have changed: its planned marks apply before the account the Chain would route to is worked out.
 	applyUsageBarFile(captured, live.moveThresholds, Date.now());
@@ -4132,7 +2883,7 @@ const publishCurrentFooterStatuses = (ctx: ExtensionContext, live: LiveChains, s
 				const { model: seatModel, thinking } = entries[chosen.entry];
 
 				account = accountAt(entries, chosen);
-				servingSeats.set(sessionKey, { role: model.id, login: account, model: seatModel, thinking, predicted: true });
+				replaceServingSeat(sessionKey, { role: model.id, login: account, model: seatModel, thinking, predicted: true });
 			}
 		}
 	} else if (model) {
@@ -4159,12 +2910,13 @@ type PlannedMove = {
 type PendingPlannedMoves = Map<string, PlannedMove>;
 
 /**
- * The planned move this session owes on the person's next message, when the seat that answered
- * last carries a live planned mark (and no used-up mark, which takes precedence) and another
- * seat or entry may take the request. The last successful answer on the branch names that seat,
- * so a session idle on the account when another session's reading set the mark is found the same
- * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
- * else to go.
+ * The planned move this session owes on the person's next message, when the seat that
+ * answered last is held back by a live planned mark (a used-up mark still standing
+ * takes precedence, as isPlannedBlocked says) and another seat or entry may take the
+ * request. The last successful answer on the branch names that seat, so a session idle
+ * on the account when another session's reading set the mark is found the same way as
+ * one whose own last turn set it. Undefined when the session has no such seat, or
+ * nowhere else to go.
  */
 const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMove, "compacted"> | undefined => {
 	const model = ctx.model;
@@ -4192,13 +2944,11 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	const file = readAccountsFile(ctx.mode);
 	const planned = plannedMarksOf(file);
 	const account = limitAt(ctx.modelRegistry, entries, seat);
-	const mark = planned[account];
-
-	if (!mark || mark.resetsAt <= now) {return undefined;}
-
 	const marks = marksOf(file);
 
-	if (isUsedUp(marks, account, now)) {return undefined;}
+	if (!isPlannedBlocked(planned, marks, account, now)) {return undefined;}
+
+	const mark = planned[account];
 
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
@@ -4494,15 +3244,21 @@ const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers
  * with no mark counts as due now and wins over a marked account's later reset time: at the
  * stop every account carried a mark, so a missing one means another pane answered on that
  * account and cleared it, and waiting for the remaining marks — or, when every mark was
- * cleared, for nothing at all — would leave the pane stopped while usage is back. A seat
- * marked unavailable is the exception: it never carried a used-up mark to be cleared, so
- * its missing mark says nothing about usage coming back, and it never counts as due now;
- * and a used-up reset time that has already passed contributes nothing from it either,
- * because usage being back does not unmark the seat — arming a timer for a past time
- * would fire at once, re-stop on the same mark, and fire again without end. An
- * unavailable mark carries no reset time and sets no timer of its own; a used-up mark
- * on another seat of the role still sets the timer at its reset time, as at the settle,
- * and so does a used-up mark with a reset time still ahead on the marked seat itself.
+ * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ * A seat the route cannot use is the exception: one marked unavailable, one outside
+ * its Token Harbor plan, or one whose model this folder does not have. Such a seat
+ * never counts as due now — for a marked seat its missing mark says nothing about usage
+ * coming back, and a seat outside the plan or without its model can take no request
+ * whatever its usage — and a used-up reset time that has already passed contributes
+ * nothing from it either, because that time coming does not make the seat usable:
+ * arming a timer for a past time would fire at once, re-stop on the same marks, and
+ * fire again without end. An expired mark now stays in the shared file until a request
+ * answers on its login (pi-chains-okq.28.5), so this guard is what keeps such a mark
+ * from arming that loop; a plan refusal does not clear it either, because it is not
+ * an answer. An unavailable mark carries no reset time and sets no timer of its own;
+ * a used-up mark on another seat of the role still sets the timer at its reset time,
+ * as at the settle, and so does a used-up mark with a reset time still ahead on such
+ * a seat itself.
  */
 const scheduleResumeTimer = (
 	pi: ExtensionAPI,
@@ -4528,13 +3284,13 @@ const scheduleResumeTimer = (
 		for (const [seat, seatAccount] of item.seats.entries()) {
 			const account = limitKeyOf(ctx.modelRegistry, seatAccount, item.model);
 			const at = { entry, seat };
-			const markedUnavailable = isUnavailableSeat(unavailable, entries, at);
+			const unusableSeat = isExcludedSeat(unavailable, entries, at) || !hasModel(ctx.modelRegistry, entries, at);
 			const markedReset = marks[account]?.resetsAt;
 			let resetsAt: number | undefined;
 
 			if (markedReset !== undefined) {
-				if (!(markedUnavailable && markedReset <= now)) {resetsAt = markedReset;}
-			} else if (missingMark === "due now" && !markedUnavailable) {
+				if (!(unusableSeat && markedReset <= now)) {resetsAt = markedReset;}
+			} else if (missingMark === "due now" && !unusableSeat) {
 				resetsAt = now;
 			}
 
@@ -4620,7 +3376,7 @@ const onSessionStart = (
 	// registered-model list is complete now, extension models included.
 	writeRegisteredModels(ctx);
 	// Both footer texts describe the seat the next request will go to from the start, before
-	// any request; modelStatusTextOf says when the model text names it.
+	// any request; the model text says when it names the seat.
 	publishCurrentFooterStatuses(ctx, live);
 
 	const role = usageStopRoleOf(ctx, live);
@@ -4680,6 +3436,25 @@ const onModelSelect = (
 	live: LiveChains,
 ): void => {
 	const sessionKey = sessionKeyOf(ctx);
+
+	// Remember what was selected before this switch, keyed by the branch's model_change
+	// count just after it: pi appends the switch's entry before emitting this event, so
+	// the count names this switch among the branch's. A compaction announcement reads the
+	// first recording past its snapshot's count (see announcedSelectionOf).
+	if (event.previousModel) {
+		const branch = branchOf(ctx);
+
+		if (branch) {
+			let recorded = selectionBeforeSwitch.get(sessionKey);
+
+			if (!recorded) {
+				recorded = new Map();
+				selectionBeforeSwitch.set(sessionKey, recorded);
+			}
+
+			recorded.set(modelChangeCountOf(branch), { provider: event.previousModel.provider, id: event.previousModel.id });
+		}
+	}
 
 	// The displays follow the selection at once: a hand-picked model, or another role.
 	// The usage text switches to the new model's account before any request goes out on
@@ -4755,7 +3530,7 @@ const onBeforeAgentStart = (
 	pending: PendingPlannedMoves,
 ): BeforeAgentStartEventResult | undefined => {
 	// Before the run's first request, the status still describes the serving seat record as it
-	// stands, predicted or routed; modelStatusTextOf says when the text names that seat.
+	// stands, predicted or routed; the model text says when it names that seat.
 	publishModelStatus(ctx);
 
 	if (event.messageType !== "user") {return undefined;}
@@ -4803,15 +3578,20 @@ const onBeforeAgentStart = (
 };
 
 /**
- * Mark one seat's usage limit used up until `resetsAt`, log the mark, and ask pi for one more
- * request so the next seat or entry answers. Undefined when the mark cannot be written:
- * without it the next request would reach the same used-up account again, so the turn stops.
+ * Mark one seat's usage limit used up, as one refusal description says: when the login is
+ * tried again, whether that time was given or guessed, and why. Log the mark — its line
+ * carries the reason, whether the time was given or guessed, and the provider's raw
+ * reason name where there is one, never the whole refusal event — and ask pi for one more
+ * request so the next seat or entry answers. The words on screen and on standard error
+ * are the held-back wording for that description, with today's words on what the session
+ * does next after them. Undefined when the mark cannot be written: without it the next
+ * request would reach the same used-up account again, so the turn stops.
  */
-const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, resetsAt: number): AgentBeforeSettleEventResult | undefined => {
+const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, refusal: UsageLimitDescription): AgentBeforeSettleEventResult | undefined => {
 	const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 
 	try {
-		markUsedUp(limitKey, resetsAt, ctx.mode);
+		markUsedUp(limitKey, refusal, ctx.mode);
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
@@ -4821,20 +3601,32 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
 		return undefined;
 	}
 
-	logRoutingEvent({ event: "mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt });
+	const details: RoutingEventDetails = {
+		event: "mark_set",
+		role,
+		...capturedOf(ctx),
+		from: routingSeatOf(entries, seat),
+		to: null,
+		resetsAt: refusal.resetsAt,
+		resetSource: refusal.resetSource,
+	};
 
-	const resetsAtText = new Date(resetsAt).toISOString();
+	if (refusal.reason !== undefined) {details.reason = refusal.reason;}
 
-	if (ctx.mode !== "tui") {
-		console.error(`chains: ${limitLabel(limitKey)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
-	}
+	if (refusal.rawReason !== undefined) {details.rawReason = refusal.rawReason;}
+
+	logRoutingEvent(details);
+
+	const lines = heldBackMoveLines(limitKey, refusal, role);
+
+	if (ctx.mode !== "tui") {console.error(lines.stderr);}
 
 	return {
 		entries: [
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${limitLabel(limitKey)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				content: lines.session,
 				display: true,
 			},
 		],
@@ -4912,12 +3704,33 @@ const onBeforeSettle = async (
 			return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		return markSeatUsedUp(ctx, model.id, entries, seat, allowance?.resetAt ?? Date.now() + DEFAULT_RESET);
+		// Through the one refusal description, as for every provider: the allowance
+		// check's reset time counts only where it lies ahead, and a reset already past
+		// (this Mac's clock ahead of Token Harbor's) falls through to the guess instead
+		// of expiring the mark as written and hammering the login without end.
+		const refusal = usageLimitDescription({ message: last.errorMessage, now: Date.now(), resetsAt: allowance?.resetAt });
+
+		return markSeatUsedUp(ctx, model.id, entries, seat, refusal);
 	}
 
-	if (!isUsageLimit(last.errorMessage)) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+	// This seat's own pending refusal, from its stream event or its response headers:
+	// taken now, so no later request can use it. A workspace out of credits or at its
+	// spending cap is a usage limit even when pi's reduced sentence does not say so; any
+	// other refusal is one only when the error text says the login ran out.
+	const pending = takePendingRefusal(sessionKeyOf(ctx), accountAt(entries, seat), entries[seat.entry].model);
+	const namedCreditsOrCap = pending?.reason === "credits" || pending?.reason === "spending_cap";
 
-	return markSeatUsedUp(ctx, model.id, entries, seat, resetAfter(last.errorMessage, Date.now()));
+	if (!isUsageLimit(last.errorMessage) && !namedCreditsOrCap) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+
+	const description = usageLimitDescription({
+		message: last.errorMessage,
+		now: Date.now(),
+		resetsAt: pending?.resetsAt,
+		windows: pending?.windows,
+		rawReason: pending?.rawReason,
+	});
+
+	return markSeatUsedUp(ctx, model.id, entries, seat, description);
 };
 
 export default function chains(pi: ExtensionAPI): void {
@@ -4980,8 +3793,24 @@ export default function chains(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
 	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
+	// A summary that gets through proves its login works: the seat expected to serve it is
+	// remembered before it is made and cleared when it lands, for a compaction and a branch
+	// summary alike. A failed or cancelled compaction drops the remembered seat and clears
+	// nothing, so its login stays marked until a request answers on it.
+	pi.on("session_before_compact", (event, ctx) => onSessionBeforeCompact(event, ctx, holders));
+	pi.on("session_compact", (event, ctx) => onSessionCompact(event, ctx));
+	pi.on("session_compact_failed", (_event, ctx) => {
+		summarySeats.delete(sessionKeyOf(ctx));
+	});
+	pi.on("session_before_tree", (event, ctx) => onSessionBeforeTree(event, ctx, holders));
+	pi.on("session_tree", (event, ctx) => onSessionTree(event, ctx));
+	// A new turn drops every refusal this session still holds: one held at a turn's start
+	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
+	// and a later failure must be described by its own request alone.
+	pi.on("turn_start", (_event, ctx) => dropSessionPendingRefusals(sessionIdOf(ctx) ?? ""));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("provider_stream_event", (event, ctx) => onProviderStreamEvent(event, ctx, live));
 	pi.on("before_provider_request", (event, ctx) => onBeforeProviderRequest(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, pi, live, pendingMoves, resumes));
 	// The person typing a command pi never shows as input cancels a pending resume timer
@@ -4999,7 +3828,12 @@ export default function chains(pi: ExtensionAPI): void {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
-		servingSeats.delete(sessionKey);
+
+		dropSessionPendingRefusals(sessionKey);
+
+		clearServingSeat(sessionKey);
+		summarySeats.delete(sessionKey);
+		selectionBeforeSwitch.delete(sessionKey);
 		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);
 		clearResumeTimer(resumes.timers, sessionKey);

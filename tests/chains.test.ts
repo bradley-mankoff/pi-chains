@@ -29,9 +29,19 @@ const registrationConflictExtension = join(root, "tests", "fixtures", "registrat
 const beforeModelChangeExtension = join(root, "tests", "fixtures", "before-model-change.ts");
 const servingExtension = join(root, "tests", "fixtures", "serving-recorder.ts");
 const loopingExtension = join(root, "tests", "fixtures", "looping.ts");
+const branchSummaryExtension = join(root, "tests", "fixtures", "branch-summary.ts");
+const extensionCompactionExtension = join(root, "tests", "fixtures", "extension-compaction.ts");
+const extensionBranchSummaryExtension = join(root, "tests", "fixtures", "extension-branch-summary.ts");
+const directInBeforeCompactExtension = join(root, "tests", "fixtures", "direct-in-before-compact.ts");
+const twoSessionsScript = join(root, "tests", "fixtures", "two-sessions.ts");
+const twoSessionsCompactScript = join(root, "tests", "fixtures", "two-sessions-compact.ts");
+const twoSessionsRateLimitsScript = join(root, "tests", "fixtures", "two-sessions-rate-limits.ts");
 
 /** The preload every test pi carries so it stops itself when its test run ends, even stuck in a loop (pi-chains-okq.26.1). */
 const strayPiWatch = join(root, "tests", "fixtures", "stray-pi-watch.cjs");
+
+/** The preload a test that waits out a long timer carries beside the watcher: pi's clock jumps forward when such a timer is armed, so the timer fires as it does when its time comes (tests/fixtures/clock-forward.cjs). */
+const clockForward = join(root, "tests", "fixtures", "clock-forward.cjs");
 
 /**
  * The cached-compaction add-on these tests load beside the Chains extension, where this Mac
@@ -57,8 +67,8 @@ const chains = {
 	scout: [{ model: "test/alpha", thinking: "max" }],
 };
 
-/** The Mac's account marks as the shared file holds them: when each account resets and was last tried. */
-type SharedMarks = Record<string, { resetsAt: string; triedAt?: string }>;
+/** The Mac's account marks as the shared file holds them: when each account resets and was last tried, and whether the reset was given or guessed and why the login was refused, when the mark carries them. */
+type SharedMarks = Record<string, { resetsAt: string; triedAt?: string; resetSource?: string; reason?: string }>;
 
 /** One JSON value the test writes to a file: settings and the shared file hold only JSON. */
 type JsonValue = string | number | boolean | null | Array<JsonValue> | { [key: string]: JsonValue };
@@ -97,6 +107,8 @@ type RoutingLine = {
 	to: RoutingSeat | null;
 	reason?: string;
 	resetsAt?: string;
+	resetSource?: string;
+	rawReason?: string;
 	utilization?: number;
 	serviceTier?: string;
 };
@@ -217,8 +229,8 @@ const inAnHour = (): string => new Date(Date.now() + HOUR_MS).toISOString();
 const bothSeatsUsedUp = (model: string): Record<string, string> =>
 	Object.fromEntries(SEATS.map((seat) => [`${seat}/${model}`, limitFor(seat).message]));
 
-/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. */
-type StatusRecord = { key: string; text: string | null };
+/** One `ctx.ui.setStatus` call the recording interface stub saw: its key and text, null when the status was cleared. A two-sessions-in-one-process fixture also names the session that published it. */
+type StatusRecord = { key: string; text: string | null; session?: string };
 
 /** What one pi process printed, asked its provider, and wrote to its session and the Mac's marks. */
 type PiOutput = {
@@ -278,6 +290,12 @@ type Options = {
 	routingLog?: string;
 	/** The headers the test provider reports with each response, by "provider/model"; a list gives one set per response. */
 	headers?: Record<string, { headers: Record<string, string> } | Array<{ headers: Record<string, string> }>>;
+	/** The raw provider stream events the test provider emits through pi's hook, by "provider/model"; a list gives one event per request. */
+	streamEvents?: Record<string, JsonValue | Array<JsonValue>>;
+	/** How long the test provider waits after emitting a model's stream event, in milliseconds, by "provider/model": holds that request in flight while another runs beside it. */
+	streamEventDelaysByModel?: Record<string, number>;
+	/** How long the test provider waits before emitting a model's stream event, in milliseconds, by "provider/model": holds the event itself back while another session runs beside it. */
+	streamEventBeforeDelaysByModel?: Record<string, number>;
 	/** Logins whose provider never reports a response, as the Muse Code and Antigravity bridges do not. */
 	silentLogins?: Array<string>;
 	/** Planned marks to put in the shared file before the session starts. */
@@ -292,6 +310,16 @@ type Options = {
 	serving?: ServingListenerMode;
 	/** Load the notice fixture, whose /notice command sends a custom message with triggerTurn, as the Factory's Notices start a Manager's turns. */
 	notice?: boolean;
+	/** Load the branch-summary fixture, whose /branchsummary command navigates to the first user message with a summary of the branch left behind. */
+	branchSummary?: boolean;
+	/** Load the extension-compaction fixture, which makes its own compaction summary on the model that answered last ("supply"), cancels the compaction ("cancel"), or sends its request and then returns nothing so pi makes the summary itself ("fail"). */
+	extensionCompaction?: "supply" | "cancel" | "fail";
+	/** Load the extension-compaction fixture before the Chains extension, so its session_before_compact handler runs first, as pi's package order can arrange. */
+	extensionCompactionBeforeChains?: boolean;
+	/** Load the extension-branch-summary fixture, which makes its own branch summary on the model that answered last in the branch being summarized. */
+	extensionBranchSummary?: boolean;
+	/** Load the direct-in-before-compact fixture, which makes a direct request to chain/scout inside its session_before_compact handler, then lets pi summarise itself. */
+	directInBeforeCompact?: boolean;
 	/** The prompt-cache read, in tokens, the test provider reports on every answer, as a warm cache does. */
 	cacheRead?: number;
 	/** How long, in milliseconds, the probe tool waits when it runs. */
@@ -304,6 +332,8 @@ type Options = {
 	payloadModel?: string;
 	/** Resume this session file instead of starting a new session, as pi --session does. */
 	sessionFile?: string;
+	/** The model a resumed session is started with, as pi --session --model does; chain/work when unset. */
+	sessionModel?: string;
 	/** The folder the pi process starts in, when a test starts it inside a project repo in the workspace. */
 	cwd?: string;
 	/** The payload OpenCode Go's usage service returns, for a test that gives an opencode-go answer a rolling reading. */
@@ -330,6 +360,8 @@ type Options = {
 	registrationConflicts?: boolean;
 	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
 	loopReadyFile?: string;
+	/** Carry the clock-forward preload, so a long timer this pi arms (a timed resume twenty minutes out) fires almost at once on a jumped clock instead of being waited out. */
+	clockForward?: boolean;
 	/** How long the single-pi helper waits for pi before stopping it, in milliseconds; 60_000 when absent. */
 	timeoutMs?: number;
 };
@@ -591,6 +623,12 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 
 	if (options.headers) {writeFileSync(join(dir, "headers.json"), JSON.stringify(options.headers));}
 
+	if (options.streamEvents) {writeFileSync(join(dir, "stream-events.json"), JSON.stringify(options.streamEvents));}
+
+	if (options.streamEventDelaysByModel) {writeFileSync(join(dir, "stream-event-delays.json"), JSON.stringify(options.streamEventDelaysByModel));}
+
+	if (options.streamEventBeforeDelaysByModel) {writeFileSync(join(dir, "stream-event-before-delays.json"), JSON.stringify(options.streamEventBeforeDelaysByModel));}
+
 	if (options.silentLogins) {writeFileSync(join(dir, "silent-logins.json"), JSON.stringify(options.silentLogins));}
 
 	if (options.recordStatus) {workspace.statusLog = join(dir, "statuses.jsonl");}
@@ -634,7 +672,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// start, so a status the Chains extension publishes at its own session start is
 	// recorded too, not only the ones published after an answer.
 	const recorderFirst = options.recordStatus ? ["-e", statusRecorderExtension] : [];
-	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, "-e", chainsExtension];
+	const loadFixtureBeforeChains = Boolean(options.extensionCompactionBeforeChains && options.extensionCompaction && !options.fromPiFolder);
+	const fixtureBeforeChains = loadFixtureBeforeChains ? ["-e", extensionCompactionExtension] : [];
+	const extensions = options.fromPiFolder ? [...recorderFirst, "-e", testProvider] : ["-ne", ...recorderFirst, "-e", testProvider, ...fixtureBeforeChains, "-e", chainsExtension];
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
@@ -646,6 +686,22 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (workspace.directModel) {
 		extensions.push("-e", directRequestExtension);
+	}
+
+	if (options.branchSummary) {
+		extensions.push("-e", branchSummaryExtension);
+	}
+
+	if (options.extensionCompaction && !loadFixtureBeforeChains) {
+		extensions.push("-e", extensionCompactionExtension);
+	}
+
+	if (options.extensionBranchSummary) {
+		extensions.push("-e", extensionBranchSummaryExtension);
+	}
+
+	if (options.directInBeforeCompact) {
+		extensions.push("-e", directInBeforeCompactExtension);
 	}
 
 	if (options.registrationConflicts) {
@@ -686,12 +742,16 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		CHAINS_TEST_LOG: requestLog,
 		CHAINS_TEST_FAILURES: join(workspace.dir, "failures.json"),
 		CHAINS_TEST_HEADERS: join(workspace.dir, "headers.json"),
+		CHAINS_TEST_STREAM_EVENTS: join(workspace.dir, "stream-events.json"),
+		CHAINS_TEST_STREAM_EVENT_SIGNAL: join(workspace.dir, "stream-events-signal.txt"),
+		CHAINS_TEST_STREAM_EVENT_DELAY_BY_MODEL: join(workspace.dir, "stream-event-delays.json"),
+		CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL: join(workspace.dir, "stream-event-before-delays.json"),
 		CHAINS_TEST_SILENT_LOGINS: join(workspace.dir, "silent-logins.json"),
 	};
 
 	// Every pi these helpers start carries the watcher, which Node loads before pi's own
 	// code and which stops pi once any of these pids is gone (pi-chains-okq.26.1).
-	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"`.trim();
+	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"${options.clockForward ? ` --require "${clockForward}"` : ""}`.trim();
 	env.CHAINS_TEST_RUN_PIDS = testRunPids().join(",");
 
 	if (options.loopReadyFile) {env.CHAINS_TEST_LOOP_READY_FILE = options.loopReadyFile;}
@@ -767,6 +827,9 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		delete env.CHAINS_TEST_BEFORE_MODEL_CHANGE_MODE;
 		delete env.CHAINS_TEST_BEFORE_MODEL_CHANGE_LOG;
 	}
+
+	if (options.extensionCompaction) {env.CHAINS_TEST_EXTENSION_COMPACTION_MODE = options.extensionCompaction;}
+	else {delete env.CHAINS_TEST_EXTENSION_COMPACTION_MODE;}
 
 	if (options.beforeModelChange === "hang") {env.CHAINS_TEST_SUMMARY_HANG = "1";}
 	else {delete env.CHAINS_TEST_SUMMARY_HANG;}
@@ -874,6 +937,30 @@ const runPiTogetherIn = (
 		}),
 	);
 
+/**
+ * Run two pi sessions in one Node process (tests/fixtures/two-sessions.ts by default,
+ * launched with the same environment a pi launch carries): the first session's request
+ * is held in flight by the provider after its stream event while the second runs to its
+ * answer, so their refusals are pending at the same time in one process. The requests
+ * log, marks and routing log are read back exactly as for a pi process.
+ */
+const runTwoSessionsIn = (workspace: Workspace, options: Options = {}, script: string = twoSessionsScript): PiOutput => {
+	const launch = launchPiIn(workspace, [], options);
+
+	const result = spawnSync("node", ["--experimental-strip-types", "--no-warnings", script], {
+		cwd: launch.cwd,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+		env: launch.env,
+		timeout: options.timeoutMs ?? 60_000,
+		killSignal: "SIGKILL",
+	});
+
+	if (!options.expectFailure) {assert.equal(result.status, 0, result.stderr || result.stdout);}
+
+	return outputOfLaunch(workspace, launch, result.status, result.stdout, result.stderr);
+};
+
 /** Wait the given number of milliseconds, for a test that lets a reset time pass while a session sits idle. */
 const sleep = async (ms: number): Promise<void> => {
 	await new Promise((resolve) => {
@@ -891,7 +978,9 @@ const runPiRpcIn = async (
 	workspace: Workspace,
 	steps: Array<
 		| { prompt: string; after?: () => void | Promise<void>; abortAfterMs?: number }
-		| { compact: true; after?: () => void | Promise<void> }
+		| { compact: true; switchDuring?: { provider: string; modelId: string }; after?: () => void | Promise<void> }
+		| { branchSummary: true; after?: () => void | Promise<void> }
+		| { treeMove: true; after?: () => void | Promise<void> }
 		| { waitForSettled: number; timeoutMs?: number; after?: () => void | Promise<void> }
 		| { waitMs: number; after?: () => void | Promise<void> }
 		| { setModel: { provider: string; modelId: string }; after?: () => void | Promise<void> }
@@ -899,7 +988,7 @@ const runPiRpcIn = async (
 	>,
 	options: Options = {},
 ): Promise<PiOutput> => {
-	const launch = launchPiIn(workspace, options.sessionFile ? ["--mode", "rpc", "--session", options.sessionFile, "--model", "chain/work"] : ["--mode", "rpc", "--model", "chain/work"], options);
+	const launch = launchPiIn(workspace, options.sessionFile ? ["--mode", "rpc", "--session", options.sessionFile, "--model", options.sessionModel ?? "chain/work"] : ["--mode", "rpc", "--model", "chain/work"], options);
 	const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["pipe", "pipe", "pipe"] });
 
 	let buffered = "";
@@ -966,8 +1055,28 @@ const runPiRpcIn = async (
 			} else if ("waitForSettled" in step) {
 				await waitFor(`settled ${step.waitForSettled} times`, () => settled >= step.waitForSettled, step.timeoutMs);
 			} else if ("compact" in step) {
+				const requestsBefore = readJsonLines(launch.requestLog).length;
+
 				child.stdin.write(`${JSON.stringify({ id: `compact-${index}`, type: "compact" })}\n`);
+
+				if (step.switchDuring) {
+					// The summary request has reached the provider and is in flight (the provider
+					// logs it before holding it); switch model inside that flight, as a person
+					// picking another model while a compaction runs would.
+					await waitFor(`summary request of compact-${index} in flight`, () => readJsonLines(launch.requestLog).length > requestsBefore);
+					child.stdin.write(`${JSON.stringify({ id: `switch-${index}`, type: "set_model", provider: step.switchDuring.provider, modelId: step.switchDuring.modelId })}\n`);
+					await waitFor(`answered switch-${index}`, () => records.some((record) => record.id === `switch-${index}`));
+				}
+
 				await waitFor(`answered compact-${index}`, () => records.some((record) => record.id === `compact-${index}`));
+			} else if ("treeMove" in step) {
+				child.stdin.write(`${JSON.stringify({ id: `tree-move-${index}`, type: "prompt", message: "/treefirst" })}\n`);
+				await waitFor(`answered tree-move-${index}`, () => records.some((record) => record.id === `tree-move-${index}`));
+			} else if ("branchSummary" in step) {
+				// The command runs to completion before pi answers its prompt, so the response
+				// record is the navigation's end, summary request and all.
+				child.stdin.write(`${JSON.stringify({ id: `branch-summary-${index}`, type: "prompt", message: "/branchsummary" })}\n`);
+				await waitFor(`answered branch-summary-${index}`, () => records.some((record) => record.id === `branch-summary-${index}`));
 			} else {
 				child.stdin.write(`${JSON.stringify({ id: `prompt-${index}`, type: "prompt", message: step.prompt })}\n`);
 				prompts++;
@@ -1126,15 +1235,15 @@ const readMarks = (path: string): SharedMarks => {
 		Object.entries(parsed.accounts).flatMap(([account, mark]): Array<[string, SharedMarks[string]]> => {
 			if (!isJsonObject(mark) || !("resetsAt" in mark) || typeof mark.resetsAt !== "string") {return [];}
 
-			if ("triedAt" in mark && typeof mark.triedAt === "string") {
-				const retried: [string, SharedMarks[string]] = [account, { resetsAt: mark.resetsAt, triedAt: mark.triedAt }];
+			const read: SharedMarks[string] = { resetsAt: mark.resetsAt };
 
-				return [retried];
-			}
+			if ("triedAt" in mark && typeof mark.triedAt === "string") {read.triedAt = mark.triedAt;}
 
-			const fresh: [string, SharedMarks[string]] = [account, { resetsAt: mark.resetsAt }];
+			if ("resetSource" in mark && typeof mark.resetSource === "string") {read.resetSource = mark.resetSource;}
 
-			return [fresh];
+			if ("reason" in mark && typeof mark.reason === "string") {read.reason = mark.reason;}
+
+			return [[account, read]];
 		}),
 	);
 };
@@ -1158,6 +1267,13 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 			return [[account, planned]];
 		}),
 	);
+};
+
+/** Let one used-up mark's reset time pass in the shared file, as it stands after its time has come and before any answer clears it, keeping the planned marks a test's earlier prompts wrote. */
+const expireMarkInSharedFile = (workspace: Workspace, account: string): void => {
+	writeAccounts(accountsPath(workspace), { [account]: { resetsAt: new Date(Date.now() - 60_000).toISOString(), triedAt: minutesAgo(25) } }, {
+		planned: readPlannedMarks(accountsPath(workspace)),
+	});
 };
 
 /** The Mac's unavailable marks in the shared file, as written: each login and model to when its seat was last tried. */
@@ -1884,7 +2000,7 @@ test("when both seats are used up and no entry is left, the session stops naming
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /chain\/work is used up/);
 
-	for (const seat of SEATS) {assert.match(run.stderr, new RegExp(`${seat} resets at \\d{4}-`));}
+	for (const seat of SEATS) {assert.match(run.stderr, new RegExp(`${seat} refused the request and gave no reset time\\. Trying it again at about \\d{2}:\\d{2}`));}
 });
 
 test("a seat that runs out mid-session moves the session to the same model on the other seat, and it stays there", () => {
@@ -1999,7 +2115,7 @@ test("when the watchdog Chain's first entry's account is marked used up, a reque
 		[limit.account, limit.model, "max"],
 		["test", "beta", "high"],
 	]);
-	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until`));
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} refused the request and gave no reset time`));
 });
 
 test("a watchdog role removed from the Chains file disappears from the running session's model list while kept roles keep working", async () => {
@@ -2324,7 +2440,14 @@ for (const limit of recordedLimits) {
 		);
 		const recorded = run.session.filter((entry) => entry.type === "custom_message");
 		assert.equal(recorded.length, 1);
-		assert.match(recorded[0].content ?? "", new RegExp(`${limit.account} .*used up`));
+		// A reset the message names keeps today's wording; one it does not name is called
+		// a guess, with the local time the mark holds.
+
+		if (limit.reset.kind === "clock") {
+			assert.match(recorded[0].content ?? "", new RegExp(`the account ${limit.account} is used up until ${String(run.accounts[limit.account]).replaceAll(".", String.raw`\.`)}\\. Carry on with the work`));
+		} else {
+			assert.match(recorded[0].content ?? "", new RegExp(`${limit.account} refused the request and gave no reset time\\. Trying it again at about ${localTimeOf(run.accounts[limit.account] ?? "")}\\. Carry on with the work`));
+		}
 	});
 }
 
@@ -2340,6 +2463,1473 @@ test("a usage-limit message that names no reset time marks the account for 20 mi
 	// again from 20:40 UTC, so the mark outlived the outage by 40 minutes. Twenty minutes expires
 	// with the observed recovery instead; the 15-minute retry (pi-chains-1tg) still probes sooner.
 	assertReset(run.accounts[limit.account], { kind: "minutes", minutes: 20 });
+});
+
+/** The recorded Codex refusal event's shape (tests/fixtures/codex-refusal.json says where it came from): a wrapped error event with the rate-limit headers beside the error. */
+type CodexRefusalEvent = {
+	type: string;
+	status?: number;
+	error: { type?: string; code?: string; message?: string; plan_type?: string; resets_at?: number; resets_in_seconds?: number };
+	headers: Record<string, string | number>;
+};
+
+const codexRefusalFixture: unknown = JSON.parse(readFileSync(join(root, "tests", "fixtures", "codex-refusal.json"), "utf8"));
+
+/** Whether a value is one Codex refusal event of the fixture's shape. */
+const isCodexRefusalEvent = (value: unknown): value is CodexRefusalEvent =>
+	isJsonObject(value) && "type" in value && value.type === "error" && "error" in value && isJsonObject(value.error) && "headers" in value && isJsonObject(value.headers);
+
+const refusalEventTemplate = ((): CodexRefusalEvent => {
+	assert.ok(isJsonObject(codexRefusalFixture) && "event" in codexRefusalFixture && isCodexRefusalEvent(codexRefusalFixture.event));
+
+	return codexRefusalFixture.event;
+})();
+
+/** A Codex refusal event of the fixture's shape, with the given error fields and headers set: an undefined value removes the field, as a refusal that names no reset time does. */
+const codexRefusalEvent = (error: Partial<CodexRefusalEvent["error"]>, headers: Record<string, string | number | undefined>): JsonValue => {
+	const event = structuredClone(refusalEventTemplate);
+
+	if ("type" in error) {
+		if (error.type === undefined) {delete event.error.type;}
+		else {event.error.type = error.type;}
+	}
+
+	if ("code" in error) {
+		if (error.code === undefined) {delete event.error.code;}
+		else {event.error.code = error.code;}
+	}
+
+	if ("message" in error) {
+		if (error.message === undefined) {delete event.error.message;}
+		else {event.error.message = error.message;}
+	}
+
+	if ("plan_type" in error) {
+		if (error.plan_type === undefined) {delete event.error.plan_type;}
+		else {event.error.plan_type = error.plan_type;}
+	}
+
+	if ("resets_at" in error) {
+		if (error.resets_at === undefined) {delete event.error.resets_at;}
+		else {event.error.resets_at = error.resets_at;}
+	}
+
+	if ("resets_in_seconds" in error) {
+		if (error.resets_in_seconds === undefined) {delete event.error.resets_in_seconds;}
+		else {event.error.resets_in_seconds = error.resets_in_seconds;}
+	}
+
+	for (const [name, value] of Object.entries(headers)) {
+		if (value === undefined) {delete event.headers[name];}
+		else {event.headers[name] = value;}
+	}
+
+	return event;
+};
+
+/** A Codex rate_limits event in the published shape (tests/fixtures/codex-rate-limits.json says where it came from). */
+type CodexRateLimitsEvent = {
+	type: string;
+	plan_type?: string;
+	metered_limit_name?: string;
+	limit_name?: string;
+	rate_limits: { primary: JsonValue; secondary: JsonValue };
+	credits?: JsonValue;
+};
+
+const codexRateLimitsFixture: unknown = JSON.parse(readFileSync(join(root, "tests", "fixtures", "codex-rate-limits.json"), "utf8"));
+
+/** Whether a value is one Codex rate_limits event of the fixture's shape. */
+const isCodexRateLimitsEvent = (value: unknown): value is CodexRateLimitsEvent =>
+	isJsonObject(value) && "type" in value && value.type === "codex.rate_limits" && "rate_limits" in value && isJsonObject(value.rate_limits);
+
+const rateLimitsEventTemplate = ((): CodexRateLimitsEvent => {
+	assert.ok(isJsonObject(codexRateLimitsFixture) && "event" in codexRateLimitsFixture && isCodexRateLimitsEvent(codexRateLimitsFixture.event));
+
+	return codexRateLimitsFixture.event;
+})();
+
+/** One Codex window, as the rate_limits event writes it: how much is used, the window's length in minutes and when it resets (epoch seconds). A field set to a wrong-typed value stands in for a malformed window. */
+type CodexRateLimitWindow = { used_percent: JsonValue; window_minutes?: JsonValue; reset_at?: JsonValue };
+
+/** A Codex rate_limits event of the fixture's shape, with the given primary and secondary windows (null for a window the event does not carry) and only the limit fields named in limitFields (none by default: the client's default codex limit). */
+const codexRateLimitsEvent = (
+	primary: CodexRateLimitWindow | null,
+	secondary: CodexRateLimitWindow | null,
+	limitFields: Partial<Pick<CodexRateLimitsEvent, "metered_limit_name" | "limit_name">> = {},
+): JsonValue => {
+	const event = structuredClone(rateLimitsEventTemplate);
+
+	event.rate_limits = { primary, secondary };
+	delete event.metered_limit_name;
+	delete event.limit_name;
+	Object.assign(event, limitFields);
+
+	return event;
+};
+
+/** The local HH:MM a guessed reset time is worded with, for the instant a mark holds. */
+const localTimeOf = (iso: string): string => {
+	const at = new Date(Date.parse(iso));
+
+	return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+};
+
+test("a Codex refusal event with a reset time holds the login back until exactly that time, in today's wording (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const resetsAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+	const windowResetAt = resetsAt + 3600;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: resetsAt, plan_type: "plus-secret-plan" },
+				{
+					"x-codex-primary-used-percent": "100.0",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "rate_limit_reached",
+				},
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const expected = new Date(resetsAt * 1000).toISOString();
+		assert.equal(run.marks[limit.account]?.resetsAt, expected);
+		assert.equal(run.marks[limit.account]?.resetSource, "given");
+		assert.equal(run.marks[limit.account]?.reason, "window");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until ${expected.replaceAll(".", String.raw`\.`)}`));
+		const recorded = run.session.filter((entry) => entry.type === "custom_message");
+		assert.equal(recorded.length, 1);
+		assert.match(recorded[0].content ?? "", new RegExp(`the account ${limit.account} is used up until ${expected.replaceAll(".", String.raw`\.`)}` + String.raw`\. Carry on with the work`));
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].resetsAt, expected);
+		assert.equal(marks[0].reason, "window");
+		assert.equal(marks[0].resetSource, "given");
+		assert.equal(marks[0].rawReason, "rate_limit_reached");
+		assert.doesNotMatch(readFileSync(routingPath(workspace), "utf8"), /plus-secret-plan/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex refusal event with no reset time but full windows holds the login back until the latest full window's reset (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const fiveHourResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+	const weeklyResetAt = fiveHourResetAt + 3 * 3600;
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: undefined },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": fiveHourResetAt,
+					"x-codex-secondary-used-percent": "100",
+					"x-codex-secondary-window-minutes": 10_080,
+					"x-codex-secondary-reset-at": weeklyResetAt,
+				},
+			),
+		},
+	});
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const expected = new Date(weeklyResetAt * 1000).toISOString();
+	assert.equal(run.marks[limit.account]?.resetsAt, expected);
+	assert.equal(run.marks[limit.account]?.resetSource, "given");
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until ${expected.replaceAll(".", String.raw`\.`)}`));
+});
+
+test("Codex response headers reporting full windows hold the login back until the latest full window's reset (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const fiveHourResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+	const weeklyResetAt = fiveHourResetAt + 3 * 3600;
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		headers: {
+			[`${limit.account}/${limit.model}`]: {
+				headers: {
+					// The later reset sits in the primary slot and the earlier in the secondary:
+					// the latest full window wins, by its time and not by its position.
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": "300",
+					"x-codex-primary-reset-at": String(weeklyResetAt),
+					"x-codex-secondary-used-percent": "100",
+					"x-codex-secondary-window-minutes": "10080",
+					"x-codex-secondary-reset-at": String(fiveHourResetAt),
+				},
+			},
+		},
+	});
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const expected = new Date(weeklyResetAt * 1000).toISOString();
+	assert.equal(run.marks[limit.account]?.resetsAt, expected);
+	assert.equal(run.marks[limit.account]?.resetSource, "given");
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until ${expected.replaceAll(".", String.raw`\.`)}`));
+});
+
+test("the error text \"You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.\" holds the login back for 29 minutes as a given time (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min." },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+	assert.ok(marked >= before + 29 * 60_000 && marked <= after + 29 * 60_000, `the mark is ${marked - before} ms after the run started, not about 29 minutes`);
+	assert.equal(run.marks[limit.account]?.resetSource, "given");
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until ${String(run.marks[limit.account]?.resetsAt).replaceAll(".", String.raw`\.`)}`));
+});
+
+test("a Codex refusal with no time at all is tried again after 20 minutes, and the guess is called one (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+	assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+	assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+	assert.equal(run.accounts[limit.account], run.marks[limit.account]?.resetsAt);
+	const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} refused the request and gave no reset time\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+	const recorded = run.session.filter((entry) => entry.type === "custom_message");
+	assert.equal(recorded.length, 1);
+	assert.match(recorded[0].content ?? "", new RegExp(`${limit.account} refused the request and gave no reset time\\. Trying it again at about ${about}\\. Carry on with the work; the session continues`));
+});
+
+test("a bare GoUsageLimitError with no time at all is tried again after 20 minutes, and the guess is called one (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("opencode-go GoUsageLimitError");
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+	assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+	assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+	const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} refused the request and gave no reset time\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+});
+
+test("when every login is held back by a guessed time, the used-up line still begins chain/<role> is used up and calls the time a guess (pi-chains-okq.28.1)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		failures: { "codex-a/terra": limitFor("codex-a").message },
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"], { expectFailure: true });
+
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		assert.notEqual(run.status, 0);
+		const about = localTimeOf(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chain/work is used up: codex-a refused the request and gave no reset time\\. Trying it again at about ${about}`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an unknown Codex reason name is treated as a full window, and the mark_set line carries it without the whole event (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: undefined, plan_type: "plus-secret-plan" },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "some_future_reason",
+				},
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const expected = new Date(windowResetAt * 1000).toISOString();
+		assert.equal(run.marks[limit.account]?.resetsAt, expected);
+		assert.equal(run.marks[limit.account]?.reason, "window");
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "window");
+		assert.equal(marks[0].resetSource, "given");
+		assert.equal(marks[0].rawReason, "some_future_reason");
+		assert.equal(marks[0].resetsAt, expected);
+		const logText = readFileSync(routingPath(workspace), "utf8");
+		assert.doesNotMatch(logText, /plus-secret-plan/);
+		assert.doesNotMatch(logText, /resets_in_seconds/);
+		assert.doesNotMatch(logText, /"event":\{"type":"error"\}/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a mark written without the new fields still holds its login back, in today's wording (pi-chains-okq.28.1)", () => {
+	const resetsAt = inAnHour();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		accounts: { "codex-a": { resetsAt, triedAt: new Date().toISOString() } },
+		expectFailure: true,
+	});
+
+	assert.deepEqual(run.requests, []);
+	assert.notEqual(run.status, 0);
+	assert.match(run.stderr, new RegExp(`chain/work is used up: codex-a resets at ${resetsAt.replaceAll(".", String.raw`\.`)}`));
+});
+
+test("two sessions in one process never use each other's refusal (pi-chains-okq.28.1)", () => {
+	const resetA = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+	const resetB = resetA + 3600;
+
+	// Both sessions run on the same login and model, so only the session part of a
+	// pending refusal's key keeps their refusals apart: the first request the provider
+	// sees (the first session's, signalled before the second prompts) carries resetA,
+	// the second (the second session's) resetB.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+			scout: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+		},
+		streamEvents: {
+			"codex-a/terra": [codexRefusalEvent({ resets_at: resetA }, {}), codexRefusalEvent({ resets_at: resetB }, {})],
+		},
+		// Each session's refusal is held in flight by the provider for 2.5 seconds after
+		// its stream event, so both refusals — same login, same model, different
+		// sessions — are pending in this one process at the same time. A pending slot
+		// without the session in its key would hand the first session the second's
+		// reset time here. The login and model parts of the key are the shared design's;
+		// within one session a held refusal is consumed, replaced or cleared per
+		// request (see the carry-over tests below), so no second login's refusal is
+		// ever held beside it in one session to be told apart.
+		streamEventDelaysByModel: { "codex-a/terra": 2500 },
+	});
+
+	try {
+		const run = runTwoSessionsIn(workspace);
+
+		// The interleaving itself: the first session's codex-a request arrives first,
+		// the second session's codex-a request arrives while the first is still held
+		// in flight, and each session then continues on test/beta in settle order.
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+		]);
+		// Both sessions marked the same login in turn: the first settle wrote resetA,
+		// the second resetB — in that order in the routing log, whichever wrote last
+		// stands in the shared file.
+		const markSets = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.deepEqual(markSets.map((line) => line.resetsAt), [new Date(resetA * 1000).toISOString(), new Date(resetB * 1000).toISOString()]);
+		assert.equal(run.marks["codex-a"]?.resetsAt, new Date(resetB * 1000).toISOString());
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex refusal out of credits names the credits, holds the login back 20 minutes as a guess, and moves on (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: Math.floor((Date.now() + 2 * HOUR_MS) / 1000) },
+				{ "x-codex-rate-limit-reached-type": "workspace_member_credits_depleted" },
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const after = Date.now();
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+		assert.equal(run.marks[limit.account]?.reason, "credits");
+		const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account}: the workspace is out of credits\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].rawReason, "workspace_member_credits_depleted");
+		assert.equal(marks[0].resetSource, "guessed");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex refusal at its spending cap names the cap, holds the login back 20 minutes as a guess, and moves on (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: Math.floor((Date.now() + 2 * HOUR_MS) / 1000) },
+				{ "x-codex-rate-limit-reached-type": "workspace_owner_usage_limit_reached" },
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const after = Date.now();
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+		assert.equal(run.marks[limit.account]?.reason, "spending_cap");
+		const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account}: the workspace is at its spending cap\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "spending_cap");
+		assert.equal(marks[0].rawReason, "workspace_owner_usage_limit_reached");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("pi's own \"Try again in ~0 min.\" wording is not a time in the future, so the login takes the 20-minute guess (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: "You have hit your ChatGPT usage limit (plus plan). Try again in ~0 min." },
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+	assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+	assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+});
+
+test("a refusal event whose resets_at is already past falls through to the full window's reset (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: Math.floor((Date.now() - 5000) / 1000), resets_in_seconds: 0 },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+				},
+			),
+		},
+	});
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	assert.equal(run.marks[limit.account]?.resetsAt, new Date(windowResetAt * 1000).toISOString());
+	assert.equal(run.marks[limit.account]?.resetSource, "given");
+});
+
+test("a full window in a refusal event that names no reset time does not invent one: the login takes the 20-minute guess (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: undefined },
+				{
+					"x-codex-primary-used-percent": "100.0",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": undefined,
+					"x-codex-secondary-used-percent": "53",
+					"x-codex-secondary-window-minutes": 10_080,
+					"x-codex-secondary-reset-at": Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000),
+				},
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const after = Date.now();
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+		const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account} refused the request and gave no reset time\\. Trying it again at about ${about}`));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("HTTP headers reporting a full weekly window with no reset-at do not invent a week's hold: the login takes the 20-minute guess (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		headers: {
+			[`${limit.account}/${limit.model}`]: {
+				headers: {
+					"x-codex-primary-used-percent": "53",
+					"x-codex-primary-window-minutes": "300",
+					"x-codex-primary-reset-at": String(Math.floor((Date.now() + 2 * HOUR_MS) / 1000)),
+					"x-codex-secondary-used-percent": "100",
+					"x-codex-secondary-window-minutes": "10080",
+				},
+			},
+		},
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+	assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+	assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+});
+
+test("an unknown reason name in the refusal event's body reaches the mark_set line (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const resetsAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: resetsAt, code: "some_future_code", type: undefined },
+				{ "x-codex-rate-limit-reached-type": undefined },
+			),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		assert.equal(run.marks[limit.account]?.resetsAt, new Date(resetsAt * 1000).toISOString());
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "window");
+		assert.equal(marks[0].rawReason, "some_future_code");
+		assert.equal(marks[0].resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("the plain published refusal shape, with only error.type naming the reason, reaches the mark_set line (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const resetsAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent({ resets_at: resetsAt }, { "x-codex-rate-limit-reached-type": undefined }),
+		},
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "window");
+		assert.equal(marks[0].rawReason, "usage_limit_reached");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed-response refusal event with no headers keeps the windows its HTTP headers reported (pi-chains-okq.28.1)", () => {
+	const limit = limitFor("codex-a");
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		headers: {
+			[`${limit.account}/${limit.model}`]: {
+				headers: {
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": "300",
+					"x-codex-primary-reset-at": String(windowResetAt),
+				},
+			},
+		},
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: {
+				type: "response.failed",
+				response: { error: { code: "usage_limit_reached", message: "The usage limit has been reached" } },
+			},
+		},
+	});
+
+	assertReached(run, [
+		[limit.account, limit.model, "high"],
+		[limit.fallback.account, limit.fallback.model, "max"],
+	]);
+	assert.equal(run.marks[limit.account]?.resetsAt, new Date(windowResetAt * 1000).toISOString());
+	assert.equal(run.marks[limit.account]?.resetSource, "given");
+});
+
+test("a hand-picked refusal left pending does not describe a later failure on the same login (pi-chains-okq.28.1)", async () => {
+	const resets72h = Math.floor((Date.now() + 72 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: { "codex-a/terra": [codexRefusalEvent({ resets_at: resets72h }, {})] },
+	});
+
+	let thirdBefore = 0;
+	let thirdAfter = 0;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			// Request 1, hand-picked: refused with a reset 72 hours out. No Chain settle
+			// consumes it, because no Chain marked anything.
+			{ prompt: "say hello" },
+			// Request 2, hand-picked again: answers. Nothing from request 1 may survive it.
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.", after: 2 } }));
+					thirdBefore = Date.now();
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			// Request 3, on the Chain: refused with a text naming 29 minutes and no event.
+			{ prompt: "say hello", after: () => { thirdAfter = Date.now(); } },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		const marked = Date.parse(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.ok(marked >= thirdBefore + 29 * 60_000 && marked <= thirdAfter + 29 * 60_000, `the mark is ${marked - thirdBefore} ms after request 3 began, not about 29 minutes (a stale 72-hour refusal would read about 72 hours)`);
+		assert.equal(run.marks["codex-a"]?.resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stale credits reason left pending does not mark a later ordinary failure used up (pi-chains-okq.28.1)", async () => {
+	const windowResetAt = String(Math.floor((Date.now() + 2 * HOUR_MS) / 1000));
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		// The third request's ordinary error is one pi would otherwise retry twice on
+		// the same seat before the Chain settles it; one attempt is the behaviour judged here.
+		settings: { retry: { enabled: false } },
+		headers: {
+			// Request 1's headers name a workspace out of credits; request 2 answers at
+			// 10 percent; request 3's headers name nothing.
+			"codex-a/terra": [
+				{ headers: { "x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted", "x-codex-primary-used-percent": "100", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": windowResetAt } },
+				{ headers: { "x-codex-primary-used-percent": "10", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": windowResetAt } },
+				{ headers: {} },
+			],
+		},
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			{ prompt: "say hello" },
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "Codex server error: overloaded", after: 2 } }));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say hello" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.equal(run.marks["codex-a"], undefined, "an ordinary failure was marked used up from a stale credits reason");
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a").length, 0);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a 72-hour refusal left pending does not reach a later refusal answered between them (pi-chains-okq.28.4)", async () => {
+	const resets72h = Math.floor((Date.now() + 72 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: { "codex-a/terra": [codexRefusalEvent({ resets_at: resets72h }, {})] },
+		// The login never reports a response, so no response event can overwrite the held
+		// refusal: only its clearings (the answering turn's, and the next turn's start) keep
+		// the first request's refusal from describing the third request's mark.
+		silentLogins: ["codex-a"],
+	});
+
+	let thirdBefore = 0;
+	let thirdAfter = 0;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			// Request 1, hand-picked: refused with a reset 72 hours out. No Chain settle
+			// consumes it, because no Chain marked anything.
+			{ prompt: "say hello" },
+			// Request 2, hand-picked again: answers. Nothing from request 1 may survive it.
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.", after: 2 } }));
+					thirdBefore = Date.now();
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			// Request 3, on the Chain: refused with a text naming 29 minutes and no event.
+			{ prompt: "say hello", after: () => { thirdAfter = Date.now(); } },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		const marked = Date.parse(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.ok(marked >= thirdBefore + 29 * 60_000 && marked <= thirdAfter + 29 * 60_000, `the mark is ${marked - thirdBefore} ms after request 3 began, not about 29 minutes (a stale 72-hour refusal would read about 72 hours)`);
+		assert.equal(run.marks["codex-a"]?.resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a 72-hour refusal left pending does not reach a later refusal with no answer between them (pi-chains-okq.28.4)", async () => {
+	const resets72h = Math.floor((Date.now() + 72 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: { "codex-a/terra": [codexRefusalEvent({ resets_at: resets72h }, {})] },
+		// Silent, as above: no response event overwrites the held refusal, and no answer
+		// intervenes, so only the clearing at the start of the later turn keeps the first
+		// request's 72-hour refusal out of the second request's mark.
+		silentLogins: ["codex-a"],
+	});
+
+	let secondBefore = 0;
+	let secondAfter = 0;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "codex-a", modelId: "terra" } },
+			{
+				prompt: "say hello",
+				after: () => {
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({ "codex-a/terra": { message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~29 min.", after: 1 } }));
+					secondBefore = Date.now();
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say hello", after: () => { secondAfter = Date.now(); } },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", null],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+		const marked = Date.parse(run.marks["codex-a"]?.resetsAt ?? "");
+		assert.ok(marked >= secondBefore + 29 * 60_000 && marked <= secondAfter + 29 * 60_000, `the mark is ${marked - secondBefore} ms after request 2 began, not about 29 minutes (a stale 72-hour refusal would read about 72 hours)`);
+		assert.equal(run.marks["codex-a"]?.resetSource, "given");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response and is the Chain's only login, a workspace out of credits stops the pane and the timed resume carries it on by itself twenty minutes later (pi-chains-okq.28.4)", async () => {
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		// Refused once, so the resume's request at the guessed time answers.
+		failures: { "codex-a/terra": { message: limitFor("codex-a").message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": codexRefusalEvent(
+				{ resets_at: windowResetAt },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+				},
+			),
+		},
+		silentLogins: ["codex-a"],
+	});
+
+	try {
+		// The clock-forward preload stands in for the twenty minutes: when the resume
+		// timer is armed, pi's clock jumps to its time and the timer fires, so the
+		// session carries on by itself here instead of in real time.
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitForSettled: 2, timeoutMs: 20_000 }, { waitMs: 500 }], { clockForward: true });
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		const lines = readRoutingLog(workspace);
+		const marks = lines.filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1, JSON.stringify(lines));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].rawReason, "workspace_owner_credits_depleted");
+		assert.equal(marks[0].resetSource, "guessed");
+		// The credits refusal takes the twenty-minute guess, not the refusal's own reset
+		// time or its full window's, both two hours out.
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		const about = localTimeOf(marks[0].resetsAt ?? "");
+		assert.match(JSON.stringify(run.session), new RegExp(`chain/work is used up: codex-a: the workspace is out of credits\\. Trying it again at about ${about}`));
+		// The timed resume was armed for the guessed time, fired with nothing typed, and
+		// its request was answered on the same login, clearing the mark.
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.equal(timerSets.length, 1, JSON.stringify(lines));
+		assert.equal(timerSets[0].resetsAt, marks[0].resetsAt);
+		assert.equal(timerSets[0].to?.account, "codex-a");
+		const fired = lines.filter((line) => line.event === "resume_fired");
+		assert.equal(fired.length, 1, JSON.stringify(lines));
+		assert.equal(fired[0].to?.account, "codex-a");
+		assert.ok(JSON.stringify(run.session).includes("Usage is back on codex-a; carrying on"), JSON.stringify(run.session));
+		assert.equal(run.marks["codex-a"], undefined, "the answering resume request left the mark standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("on a login that reports no HTTP response, a workspace at its spending cap is named as the cap (pi-chains-okq.28.4)", () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: chainFor(limit) }),
+		failures: { [`${limit.account}/${limit.model}`]: limit.message },
+		streamEvents: {
+			[`${limit.account}/${limit.model}`]: codexRefusalEvent(
+				{ resets_at: windowResetAt },
+				{
+					"x-codex-primary-used-percent": "100",
+					"x-codex-primary-window-minutes": 300,
+					"x-codex-primary-reset-at": windowResetAt,
+					"x-codex-rate-limit-reached-type": "workspace_member_usage_limit_reached",
+				},
+			),
+		},
+		silentLogins: ["codex-a"],
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const after = Date.now();
+
+		assertReached(run, [
+			[limit.account, limit.model, "high"],
+			[limit.fallback.account, limit.fallback.model, "max"],
+		]);
+		const marked = Date.parse(run.marks[limit.account]?.resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.equal(run.marks[limit.account]?.resetSource, "guessed");
+		assert.equal(run.marks[limit.account]?.reason, "spending_cap");
+		const about = localTimeOf(run.marks[limit.account]?.resetsAt ?? "");
+		assert.match(run.stderr, new RegExp(`chains: ${limit.account}: the workspace is at its spending cap\\. Trying it again at about ${about}\\. Continuing on chain/work`));
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.equal(marks.length, 1);
+		assert.equal(marks[0].reason, "spending_cap");
+		assert.equal(marks[0].rawReason, "workspace_member_usage_limit_reached");
+		assert.equal(marks[0].resetSource, "guessed");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a credits refusal whose full five-hour window resets later is tried again at the guessed time, and leaves for the planned account once its answer clears the mark (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: windowResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+				// The refused login's answering try reports its five-hour window still past the move threshold.
+				codexRateLimitsEvent({ used_percent: 100, window_minutes: 300, reset_at: windowResetAt }, null),
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			// Still inside the twenty minutes: the second login answers.
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+				},
+			},
+			// The guessed time has passed, though the mark still stands in the file: the refused login is tried.
+			{ prompt: "say once more" },
+			// Its answer cleared the used-up mark, so the planned mark now holds it back as before.
+			{ prompt: "say goodbye" },
+		]);
+
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+		]);
+
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].rawReason, "workspace_owner_credits_depleted");
+		assert.equal(marks[0].resetSource, "guessed");
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		const plannedMoves = readRoutingLog(workspace).filter((line) => line.event === "planned_move");
+		assert.equal(plannedMoves.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(plannedMoves[0].from?.account, "codex-a");
+		assert.equal(plannedMoves[0].to?.account, "test");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a credits refusal over HTTP whose full five-hour window resets later is tried again at the guessed time (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const before = Date.now();
+	const windowResetAt = String(Math.floor((Date.now() + 2 * HOUR_MS) / 1000));
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		headers: {
+			"codex-a/terra": [
+				{
+					headers: {
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": "300",
+						"x-codex-primary-reset-at": windowResetAt,
+					},
+				},
+				{ headers: { "x-codex-primary-used-percent": "10", "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": windowResetAt } },
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+				},
+			},
+			{ prompt: "say once more" },
+		]);
+
+		const after = Date.now();
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].resetSource, "guessed");
+		const marked = Date.parse(marks[0].resetsAt ?? "");
+		assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(Number(windowResetAt) * 1000).toISOString(), utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refusal that gives its own reset time is tried again at that time, though its full five-hour window resets later (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const givenResetAt = Math.floor((Date.now() + 20 * 60_000) / 1000);
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: givenResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "rate_limit_reached",
+					},
+				),
+			],
+		},
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].resetsAt, new Date(givenResetAt * 1000).toISOString());
+		assert.equal(marks[0].resetSource, "given");
+		assert.equal(marks[0].reason, "window");
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a credits refusal is tried again at the guessed time when usage-bar's file reports its five-hour window as full (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		// The refusal itself reports no window: usage-bar's file is the one that reports the login's five-hour window as full.
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: undefined },
+					{
+						"x-codex-primary-used-percent": undefined,
+						"x-codex-primary-window-minutes": undefined,
+						"x-codex-primary-reset-at": undefined,
+						"x-codex-secondary-used-percent": undefined,
+						"x-codex-secondary-window-minutes": undefined,
+						"x-codex-secondary-reset-at": undefined,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later usage-bar snapshot would bring it.
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
+		]),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => {
+					assert.ok(workspace.stateHome);
+					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
+						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
+					])));
+				},
+			},
+			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
+			{ prompt: "say once more" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set" && line.from?.account === "codex-a");
+		assert.equal(marks.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(marks[0].reason, "credits");
+		assert.equal(marks[0].resetSource, "guessed");
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: windowResetsAt, utilization: 100 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refused login whose time has come is still tried when another login is marked used up first (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetAt = Math.floor((Date.now() + 2 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+				// A third login that can answer, so the planned mark alone would send the last prompt there:
+				// only the refused login's mark surviving the second login's marking brings it back first.
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: windowResetAt },
+					{
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": 300,
+						"x-codex-primary-reset-at": windowResetAt,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					// The guessed time passes, then the second login is refused on its own and marked used up:
+					// that marking happens before the refused login is tried again.
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({
+						"codex-a/terra": { message: limit.message, times: 1 },
+						"test/beta": { message: limit.message, after: 2, times: 1 },
+					}));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.deepEqual(marks.map((line) => line.from?.account), ["codex-a", "test"], JSON.stringify(marks));
+		assert.deepEqual(plannedBeforeRetry, { "codex-a": { resetsAt: new Date(windowResetAt * 1000).toISOString(), utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		assert.ok(run.marks.test !== undefined, "the second login's mark was not left standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a refused login whose time has come is still tried when another login is marked first and a full usage-bar reading arrives afterwards (pi-chains-okq.28.5)", async () => {
+	const limit = limitFor("codex-a");
+	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+			scout: [{ model: "test/beta", thinking: "max" }],
+		}),
+		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
+		// The refusal reports no window and usage-bar starts low, so no planned mark stands when its time passes.
+		streamEvents: {
+			"codex-a/terra": [
+				codexRefusalEvent(
+					{ resets_at: undefined },
+					{
+						"x-codex-primary-used-percent": undefined,
+						"x-codex-primary-window-minutes": undefined,
+						"x-codex-primary-reset-at": undefined,
+						"x-codex-secondary-used-percent": undefined,
+						"x-codex-secondary-window-minutes": undefined,
+						"x-codex-secondary-reset-at": undefined,
+						"x-codex-rate-limit-reached-type": "workspace_owner_credits_depleted",
+					},
+				),
+			],
+		},
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
+		]),
+	});
+
+	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				prompt: "say again",
+				after: () => {
+					plannedBeforeRetry = readPlannedMarks(accountsPath(workspace));
+					expireMarkInSharedFile(workspace, "codex-a");
+					writeFileSync(join(workspace.dir, "failures.json"), JSON.stringify({
+						"codex-a/terra": { message: limit.message, times: 1 },
+						"test/beta": { message: limit.message, after: 2, times: 1 },
+					}));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{
+				prompt: "say hello",
+				after: () => {
+					// Only now does usage-bar report the refused login's five-hour window as full: its planned
+					// mark is written after the second login's marking, not before it.
+					assert.ok(workspace.stateHome);
+					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
+						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
+					])));
+				},
+			},
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say goodbye" },
+		]);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["test", "beta", "max"],
+			["codex-a", "terra", "high"],
+		]);
+		const marks = readRoutingLog(workspace).filter((line) => line.event === "mark_set");
+		assert.deepEqual(marks.map((line) => line.from?.account), ["codex-a", "test"], JSON.stringify(marks));
+		assert.deepEqual(plannedBeforeRetry, {});
+		assert.deepEqual(run.plannedMarks, { "codex-a": { resetsAt: windowResetsAt, utilization: 100 } });
+		assert.equal(run.marks["codex-a"], undefined);
+		assert.ok(run.marks.test !== undefined, "the second login's mark was not left standing");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Token Harbor allowance reset_at already past takes the 20-minute guess (pi-chains-okq.28.1)", () => {
+	const before = Date.now();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({ work: [seatsEntry("muse-ember-1.1", ["tokenharbor", "opencode-go"])] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_exhausted: true, reset_at: new Date(Date.now() - 5000).toISOString() }),
+	});
+
+	const after = Date.now();
+
+	assertReached(run, [
+		["tokenharbor", "muse-ember-1.1", "high"],
+		["opencode-go", "muse-ember-1.1", "high"],
+	]);
+	const marked = Date.parse(run.marks.tokenharbor?.resetsAt ?? "");
+	assert.ok(marked >= before + 20 * 60_000 && marked <= after + 20 * 60_000, `the mark is ${marked - before} ms after the run started, not about 20 minutes`);
+	assert.equal(run.marks.tokenharbor?.resetSource, "guessed");
 });
 
 const relativeResets: Array<[string, number]> = [
@@ -3984,6 +5574,72 @@ test("a pane restarted after stopping with an unavailable seat and a used-up sea
 	}
 });
 
+test("an expired mark on a seat outside its Token Harbor plan sets no resume timer for a past time, so a stopped pane does not resume without end (pi-chains-okq.28.5)", async () => {
+	const expiredAt = new Date(Date.now() - 60_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { tokenharbor: expiredAt },
+		failures: {
+			"tokenharbor/muse-ember-1.1": TOKEN_HARBOR_MODEL_NOT_IN_PLAN_REFUSAL,
+			"codex-b/terra": limitFor("codex-b").message,
+		},
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }, { waitMs: 2000 }]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["codex-b", "terra", "max"],
+		]);
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.deepEqual(timerSets.map((line) => line.to?.account), ["codex-b", "codex-b"], JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		assert.equal(run.marks.tokenharbor?.resetsAt, expiredAt);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an expired mark on a seat whose model this folder does not have sets no resume timer for a past time, so a stopped pane does not resume without end (pi-chains-okq.28.5)", async () => {
+	const expiredAt = new Date(Date.now() - 60_000).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/not-in-this-folder", thinking: "high" },
+				{ model: "codex-b/terra", thinking: "max" },
+			],
+		}),
+		accounts: { "codex-a": expiredAt },
+		failures: { "codex-b/terra": limitFor("codex-b").message },
+		settings: { retry: { enabled: false } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { prompt: "say again" }, { waitMs: 2000 }]);
+
+		assertReached(run, [["codex-b", "terra", "max"]]);
+		const lines = readRoutingLog(workspace);
+		const timerSets = lines.filter((line) => line.event === "resume_timer_set");
+		assert.deepEqual(timerSets.map((line) => line.to?.account), ["codex-b", "codex-b"], JSON.stringify(lines));
+		assert.equal(lines.filter((line) => line.event === "resume_fired").length, 0, JSON.stringify(lines));
+		assert.doesNotMatch(JSON.stringify(run.session), /Usage is back on/);
+		assert.equal(run.marks["codex-a"]?.resetsAt, expiredAt);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a fall after an ordinary error skips a marked seat that is not due its probe (pi-chains-okq.21.4)", () => {
 	const seededAt = minutesAgo(1);
 
@@ -4146,7 +5802,7 @@ test("a used-up account's notice stays on stderr in print mode, beside the chat 
 		failures: { [`${limit.account}/${limit.model}`]: limit.message },
 	});
 
-	assert.match(run.stderr, new RegExp(`chains: ${limit.account} is used up until`));
+	assert.match(run.stderr, new RegExp(`chains: ${limit.account} refused the request and gave no reset time`));
 	const recorded = run.session.filter((entry) => entry.type === "custom_message");
 	assert.equal(recorded.length, 1);
 });
@@ -4416,7 +6072,7 @@ test("when every account in a Chain is used up, the session stops with an error 
 	assert.match(run.stderr, /chain\/work is used up/);
 
 	for (const limit of [first, second]) {
-		assert.match(run.stderr, new RegExp(`${limit.account} resets at \\d{4}-\\d\\d-\\d\\dT`));
+		assert.match(run.stderr, new RegExp(`${limit.account} refused the request and gave no reset time\\. Trying it again at about \\d{2}:\\d{2}`));
 		assertReset(run.accounts[limit.account], limit.reset);
 	}
 
@@ -5815,6 +7471,874 @@ test("a direct request climbs back to the top entry when the top entry has usage
 		const climbs = readRoutingLog(workspace).filter((line) => line.event === "climb_back");
 		assert.equal(climbs.length, 1);
 		assert.equal(climbs[0].reason, "direct");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes on a login due its retry clears its used-up mark, and the person's next message is answered on it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		// A compaction pi can prepare from this short session: it keeps almost nothing verbatim.
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// The login is marked used up and due its retry probe, as though it was last tried 20 minutes ago.
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		]);
+
+		// The first answer, pi's compaction summary, and the person's next message all go to the one login.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary pi makes on the seat the Chain chose clears that seat's used-up mark, and the person's next message is answered on it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		// The top login starts marked and not due, so the first answer comes from the lower entry.
+		accounts: { "test-a": inAnHour() },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Now the top login is due its retry and the login that answered last is held back
+				// and not due, so the Chain chooses the top login for the branch summary pi makes.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ branchSummary: true },
+			{ prompt: "say again" },
+		], { branchSummary: true });
+
+		// The first answer, pi's branch summary, and the person's next message: the summary and
+		// the next message go to the top login the Chain chose, not the login that answered last.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "branch_summary").length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the chosen login's mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-b"], "the login that answered last was cleared instead of the seat the Chain chose");
+		assert.deepEqual(Object.keys(run.marks), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction an extension supplies clears the marks of the login and model that answered last (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		// The top login starts marked and not due, so the first answer comes from the lower entry:
+		// that login and model are the ones an extension's summary goes to.
+		accounts: { "test-a": inAnHour() },
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Both logins now carry used-up marks, and the login that answered last also carries
+				// an unavailable mark for its model.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+					}, { unavailable: { "test-b/beta": { triedAt: minutesAgo(20) } } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		], { extensionCompaction: "supply" });
+
+		// The extension's summary request goes straight to the login and model that answered last,
+		// outside the router, and the person's next message answers on it again.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-b", "beta", null],
+			["test-b", "beta", "max"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-b"], undefined, "the answering login's used-up mark was still there when the person's next message arrived");
+		assert.equal(run.requests[2].unavailable["test-b/beta"], undefined, "the answering seat's unavailable mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-a"], "the other login's mark was cleared instead of the answering login's");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(run.unavailableMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a summary that gets through clears the unavailable mark of the seat that served it as well, each clearing writing its routing line (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// The one login is marked used up and due its retry, and its seat is also marked
+				// unavailable and due its probe.
+				after: () =>
+					writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }, { unavailable: { "test-a/alpha": { triedAt: minutesAgo(20) } } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the used-up mark was still there when the person's next message arrived");
+		assert.equal(run.requests[2].unavailable["test-a/alpha"], undefined, "the unavailable mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(run.unavailableMarks, {});
+		const lines = readRoutingLog(workspace);
+		const cleared = lines.filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a" && line.from?.model === "alpha");
+		const unavailableCleared = lines.filter((line) => line.event === "unavailable_mark_cleared" && line.from?.account === "test-a" && line.from?.model === "alpha");
+		assert.equal(cleared.length, 1, JSON.stringify(lines));
+		assert.equal(unavailableCleared.length, 1, JSON.stringify(lines));
+		assert.equal(cleared[0].role, "work");
+		assert.equal(unavailableCleared[0].role, "work");
+		assert.equal(cleared[0].session, sessionIdOfRun(run));
+		assert.equal(unavailableCleared[0].session, sessionIdOfRun(run));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction that fails leaves the used-up mark on its login (pi-chains-okq.28.2)", async () => {
+	const seededResetsAt = inAnHour();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		// The first request answers; the compaction summary request after it fails.
+		failures: { "test-a/alpha": { message: "provider overloaded: the server is busy", after: 1 } },
+		settings: { retry: { enabled: false }, compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: seededResetsAt, triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(run.marks["test-a"]?.resetsAt, seededResetsAt, "the failed compaction cleared the mark");
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction cancelled before its summary leaves the used-up mark on its login (pi-chains-okq.28.2)", async () => {
+	const seededResetsAt = inAnHour();
+	const seededTriedAt = minutesAgo(20);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: seededResetsAt, triedAt: seededTriedAt } }),
+			},
+			{ compact: true },
+		], { extensionCompaction: "cancel" });
+
+		// No summary request went out: the compaction was cancelled at its start.
+		assertReached(run, [["test-a", "alpha", "high"]]);
+		assert.equal(run.session.filter((entry) => entry.type === "compaction").length, 0, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.deepEqual(run.marks, { "test-a": { resetsAt: seededResetsAt, triedAt: seededTriedAt } });
+		assert.equal(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a").length, 0, JSON.stringify(readRoutingLog(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("in one process with two sessions on two logins, a compaction clears only the summarised session's login (pi-chains-okq.28.2)", () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Each request to these models carries a held stream event: the first session's
+		// compaction summary waits 4 seconds after its event while the second session
+		// routes and answers on its own login inside that wait (1.5 seconds).
+		streamEvents: { "test-a/alpha": { type: "held" }, "test-b/beta": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 4000, "test-b/beta": 1500 },
+	});
+
+	try {
+		const run = runTwoSessionsIn(workspace, {}, twoSessionsCompactScript);
+
+		// Each session's first answer, the first session's compaction summary, the second
+		// session's answer beside it, and the first session's next message.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.deepEqual(run.marks, {});
+		// The second login's own clearing landed at its turn's end, while the summary was
+		// still in flight; the first login's clearing followed at the compaction's end.
+		const clearedAccounts = readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account);
+		assert.deepEqual(clearedAccounts, ["test-b", "test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary an extension supplies clears the marks of the login and model that answered last in the branch being summarized (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		accounts: { "test-a": inAnHour() },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+					}),
+			},
+			{ branchSummary: true },
+			{ prompt: "say again" },
+		], { branchSummary: true, extensionBranchSummary: true });
+
+		// The extension's summary request goes straight to the login and model that answered
+		// last in the branch being summarized, and the person's next message answers there again.
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-b", "beta", null],
+			["test-b", "beta", "max"],
+		]);
+		const summaries = run.session.filter((entry) => entry.type === "branch_summary");
+		assert.equal(summaries.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(summaries[0].fromHook, true, "the branch summary did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-b"], undefined, "the answering login's mark was still there when the person's next message arrived");
+		assert.ok(run.requests[2].accounts["test-a"], "the other login's mark was cleared instead of the answering login's");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes still clears its login when the person switches model while it runs (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// The summary request is held in flight after its stream event, so the model can be
+		// switched to another role while pi's compaction is running.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		]);
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		const cleared = readRoutingLog(workspace).filter((line) => line.event === "mark_cleared" && line.from?.account === "test-a");
+		assert.equal(cleared.length, 1, JSON.stringify(readRoutingLog(workspace)));
+		assert.equal(cleared[0].role, "work");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction an extension supplies clears the answering login even when that model was hand-picked at compaction time (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test-a/alpha", thinking: "high" }] }),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The same physical model, hand-picked: no Chain role is selected when the
+			// extension makes its summary on the login that answered last.
+			{ setModel: { provider: "test-a", modelId: "alpha" } },
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "supply" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, true, "the compaction did not come from the extension through pi");
+		assert.equal(run.requests[2].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes on a hand-picked model clears that model's login, not the login that answered earlier (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// Both logins are marked used up and not due, as though just tried.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			// The second login's model, hand-picked: pi's own summary goes there, outside the router.
+			{ setModel: { provider: "test-b", modelId: "beta" } },
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		]);
+
+		// The first answer, pi's summary on the hand-picked model, and the next message on
+		// chain/work: it goes to test-b, because only the serving login's mark was cleared
+		// by the summary and test-a's mark still holds its login back.
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-a", "alpha"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a branch summary pi makes on a hand-picked model clears that model's login, not the login that answered earlier (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-a/alpha", thinking: "high" },
+				{ model: "test-b/beta", thinking: "max" },
+			],
+		}),
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ setModel: { provider: "test-b", modelId: "beta" } },
+			{ branchSummary: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { branchSummary: true });
+
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-a", "alpha"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		assert.equal(run.session.filter((entry) => entry.type === "branch_summary").length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.deepEqual(Object.keys(run.marks), ["test-a"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a direct request another extension makes inside its compaction announcement does not take the summary's seat (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			{ compact: true },
+			{ prompt: "say again" },
+		], { directInBeforeCompact: true });
+
+		// The first answer, the announcement-time direct request to chain/scout, pi's own
+		// summary on this session's login, and the person's next message there.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-a"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches to another role while an extension's failing compaction attempt runs, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Every request to this model is held in flight after its stream event, so the
+		// model can be switched while the extension's own attempt is still running:
+		// its request, pi's summary after it fails, and the other answers all wait.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension's attempt sends its request to the login that answered last and
+			// then returns nothing; the switch to chain/scout lands inside that flight.
+			// Pi settles its own summary model before the announcement, so its summary
+			// still goes to the seat the Chain chooses on chain/work.
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail" });
+
+		// The first answer, the extension's failed attempt, pi's own summary, and the
+		// person's next message on chain/work all go to the one login.
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person hand-picks another model while an extension's failing compaction attempt runs, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		// Every request to this model is held in flight after its stream event, so the
+		// model can be hand-picked away while the extension's own attempt is still
+		// running: its request, pi's summary after it fails, and the other answers wait.
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension's attempt sends its request to the login that answered last and
+			// then returns nothing; test-b/beta is hand-picked inside that flight. Pi
+			// settles its own summary model before the announcement, so its summary still
+			// goes to the seat the Chain chooses on chain/work.
+			{ compact: true, switchDuring: { provider: "test-b", modelId: "beta" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches to another role while an extension loaded before pi-chains makes a failing compaction attempt, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// The extension is loaded before pi-chains, so its handler runs first and its
+			// failing attempt is in flight before pi-chains' handler for this compaction
+			// ever runs; the switch to chain/scout lands inside that flight. Pi settled
+			// its own summary model before announcing the compaction, on chain/work.
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person hand-picks another model while an extension loaded before pi-chains makes a failing compaction attempt, pi's own summary still clears the login the Chain chose for it (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500 },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				// test-b is also marked used up and not due: its login served nothing in
+				// this compaction, so its mark must still be there at the end.
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			// The extension is loaded before pi-chains, so pi-chains' handler for this
+			// compaction runs only after its failing attempt; test-b/beta is hand-picked
+			// inside that flight. Pi settled its own summary model before announcing
+			// the compaction, on chain/work.
+			{ compact: true, switchDuring: { provider: "test-b", modelId: "beta" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.equal(run.requests[3].accounts["test-a"], undefined, "the mark was still there when the person's next message arrived");
+		assert.ok(run.requests[3].accounts["test-b"], "the login that served nothing lost its mark");
+		assert.deepEqual(Object.keys(run.marks), ["test-b"]);
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after resuming a session on another role clears the resumed role's login (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+		]);
+
+		assertReached(first, [["test-b", "beta", "max"]]);
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
+		// Resumed on chain/work, although the session was left on chain/scout: pi writes
+		// no model_change for a resumed session's --model, so the branch's last recorded
+		// selection still names scout while pi's summary goes to chain/work.
+
+		const run = await runPiRpcIn(workspace, [
+			{ compact: true },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "chain/work" });
+
+		assertReached(run, [
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after resuming a session on another hand-picked model clears that model's login, not the login recorded before (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "test-a", modelId: "alpha" } },
+			{ prompt: "say hello" },
+		]);
+
+		assert.deepEqual(first.requests.map((request) => [request.provider, request.model]), [["test-a", "alpha"]]);
+		const session = firstSessionFile(workspace);
+
+		// Resumed hand-picking test-b/beta, although the session was left on test-a/alpha:
+		// pi records no model_change for either the resume or a physical-to-physical
+		// change, so the branch's last recorded selection still names test-a.
+		const run = await runPiRpcIn(workspace, [
+			{
+				prompt: "say hello",
+				after: () =>
+					writeAccounts(accountsPath(workspace), {
+						"test-a": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+						"test-b": { resetsAt: inAnHour(), triedAt: new Date().toISOString() },
+					}),
+			},
+			{ compact: true },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "test-b/beta" });
+
+		// Pi's summary goes to the hand-picked test-b/beta it settled on; only that
+		// login's mark goes, so the next message on chain/work answers there too.
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [
+			["test-b", "beta"],
+			["test-b", "beta"],
+			["test-b", "beta"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(Object.keys(run.marks), ["test-a"], "the login that served nothing lost its mark");
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => line.from?.account), ["test-b"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a compaction pi makes after moving in the session tree clears the login of the model still selected (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{
+				prompt: "say again",
+				after: () => writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } }),
+			},
+			// Back to the first answer: the branch now held ends at the scout answer, so
+			// its last recorded selection is scout, although chain/work is still selected.
+			{ treeMove: true },
+			{ compact: true },
+			{ prompt: "say once more" },
+		], { branchSummary: true });
+
+		assertReached(run, [
+			["test-b", "beta", "max"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = run.session.filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("when the person switches model while an extension loaded before pi-chains fails its compaction attempt on a resumed session, pi's own summary still clears the resumed role's login (pi-chains-okq.28.2)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [{ model: "test-a/alpha", thinking: "high" }],
+			scout: [{ model: "test-b/beta", thinking: "max" }],
+		}),
+		settings: { compaction: { keepRecentTokens: 1, reserveTokens: 100 } },
+		streamEvents: { "test-a/alpha": { type: "held" }, "test-b/beta": { type: "held" } },
+		streamEventDelaysByModel: { "test-a/alpha": 2500, "test-b/beta": 2500 },
+	});
+
+	try {
+		const first = await runPiRpcIn(workspace, [
+			{ setModel: { provider: "chain", modelId: "scout" } },
+			{ prompt: "say hello" },
+		]);
+
+		assertReached(first, [["test-b", "beta", "max"]]);
+		const session = firstSessionFile(workspace);
+
+		writeAccounts(accountsPath(workspace), { "test-a": { resetsAt: inAnHour(), triedAt: minutesAgo(20) } });
+		// Resumed on chain/work although the session was left on chain/scout, so the
+		// branch's recorded selection is stale; the extension loaded before pi-chains
+		// makes its attempt on the login that answered last and fails it, and the switch
+		// to chain/scout lands inside that flight. Pi settled its summary on chain/work.
+
+		const run = await runPiRpcIn(workspace, [
+			{ compact: true, switchDuring: { provider: "chain", modelId: "scout" } },
+			{ setModel: { provider: "chain", modelId: "work" } },
+			{ prompt: "say again" },
+		], { sessionFile: session, sessionModel: "chain/work", extensionCompaction: "fail", extensionCompactionBeforeChains: true });
+
+		assertReached(run, [
+			["test-b", "beta", null],
+			["test-a", "alpha", "high"],
+			["test-a", "alpha", "high"],
+		]);
+		const compactions = readJsonLines<SessionLine>(session).filter((entry) => entry.type === "compaction");
+		assert.equal(compactions.length, 1, JSON.stringify(compactions.map((entry) => entry.type)));
+		assert.equal(compactions[0].fromHook, false, "the compaction did not come from pi itself after the extension's attempt failed");
+		assert.deepEqual(run.marks, {});
+		assert.deepEqual(readRoutingLog(workspace).filter((line) => line.event === "mark_cleared").map((line) => [line.role, line.from?.account]), [["work", "test-a"]]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -7811,6 +10335,245 @@ test("after a Codex answer whose 300-minute window carries the reading, the foot
 	}
 });
 
+test("with no HTTP headers and no usage-bar file, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		// The login reports no HTTP response at all, as on pi's normal (websocket) connection:
+		// the event beside the answer is the only source of its numbers.
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				{ used_percent: 42, window_minutes: 300, reset_at: resetSeconds },
+				{ used_percent: 9, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+			),
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event tells its five-hour and weekly windows apart by their length when their positions are swapped (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				// The weekly window in the primary slot, the five-hour one in the secondary:
+				// read by position, the footer would show a 42% week instead of the 5h window.
+				{ used_percent: 10, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+				{ used_percent: 42, window_minutes: 300, reset_at: resetSeconds },
+			),
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("while usage-bar's file is current and covers a Codex login, its five-hour number wins over the rate_limits event's (pi-chains-okq.28.4)", async () => {
+	const resetsAt = new Date(Date.now() + 3 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: plannedResetSeconds() }, null),
+		},
+		usageBar: usageBarSnapshot([
+			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.10, resetsAt, "green")]),
+		]),
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		// The event's 95 percent would have written a planned mark; usage-bar's file wins, so none stands.
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event with a malformed window, then a missing one, changes nothing and breaks no answer (pi-chains-okq.28.4)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: "42", window_minutes: 300, reset_at: plannedResetSeconds() }, null),
+				codexRateLimitsEvent(null, null),
+			],
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		assert.equal(usageStatusOf(run), "\u001b[90mcodex-a 5h usage unknown\u001b[0m");
+		assert.deepEqual(run.plannedMarks, {});
+		assert.deepEqual(run.marks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event for a separate metered limit is not the login's own usage: the earlier reading stands and no planned mark is written (pi-chains-okq.28.4)", async () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+				// A separate metered limit for one model (codex_bengalfox in the published
+				// client's own tests): over HTTP it arrives as x-codex-bengalfox-* headers
+				// and is ignored; in an event it must be ignored the same way, not read
+				// as the login's windows.
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { metered_limit_name: "codex_bengalfox" }),
+			],
+		},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "call the probe tool, then say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-a", "terra", "high"],
+		]);
+		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Codex rate_limits event naming a separate limit only in limit_name is likewise not the login's usage (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye", "say hello again"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": [
+				codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { limit_name: "codex_bengalfox" }),
+				// The default limit named the way the client normalises it still reads:
+				// this third event's 97 percent writes the planned mark.
+				codexRateLimitsEvent({ used_percent: 97, window_minutes: 300, reset_at: resetSeconds }, null, { metered_limit_name: "Codex" }),
+			],
+		},
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+		["codex-a", "terra", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+	assert.equal(run.plannedMarks["codex-a"].utilization, 97);
+});
+
+test("two sessions in one process on two Codex logins each show their own login's rate_limits number (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+			scout: [
+				{ model: "codex-b/terra", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 42, window_minutes: 300, reset_at: resetSeconds }, null),
+			"codex-b/terra": codexRateLimitsEvent({ used_percent: 24, window_minutes: 300, reset_at: resetSeconds }, null),
+		},
+		// The first session's event itself is held back for a fixed 2500 ms, expected to
+		// outlast the second session being routed to codex-b and answered, so an event
+		// credited to the last routed seat would land on the wrong login (see the
+		// fixture). If the second session took longer than that to be routed, the
+		// crossing would not happen and the test would pass without catching it; it
+		// cannot fail falsely for this reason.
+		streamEventBeforeDelaysByModel: { "codex-a/terra": 2500 },
+		recordStatus: true,
+	});
+
+	try {
+		const run = runTwoSessionsIn(workspace, { recordStatus: true }, twoSessionsRateLimitsScript);
+
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "terra", "high"],
+		]);
+
+		const lastUsageOf = (session: string): string | undefined =>
+			run.statuses.filter((record) => record.session === session && record.key === "chains-usage").at(-1)?.text ?? undefined;
+
+		assert.equal(lastUsageOf("first"), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		assert.equal(lastUsageOf("second"), `\u001b[32mcodex-b 5h 24% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("after OpenCode Go's usage check answers, the footer status shows its rolling percent and reset time", async () => {
 	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -8123,6 +10886,32 @@ test("one header reading both sets the footer status and writes the planned mark
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
+});
+
+test("a Codex rate_limits event past the early-move threshold sends the next message to the next login (pi-chains-okq.28.4)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const run = runPi(["-p", "--model", "chain/work", "say hello", "say goodbye"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		// No HTTP response and no headers: the event beside the first answer is its only reading.
+		silentLogins: ["codex-a", "codex-b"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: resetSeconds }, null),
+		},
+	});
+
+	assertReached(run, [
+		["codex-a", "terra", "high"],
+		["codex-b", "sol", "max"],
+	]);
+	assert.deepEqual(Object.keys(run.plannedMarks), ["codex-a"]);
+	assert.equal(run.plannedMarks["codex-a"].utilization, 95);
+	assert.ok(Math.abs(Date.parse(run.plannedMarks["codex-a"].resetsAt) - resetSeconds * 1000) < 1000);
 });
 
 test("switching to a hand-picked model changes the chains-usage text to its account at once, before any request", async () => {
