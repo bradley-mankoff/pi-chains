@@ -62,6 +62,7 @@ type RoutingLine = {
 	resetSource?: ResetSource;
 	rawReason?: string;
 	utilization?: number;
+	windowId?: string;
 	serviceTier?: ServiceTier;
 };
 
@@ -83,6 +84,7 @@ export type RoutingEventDetails = {
 	resetSource?: ResetSource;
 	rawReason?: string;
 	utilization?: number;
+	windowId?: string;
 	serviceTier?: ServiceTier;
 };
 
@@ -183,6 +185,8 @@ export const logRoutingEvent = (details: RoutingEventDetails): void => {
 	if (details.rawReason !== undefined) {line.rawReason = details.rawReason;}
 
 	if (details.utilization !== undefined) {line.utilization = details.utilization;}
+
+	if (details.windowId !== undefined) {line.windowId = details.windowId;}
 
 	if (details.serviceTier !== undefined) {line.serviceTier = details.serviceTier;}
 

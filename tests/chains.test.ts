@@ -10,7 +10,9 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -22,6 +24,7 @@ const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
+const busyMessagesExtension = join(root, "tests", "fixtures", "busy-messages.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 const directRequestExtension = join(root, "tests", "fixtures", "direct-request.ts");
@@ -33,6 +36,7 @@ const branchSummaryExtension = join(root, "tests", "fixtures", "branch-summary.t
 const extensionCompactionExtension = join(root, "tests", "fixtures", "extension-compaction.ts");
 const extensionBranchSummaryExtension = join(root, "tests", "fixtures", "extension-branch-summary.ts");
 const directInBeforeCompactExtension = join(root, "tests", "fixtures", "direct-in-before-compact.ts");
+const standinProviderModule = join(root, "tests", "fixtures", "standin-provider.mjs");
 const twoSessionsScript = join(root, "tests", "fixtures", "two-sessions.ts");
 const twoSessionsCompactScript = join(root, "tests", "fixtures", "two-sessions-compact.ts");
 const twoSessionsRateLimitsScript = join(root, "tests", "fixtures", "two-sessions-rate-limits.ts");
@@ -110,6 +114,7 @@ type RoutingLine = {
 	resetSource?: string;
 	rawReason?: string;
 	utilization?: number;
+	windowId?: string;
 	serviceTier?: string;
 };
 
@@ -342,14 +347,26 @@ type Options = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
 	openCodeGoUsageDelayMs?: number;
-	/** The contents of usage-bar's snapshot file, written under the state folder as bars/usage-bar.json, for a test that gives pi-chains a usage-bar reading. */
-	usageBar?: JsonValue;
+	/** The usage reader's saved file (its `logins` map), written under the state folder as pi-chains/usage.json, for a test that gives pi-chains saved reader readings. */
+	readerUsage?: JsonValue;
+	/** The reply a stand-in `muse` program prints for `muse usage --json`, kept in a payload file the program re-reads each run, for a test that rewrites Muse Code's percent mid-session. */
+	museUsage?: JsonValue;
+	/** The reply a stand-in `agy` program prints for `agy usage --json`, kept in a payload file the program re-reads each run, for a test that gives Gemini its weekly percent. */
+	agyUsage?: JsonValue;
+	/** The payload the stand-in provider part's service answers with (its five-hour percent and reset), kept in a file the test provider re-reads each fetch. */
+	standinUsage?: { percentUsed: number; resetsAt: string };
 	/** The payload Token Harbor's allowance check returns, written for the test provider to answer with: plan_exhausted, exhausted, reset_at. */
 	tokenHarborAllowance?: JsonValue;
 	/** Record every footer status the session publishes, through the recording interface stub. */
 	recordStatus?: boolean;
 	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
 	tuiSettleMs?: number;
+	/** Shorten, in milliseconds, the once-a-minute reader ask a pane with a screen makes, so a test can watch an idle pane ask again without waiting a minute (pi-chains-okq.24.7). */
+	footerRefreshMs?: number;
+	/** Load the busy-messages fixture, sending itself this many follow-up user messages a second apart from session start, so a test's pane stays busy (pi-chains-okq.24.7). */
+	busyMessages?: number;
+	/** Have the TUI driver ask pi to quit after the answer, instead of killing it, so a test can judge that pi exits at once (pi-chains-okq.24.7). */
+	tuiQuitAfterAnswer?: boolean;
 	/** The "provider/model" the model-switch fixture's /pickmodel command picks by hand, as a person picking a model would. */
 	pickModel?: string;
 	/** The thinking level the model-switch fixture's /pickthinking command picks by hand, as a person picking a thinking level would. */
@@ -358,6 +375,10 @@ type Options = {
 	directModel?: string;
 	/** Load the fixture whose physical chain/extra model makes pi throw when a re-read tries to register role "extra" after start-up, as a stale runtime does. */
 	registrationConflicts?: boolean;
+	/** Plant an auth.json holding Claude and Codex logins, so the usage reader finds those logins in this workspace (pi-chains-okq.24.12). */
+	readerLogins?: boolean;
+	/** Point the reader's Claude and Codex checks at a stand-in service on this port (startReaderStandIn), instead of the dead local address every other pi launch uses. */
+	readerStandInPort?: number;
 	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
 	loopReadyFile?: string;
 	/** Carry the clock-forward preload, so a long timer this pi arms (a timed resume twenty minutes out) fires almost at once on a jumped clock instead of being waited out. */
@@ -402,6 +423,16 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The stand-in `muse` program the reader runs, when a test sets one. */
+	museProgram?: string;
+	/** The payload file the stand-in `muse` re-reads on each run, when a test sets one. */
+	museUsageFile?: string;
+	/** The stand-in `agy` program the reader runs, when a test sets one. */
+	agyProgram?: string;
+	/** The payload file the stand-in `agy` re-reads on each run, when a test sets one. */
+	agyUsageFile?: string;
+	/** The payload file the stand-in provider part's service answers from, when a test sets one. */
+	standinUsageFile?: string;
 	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
 	openCodeGoUsageLog: string;
 	/** The file each request to Token Harbor's allowance check is logged to, one line each, so a test can count them. */
@@ -426,13 +457,205 @@ const routingPath = (workspace: Workspace): string =>
 	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "routing.jsonl");
 
 /** One planned mark's time and reading, as the shared file holds them. */
-type PlannedMark = { resetsAt: string; utilization?: number };
+type PlannedMark = { resetsAt: string; utilization?: number; windowId?: string };
 
 /** One unavailable mark's last-tried time, as the shared file holds it. */
 type UnavailableMark = { triedAt?: string };
 
 /** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
 const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
+
+/** The usage reader's state folder in this workspace: the folder its saved numbers and history live in, under the state home the pi session was launched with. */
+const readerStateDirOf = (workspace: Workspace): string =>
+	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains");
+
+/** One line of the usage reader's history file, as far as these tests read it. */
+type HistoryLine = {
+	checkedAt: string;
+	loginId: string;
+	windowId: string;
+	percentUsed: number | null;
+	source: string;
+	previousPercentLastSeenAt: string | null;
+};
+
+/** The usage history lines this workspace's reader saved, oldest first. */
+const readUsageHistory = (workspace: Workspace): Array<HistoryLine> =>
+	readJsonLines<HistoryLine>(join(readerStateDirOf(workspace), "usage-history.jsonl"));
+
+/** One window in a printed usage document, as far as these tests read it. */
+type ReaderWindow = { id: string; percentUsed: number; resetsAt: string | null; checkedAt: string };
+
+/** A printed pi-chains-usage/1 document, as far as these tests read it. */
+type ReaderDocument = {
+	logins: Array<{
+		id: string;
+		windows: Array<ReaderWindow>;
+		check: { state: string; checkedAt?: string; reason?: string };
+	}>;
+};
+
+/**
+ * The stand-in usage service the reader tests ask: it stands in for Anthropic's and
+ * ChatGPT's usage addresses at the edge, answers each with one known reply (10% of the
+ * five-hour window, 20% of the weekly one, 88% of Claude's opus week), and records every
+ * path it was asked, so a test can count the checks the reader made. Its clock is the
+ * real one: a reply's reset times are counted from when it answers. A test may ask for a
+ * different Claude five-hour percent, or for the first Claude check to be refused with
+ * "too many requests" naming a thirty-minute wait.
+ */
+const startReaderStandIn = async (options?: {
+	claudeFiveHourPercent?: number;
+	claudeRefuseFirstCheck?: boolean;
+}): Promise<{ port: number; paths: Array<string>; close: () => Promise<void> }> => {
+	const paths: Array<string> = [];
+	let claudeChecks = 0;
+
+	const server: Server = createServer((request, response) => {
+		paths.push(request.url ?? "");
+		const now = Date.now();
+
+		const send = (body: unknown): void => {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify(body));
+		};
+
+		if (request.url === "/claude") {
+			claudeChecks += 1;
+
+			if (options?.claudeRefuseFirstCheck === true && claudeChecks === 1) {
+				response.writeHead(429, { "content-type": "application/json", "retry-after": "1800" });
+				response.end("{}");
+
+				return;
+			}
+
+			send({
+				five_hour: { utilization: options?.claudeFiveHourPercent ?? 10, resets_at: new Date(now + 2 * HOUR_MS).toISOString() },
+				seven_day: { utilization: 20, resets_at: new Date(now + 3 * 24 * HOUR_MS).toISOString() },
+				seven_day_opus: { utilization: 88, resets_at: new Date(now + 3 * 24 * HOUR_MS).toISOString() },
+				seven_day_sonnet: null,
+			});
+		} else if (request.url === "/codex") {
+			send({
+				plan_type: "plus",
+				rate_limit: {
+					primary_window: { used_percent: 10, limit_window_seconds: 18_000, reset_at: Math.floor((now + 2 * HOUR_MS) / 1000) },
+					secondary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at: Math.floor((now + 3 * 24 * HOUR_MS) / 1000) },
+				},
+			});
+		} else {
+			response.writeHead(404, { "content-type": "application/json" });
+			response.end("{}");
+		}
+	});
+
+	await new Promise<void>((resolve) => {server.listen(0, "127.0.0.1", resolve);});
+	const address = server.address();
+	assert.ok(address !== null && typeof address === "object");
+
+	return {
+		port: address.port,
+		paths,
+		close: async () => {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => {server.close(() => resolve());});
+		},
+	};
+};
+
+/**
+ * Run the usage command for one login in this workspace, against the stand-in service:
+ * the same command a person runs after an answer. The Keychain stand-in fails, so a
+ * Claude check reads pi's own planted token alone, and no vendor program of this Mac
+ * (agy, muse) and no real OpenRouter key leaks in.
+ */
+const runUsageCommand = async (workspace: Workspace, port: number, login: string, pinnedNow?: number): Promise<ReaderDocument> => {
+	const securityProgram = join(workspace.dir, "security-stand-in");
+	writeFileSync(securityProgram, "#!/bin/sh\nexit 1\n");
+	chmodSync(securityProgram, 0o755);
+
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME: workspace.home,
+		PI_CODING_AGENT_DIR: workspace.agentDir,
+		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
+		PI_CHAINS_CODEX_USAGE_URL: `http://127.0.0.1:${port}/codex`,
+		PI_CHAINS_SECURITY_PROGRAM: securityProgram,
+		PI_CHAINS_AGY_PROGRAM: join(workspace.dir, "no-agy-program"),
+		PI_CHAINS_MUSE_PROGRAM: join(workspace.dir, "no-muse-program"),
+	};
+
+	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
+	else {delete env.XDG_STATE_HOME;}
+
+	delete env.OPENROUTER_API_KEY;
+
+	if (pinnedNow === undefined) {delete env.PI_CHAINS_USAGE_TEST_NOW_MS;}
+	else {env.PI_CHAINS_USAGE_TEST_NOW_MS = String(pinnedNow);}
+
+	delete env.PI_CHAINS_USAGE_TEST_TIMEOUT_MS;
+
+	// Spawned without blocking: the stand-in service lives in this process and must answer while the command runs.
+	const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+		const child = spawn(process.execPath, [join(root, "bin", "pi-chains-usage.mjs"), "--json", login], { env });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk: Buffer) => {stdout += chunk.toString();});
+		child.stderr.on("data", (chunk: Buffer) => {stderr += chunk.toString();});
+		const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+		child.on("error", (error) => {clearTimeout(timer); reject(error);});
+		child.on("close", (status) => {clearTimeout(timer); resolve({ status, stdout, stderr });});
+	});
+
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+
+	const document: unknown = JSON.parse(result.stdout);
+	assert.ok(isReaderDocument(document), `expected a usage document, got: ${result.stdout}`);
+
+	return document;
+};
+
+/** Whether a value is one window of a usage document, with every field these tests read. */
+const isReaderWindow = (value: unknown): value is ReaderWindow =>
+	isJsonObject(value) &&
+	"id" in value &&
+	typeof value.id === "string" &&
+	"percentUsed" in value &&
+	typeof value.percentUsed === "number" &&
+	"resetsAt" in value &&
+	(value.resetsAt === null || typeof value.resetsAt === "string") &&
+	"checkedAt" in value &&
+	typeof value.checkedAt === "string";
+
+/** Whether a value is a usage document with every field these tests read. */
+const isReaderDocument = (value: unknown): value is ReaderDocument =>
+	isJsonObject(value) &&
+	"logins" in value &&
+	Array.isArray(value.logins) &&
+	value.logins.every(
+		(login) =>
+			isJsonObject(login) &&
+			"id" in login &&
+			typeof login.id === "string" &&
+			"windows" in login &&
+			Array.isArray(login.windows) &&
+			login.windows.every(isReaderWindow) &&
+			"check" in login &&
+			isJsonObject(login.check) &&
+			"state" in login.check &&
+			typeof login.check.state === "string",
+	);
+
+/** The one window of one login a usage document prints under the id named. */
+const readerWindowOf = (document: ReaderDocument, loginId: string, windowId: string): ReaderWindow => {
+	const login = document.logins.find((entry) => entry.id === loginId);
+	assert.ok(login, `the usage document holds no login ${loginId}`);
+	const window = login.windows.find((entry) => entry.id === windowId);
+	assert.ok(window, `login ${loginId} holds no ${windowId} window`);
+
+	return window;
+};
 
 /** One line of the cached-compaction add-on's trace: the event, the path it took, and the model it sent to. */
 type CachedTrace = { event: string; outcome?: string; model?: string };
@@ -569,7 +792,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const home = join(dir, "home");
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
-	const stateHomeName = options.stateHome ?? (options.usageBar !== undefined ? "state" : undefined);
+	const stateHomeName = options.stateHome ?? (options.readerUsage !== undefined ? "state" : undefined);
 	const stateHome = stateHomeName ? join(dir, stateHomeName) : undefined;
 
 	const workspace: Workspace = {
@@ -588,6 +811,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		payloadModel: options.payloadModel,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
+		museProgram: undefined,
+		museUsageFile: undefined,
+		agyProgram: undefined,
+		agyUsageFile: undefined,
+		standinUsageFile: undefined,
 		pickModel: options.pickModel,
 		pickThinking: options.pickThinking,
 		directModel: options.directModel,
@@ -609,10 +837,15 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		});
 	}
 
-	if (options.usageBar !== undefined && stateHome) {
-		mkdirSync(join(stateHome, "bars"), { recursive: true });
-		writeFileSync(join(stateHome, "bars", "usage-bar.json"), JSON.stringify(options.usageBar, null, 2));
+	if (options.readerUsage !== undefined && stateHome) {
+		mkdirSync(join(stateHome, "pi-chains"), { recursive: true });
+		writeFileSync(join(stateHome, "pi-chains", "usage.json"), JSON.stringify(options.readerUsage, null, 2));
 	}
+
+	// A stand-in `security` that finds no Keychain item, so a Claude check in a pi session
+	// reads pi's own planted token alone and never this Mac's real Keychain.
+	writeFileSync(join(dir, "security-stand-in"), "#!/bin/sh\nexit 1\n");
+	chmodSync(join(dir, "security-stand-in"), 0o755);
 
 	if (options.routingLog !== undefined) {
 		mkdirSync(dirname(routingPath(workspace)), { recursive: true });
@@ -642,7 +875,69 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeFileSync(join(dir, "token-harbor-allowance.json"), JSON.stringify(options.tokenHarborAllowance));
 	}
 
+	if (options.standinUsage !== undefined) {
+		workspace.standinUsageFile = join(dir, "standin-usage.json");
+		writeFileSync(workspace.standinUsageFile, JSON.stringify(options.standinUsage));
+	}
+
+	if (options.museUsage !== undefined) {
+		workspace.museUsageFile = join(dir, "muse-usage-payload.json");
+		writeFileSync(workspace.museUsageFile, JSON.stringify(options.museUsage));
+		workspace.museProgram = join(dir, "muse-stand-in");
+		writeFileSync(workspace.museProgram, `#!/bin/sh\ncat '${workspace.museUsageFile}'\n`);
+		chmodSync(workspace.museProgram, 0o755);
+	}
+
+	if (options.agyUsage !== undefined) {
+		workspace.agyUsageFile = join(dir, "agy-usage-payload.json");
+		writeFileSync(workspace.agyUsageFile, JSON.stringify(options.agyUsage));
+		workspace.agyProgram = join(dir, "agy-stand-in");
+		writeFileSync(workspace.agyProgram, `#!/bin/sh\ncat '${workspace.agyUsageFile}'\n`);
+		chmodSync(workspace.agyProgram, 0o755);
+	}
+
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
+
+	// Planted credentials no real service is ever asked with: the fixture provider answers
+	// every model, and every fetch the usage reader makes in a pi session is answered by the
+	// fixture provider's stand-ins or fails at a dead local address (see the launch env).
+	// Planted whenever a test means the reader to find a login — saved reader readings, an
+	// OpenCode Go or Token Harbor payload, a stand-in muse, or the reader-login tests
+	// themselves. Each Claude and Codex entry carries its token twice over: as the api_key pi
+	// reads it by (the fixture provider registers an API key, so an OAuth entry pi cannot
+	// refresh would read as no credentials at all) and as the access token a usage check
+	// reads, with an expiry a week out.
+	if (
+		options.readerLogins ||
+		options.readerUsage !== undefined ||
+		options.openCodeGoUsage !== undefined ||
+		options.openCodeGoUsageHangs ||
+		options.tokenHarborAllowance !== undefined ||
+		options.museUsage !== undefined ||
+		options.agyUsage !== undefined ||
+		options.standinUsage !== undefined
+	) {
+		const tokenExpires = Date.now() + 7 * 24 * 3_600_000;
+		writeFileSync(
+			join(agentDir, "auth.json"),
+			JSON.stringify({
+				anthropic: { type: "api_key", key: "test-claude-pi-token", access: "test-claude-pi-token", expires: tokenExpires },
+				"claude-bridge": { type: "api_key", key: "test-claude-bridge-key", access: "test-claude-bridge-key", expires: tokenExpires },
+				"codex-a": { type: "api_key", key: "test-codex-a-token", access: "test-codex-a-token", expires: tokenExpires, accountId: "test-codex-a-account" },
+				"codex-b": { type: "api_key", key: "test-codex-b-token", access: "test-codex-b-token", expires: tokenExpires, accountId: "test-codex-b-account" },
+				"codex-c": { type: "api_key", key: "test-codex-c-token", access: "test-codex-c-token", expires: tokenExpires, accountId: "test-codex-c-account" },
+				"codex-d": { type: "api_key", key: "test-codex-d-token", access: "test-codex-d-token", expires: tokenExpires, accountId: "test-codex-d-account" },
+				"codex-e": { type: "api_key", key: "test-codex-e-token", access: "test-codex-e-token", expires: tokenExpires, accountId: "test-codex-e-account" },
+				antigravity: { type: "api_key", key: "test-key" },
+				"opencode-go": { type: "api_key", key: "test-key" },
+				"opencode-go-b": { type: "api_key", key: "test-key" },
+				"zen-b": { type: "api_key", key: "test-key" },
+				tokenharbor: { type: "api_key", key: "test-key" },
+				"harbor-b": { type: "api_key", key: "test-key" },
+				"standin-a": { type: "api_key", key: "test-key" },
+			}),
+		);
+	}
 
 	return workspace;
 };
@@ -678,6 +973,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (options.notice) {
 		extensions.push("-e", noticeExtension);
+	}
+
+	if (options.busyMessages !== undefined) {
+		extensions.push("-e", busyMessagesExtension);
 	}
 
 	if (workspace.pickModel || workspace.pickThinking) {
@@ -754,6 +1053,12 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"${options.clockForward ? ` --require "${clockForward}"` : ""}`.trim();
 	env.CHAINS_TEST_RUN_PIDS = testRunPids().join(",");
 
+	if (options.busyMessages !== undefined) {env.CHAINS_TEST_BUSY_MESSAGES = String(options.busyMessages);}
+	else {delete env.CHAINS_TEST_BUSY_MESSAGES;}
+
+	if (options.footerRefreshMs !== undefined) {env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS = String(options.footerRefreshMs);}
+	else {delete env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS;}
+
 	if (options.loopReadyFile) {env.CHAINS_TEST_LOOP_READY_FILE = options.loopReadyFile;}
 	else {delete env.CHAINS_TEST_LOOP_READY_FILE;}
 
@@ -764,6 +1069,31 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (paneFile !== undefined) {env.PI_CHAINS_FILE = paneFile;}
 	else {delete env.PI_CHAINS_FILE;}
+
+	// The usage reader inside a pi session must never reach a real provider or this Mac's
+	// real maker programs: its Claude and Codex checks go to a dead local address (they fail
+	// at once), its Keychain read goes to the failing stand-in, and its agy and muse programs
+	// are absent unless the test planted a stand-in muse. OpenCode Go and Token Harbor checks
+	// keep their real addresses, which the fixture provider's fetch stand-in answers.
+	env.PI_CHAINS_CLAUDE_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/claude` : "http://127.0.0.1:0/claude";
+	env.PI_CHAINS_CODEX_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/codex` : "http://127.0.0.1:0/codex";
+	env.PI_CHAINS_OPENROUTER_USAGE_URL = "http://127.0.0.1:0/openrouter";
+	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
+	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
+	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
+
+	// A stand-in provider part stands in the reader only where a test set one (pi-chains-okq.24.14):
+	// the module file beside the built-ins, and its service's payload through the test provider's fetch.
+	if (workspace.standinUsageFile !== undefined) {
+		env.PI_CHAINS_USAGE_EXTRA_PROVIDERS = standinProviderModule;
+		env.CHAINS_TEST_STANDIN_USAGE = workspace.standinUsageFile;
+	} else {
+		delete env.PI_CHAINS_USAGE_EXTRA_PROVIDERS;
+		delete env.CHAINS_TEST_STANDIN_USAGE;
+	}
+
+	delete env.PI_CHAINS_OPENCODE_GO_USAGE_URL;
+	delete env.PI_CHAINS_TOKEN_HARBOR_USAGE_URL;
 
 	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
 	else {delete env.XDG_STATE_HOME;}
@@ -891,15 +1221,16 @@ type ChildOutput = { status: number | null; stdout: string; stderr: string };
 
 /**
  * Run one spawned child to completion and collect what it prints. A child that loops
- * never exits, so after a minute it is killed and the test fails on its output instead
- * of hanging: the same bound the synchronous runner puts on one pi process.
+ * never exits, so after a minute (or the bound a test watching a real minute pass
+ * names) it is killed and the test fails on its output instead of hanging: the same
+ * bound the synchronous runner puts on one pi process.
  */
-const runChildToCompletion = (child: ReturnType<typeof spawn>): Promise<ChildOutput> =>
+const runChildToCompletion = (child: ReturnType<typeof spawn>, timeoutMs = 60_000): Promise<ChildOutput> =>
 	new Promise<ChildOutput>((resolve, reject) => {
 		let stdout = "";
 		let stderr = "";
 
-		const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
 
 		child.stdout.on("data", (chunk: Buffer) => {
 			stdout += chunk.toString();
@@ -966,6 +1297,23 @@ const sleep = async (ms: number): Promise<void> => {
 	await new Promise((resolve) => {
 		setTimeout(resolve, ms);
 	});
+};
+
+/**
+ * Wait until the condition a test changes a TUI session around holds, polling it while that
+ * session stays open past its answer: a test that rewrites a stand-in payload or the reader's
+ * saved file once the pane has shown the number it started from, then watches the idle pane
+ * pick the change up with no further message (pi-chains-okq.24.7). A condition that never
+ * holds fails the test naming what was waited for, rather than hanging the suite.
+ */
+const waitForTestCondition = async (description: string, reached: () => boolean, timeoutMs = 30_000): Promise<void> => {
+	const deadline = Date.now() + timeoutMs;
+
+	while (!reached()) {
+		if (Date.now() > deadline) {throw new Error(`the condition never held: ${description}`);}
+
+		await sleep(50);
+	}
 };
 
 /**
@@ -1182,6 +1530,12 @@ const runPiTuiStepsIn = async (
 
 	if (options.tuiSettleMs !== undefined) {env.CHAINS_TEST_TUI_SETTLE_MS = String(options.tuiSettleMs);}
 
+	if (options.tuiQuitAfterAnswer) {env.CHAINS_TEST_TUI_QUIT_AFTER_ANSWER = "1";}
+	else {delete env.CHAINS_TEST_TUI_QUIT_AFTER_ANSWER;}
+
+	if (options.timeoutMs !== undefined) {env.CHAINS_TEST_TUI_DEADLINE_MS = String(options.timeoutMs);}
+	else {delete env.CHAINS_TEST_TUI_DEADLINE_MS;}
+
 	env.CHAINS_TEST_TUI_STEPS = JSON.stringify(later.map((step) => [step.prompt, step.answeredBy]));
 
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
@@ -1192,7 +1546,7 @@ const runPiTuiStepsIn = async (
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 
-	const { status, stdout, stderr } = await runChildToCompletion(child);
+	const { status, stdout, stderr } = await runChildToCompletion(child, options.timeoutMs ?? 60_000);
 	const output = stdout + stderr;
 	const prompts = steps.map((step) => step.prompt).join('", "');
 
@@ -1263,6 +1617,8 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 			const planned: PlannedMark = { resetsAt: mark.resetsAt };
 
 			if ("utilization" in mark && typeof mark.utilization === "number") {planned.utilization = mark.utilization;}
+
+			if ("windowId" in mark && typeof mark.windowId === "string") {planned.windowId = mark.windowId;}
 
 			return [[account, planned]];
 		}),
@@ -3684,7 +4040,7 @@ test("a refusal that gives its own reset time is tried again at that time, thoug
 	}
 });
 
-test("a credits refusal is tried again at the guessed time when usage-bar's file reports its five-hour window as full (pi-chains-okq.28.5)", async () => {
+test("a credits refusal is tried again at the guessed time when the usage reader's saved numbers report its five-hour window as full (pi-chains-okq.28.5)", async () => {
 	const limit = limitFor("codex-a");
 	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -3696,7 +4052,7 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 			],
 		}),
 		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
-		// The refusal itself reports no window: usage-bar's file is the one that reports the login's five-hour window as full.
+		// The refusal itself reports no window: the usage reader's saved numbers are the ones that later report the login's five-hour window as full.
 		streamEvents: {
 			"codex-a/terra": [
 				codexRefusalEvent(
@@ -3713,10 +4069,10 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 				),
 			],
 		},
-		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later usage-bar snapshot would bring it.
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
-		]),
+		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later reader check would save it.
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 10, Date.parse(windowResetsAt))]),
+		}),
 	});
 
 	try {
@@ -3724,10 +4080,9 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 			{
 				prompt: "say hello",
 				after: () => {
-					assert.ok(workspace.stateHome);
-					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
-						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
-					])));
+					writeReaderUsage(workspace, readerUsageFile({
+						"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 100, Date.parse(windowResetsAt))]),
+					}));
 				},
 			},
 			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
@@ -3822,7 +4177,7 @@ test("a refused login whose time has come is still tried when another login is m
 	}
 });
 
-test("a refused login whose time has come is still tried when another login is marked first and a full usage-bar reading arrives afterwards (pi-chains-okq.28.5)", async () => {
+test("a refused login whose time has come is still tried when another login is marked first and a full reader reading arrives afterwards (pi-chains-okq.28.5)", async () => {
 	const limit = limitFor("codex-a");
 	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -3836,7 +4191,7 @@ test("a refused login whose time has come is still tried when another login is m
 			scout: [{ model: "test/beta", thinking: "max" }],
 		}),
 		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
-		// The refusal reports no window and usage-bar starts low, so no planned mark stands when its time passes.
+		// The refusal reports no window and the reader's saved numbers start low, so no planned mark stands when its time passes.
 		streamEvents: {
 			"codex-a/terra": [
 				codexRefusalEvent(
@@ -3853,9 +4208,9 @@ test("a refused login whose time has come is still tried when another login is m
 				),
 			],
 		},
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 10, Date.parse(windowResetsAt))]),
+		}),
 	});
 
 	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
@@ -3878,12 +4233,12 @@ test("a refused login whose time has come is still tried when another login is m
 			{
 				prompt: "say hello",
 				after: () => {
-					// Only now does usage-bar report the refused login's five-hour window as full: its planned
-					// mark is written after the second login's marking, not before it.
-					assert.ok(workspace.stateHome);
-					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
-						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
-					])));
+					// Only now do the reader's saved numbers report the refused login's five-hour
+					// window as full: its planned mark is written after the second login's
+					// marking, not before it.
+					writeReaderUsage(workspace, readerUsageFile({
+						"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 100, Date.parse(windowResetsAt))]),
+					}));
 				},
 			},
 			{ setModel: { provider: "chain", modelId: "work" } },
@@ -4216,8 +4571,8 @@ const tokenHarborResetAt = (): string => new Date(Date.now() + 3 * 24 * HOUR_MS)
  * the Pass's percent used, whether each allowance is spent, and when both reset. A field the
  * caller names replaces the default; the defaults read both allowances as having room.
  */
-const tokenHarborAllowance = (fields: { plan_exhausted?: boolean; exhausted?: boolean; reset_at?: string }) => ({
-	plan_used_pct: 0,
+const tokenHarborAllowance = (fields: { plan_used_pct?: number; plan_exhausted?: boolean; exhausted?: boolean; reset_at?: string }) => ({
+	plan_used_pct: fields.plan_used_pct ?? 0,
 	plan_exhausted: false,
 	exhausted: false,
 	reset_at: tokenHarborResetAt(),
@@ -4240,6 +4595,29 @@ test("a failed request on Token Harbor whose allowance check says the Pass is sp
 	]);
 	assert.equal(run.accounts.tokenharbor, resetAt);
 	assert.equal(run.accounts["tokenharbor:free"], undefined);
+});
+
+test("a failed request on Token Harbor whose reply says the Pass is exhausted below 100 percent used marks the Pass (pi-chains-okq.24.6)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("muse-ember-1.1", ["tokenharbor", "opencode-go"])] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 99.7, plan_exhausted: true, reset_at: resetAt }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.equal(run.accounts.tokenharbor, resetAt);
+		assert.equal(run.accounts["tokenharbor:free"], undefined);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a spent free allowance holds back only Token Harbor's :free models, and a Pass model on the same login is still taken (pi-chains-okq.14.1)", () => {
@@ -4286,6 +4664,37 @@ test("a spent Pass allowance holds back only Token Harbor's Pass models, and a :
 	assert.equal(run.accounts.tokenharbor, resetAt);
 });
 
+test("with the Token Harbor Pass at 98 percent, the Pass models are held back by a weekly planned mark but a :free model on the same login takes the next message (pi-chains-okq.24.8)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "tokenharbor/subq-savant-1.4:free", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 98, plan_exhausted: false, exhausted: false, reset_at: resetAt }),
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["tokenharbor", "subq-savant-1.4:free", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["tokenharbor"]);
+		assert.equal(run.plannedMarks.tokenharbor.utilization, 98);
+		assert.equal(run.plannedMarks.tokenharbor.windowId, "weekly");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a failed Token Harbor request while the allowance check says neither allowance is spent is an ordinary failure, marking nothing (pi-chains-okq.14.1)", () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
@@ -4321,6 +4730,9 @@ test("a failed Token Harbor request whose allowance check cannot be read is an o
 			],
 		}),
 		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		// An allowance reply with no readable Pass percent: the reader's check fails, so no
+		// allowance is spent as far as the extension can tell.
+		tokenHarborAllowance: {},
 	});
 
 	try {
@@ -5751,10 +6163,9 @@ test("a fresh pane's footer preview never names a marked seat due its probe (pi-
 		chainsFile: claudeChain,
 		recordStatus: true,
 		unavailableAccounts: { "claude-bridge/opus": { triedAt: minutesAgo(20) } },
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
@@ -6522,6 +6933,28 @@ test("a signed-out seat whose Chain's other seats carry planned blocks fails onc
 	assert.match(line, /codex-a .*near its five-hour limit/);
 	assert.match(line, /codex-b .*near its five-hour limit/);
 	assert.match(line, /claude-bridge failed with: OAuth session expired/);
+});
+
+test("a seat held back by a weekly planned mark is named by its weekly limit in the line that ends the turn (pi-chains-okq.24.8)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "antigravity/gemini-helium-xhigh", thinking: "high" },
+			],
+		}),
+		plannedAccounts: { antigravity: { resetsAt: inAnHour(), utilization: 98, windowId: "weekly" } },
+		failures: { "claude-bridge/opus": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["claude-bridge", "opus", "high"]]);
+	const lines = run.stderr.split("\n").filter((text) => text.includes("is unavailable right now"));
+
+	assert.equal(lines.length, 1, run.stderr);
+	assert.match(lines[0], /antigravity .*near its weekly limit/);
+	assert.doesNotMatch(lines[0], /antigravity .*five-hour/);
 });
 
 test("a second prompt whose only untried seat is cooling from the first makes one failed request and ends with the plain line, not a retry of the seat that failed", () => {
@@ -8785,6 +9218,25 @@ test("a Claude answer whose 7-day window is at 99 percent but its 5-hour window 
 	assert.deepEqual(run.plannedMarks, {});
 });
 
+test("a Claude answer at 99 percent of its week with its five-hour window missing from the reply writes no planned mark, and the person's next message stays on that account (pi-chains-okq.24.8)", () => {
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: claudeChain,
+		headers: {
+			// Only the weekly window arrives: no five-hour header at all, as a reply that leaves it out does.
+			"claude-bridge/opus": claudeWeekly(0.99, weeklyResetSeconds),
+		},
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
 test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that account, and the person's next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -9048,6 +9500,570 @@ test("when OpenCode Go's usage service answers after the session's last answer, 
 	// session's stale context used to escape as an unhandled rejection and exit 1. And the
 	// session does not wait out the service's delay once it is done: shutdown aborts the fetch.
 	assert.ok(elapsedMs < 4000, `the run took ${elapsedMs}ms with a usage service answering 2500ms late`);
+});
+
+/** One stand-in `muse usage --json` reply: its five-hour window at the percent given, resetting then, as the captured fixture in tests/usage.test.ts shapes it. */
+const musePayload = (percent: number, resetsAtMs: number) => ({
+	allowance: {
+		window: { usedPercent: percent, resetsAtMs },
+		weekly: { usedPercent: 0, resetsAtMs },
+		tier: "Muse Code Everyday Usage",
+	},
+});
+
+test("with no snapshot file present, a session on Muse Code at its percent asks pi-cached-compaction and moves to the next seat (pi-chains-okq.24.6)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(10, resetsAtMs),
+		silentLogins: ["meta-muse"],
+	});
+
+	try {
+		// No other program's snapshot stands anywhere in this workspace: the moves below come
+		// from the usage reader running the stand-in muse alone.
+		assert.equal(existsSync(join(workspace.home, ".local", "state", "bars", "usage-bar.json")), false);
+
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				waitMs: 1000,
+				after: () => {
+					assert.ok(workspace.museUsageFile);
+					writeFileSync(workspace.museUsageFile, JSON.stringify(musePayload(95, resetsAtMs)));
+					ageSavedReaderLogin(workspace, "muse");
+				},
+			},
+			{ prompt: "say again" },
+			{ waitMs: 1000 },
+			{ prompt: "say once more" },
+		], { beforeModelChange: "record" });
+
+		assertReached(run, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		const events = eventsHeardIn(workspace);
+
+		assert.equal(events.length, 1, JSON.stringify(events));
+		assert.deepEqual(events[0].from, { provider: "meta-muse", id: "muse-ember-1.1" });
+		assert.deepEqual(events[0].to, { provider: "claude-bridge", id: "opus" });
+		assert.deepEqual(Object.keys(run.plannedMarks), ["meta-muse"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a print-mode session on Muse Code learns its usage and the next print run moves to the next seat (pi-chains-okq.24.6)", () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(97, resetsAtMs),
+		silentLogins: ["meta-muse"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		assert.equal(existsSync(join(workspace.home, ".local", "state", "bars", "usage-bar.json")), false);
+
+		// No screen and no idle wait: the check due at session start runs beside the first
+		// answer — here a probe tool call between two Muse answers, as a real answer's
+		// latency gives it time — and saves its number before the run ends, even though
+		// those requests, made before any number was known, still go to Muse Code. A check
+		// started only at the settle would be stopped by shutdown before it saved anything.
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+
+		assertReached(first, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+		]);
+
+		const saved: unknown = JSON.parse(readFileSync(readerStatePathOf(workspace), "utf8"));
+
+		assert.ok(isJsonObject(saved) && "logins" in saved && isJsonObject(saved.logins) && "muse" in saved.logins);
+
+		const museLogin: unknown = saved.logins.muse;
+
+		assert.ok(isJsonObject(museLogin) && "windows" in museLogin && Array.isArray(museLogin.windows));
+
+		const windows: Array<unknown> = museLogin.windows;
+		const fiveHour = windows.find((window) => isJsonObject(window) && "id" in window && window.id === "five_hour");
+
+		assert.ok(isJsonObject(fiveHour) && "percentUsed" in fiveHour);
+		assert.equal(fiveHour.percentUsed, 97);
+
+		// The next print run reads that saved number before its first request and moves.
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(second, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(Object.keys(second.plannedMarks), ["meta-muse"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** One stand-in `agy usage --json` reply: its weekly bucket at the percent given, resetting then, as the captured fixture in tests/usage.test.ts shapes it. */
+const agyPayload = (percentUsed: number, resetsAtMs: number) => ({
+	status: "SUCCESS",
+	command: {
+		name: "usage",
+		data: {
+			groups: [
+				{
+					name: "Gemini Models",
+					buckets: [{ id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 - percentUsed / 100, reset_time: new Date(resetsAtMs).toISOString() }],
+				},
+			],
+		},
+	},
+});
+
+const geminiChain = (accounts?: Record<string, number>): string => {
+	const work = [
+		{ model: "antigravity/gemini-helium-xhigh", thinking: "high" },
+		{ model: "claude-bridge/opus", thinking: "high" },
+	];
+
+	return accounts === undefined ? JSON.stringify({ work }) : JSON.stringify({ work, accounts });
+};
+
+test("a session on Gemini at 98 percent of its week asks pi-cached-compaction and moves to the next seat, its planned mark naming the weekly window (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		agyUsage: agyPayload(98, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], { beforeModelChange: "record" });
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		const events = eventsHeardIn(workspace);
+
+		assert.equal(events.length, 1, JSON.stringify(events));
+		assert.deepEqual(events[0].from, { provider: "antigravity", id: "gemini-helium-xhigh" });
+		assert.deepEqual(events[0].to, { provider: "claude-bridge", id: "opus" });
+		assert.deepEqual(Object.keys(run.plannedMarks), ["antigravity"]);
+		assert.equal(run.plannedMarks.antigravity.utilization, 98);
+		assert.equal(run.plannedMarks.antigravity.windowId, "weekly");
+		const notes = run.session.filter((entry) => entry.type === "custom_message");
+
+		assert.equal(notes.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(notes[0].content ?? "", /antigravity/);
+		assert.match(notes[0].content ?? "", /98% of its weekly window/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session on Gemini at 97 percent of its week stays on that login and writes no planned mark (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		agyUsage: agyPayload(97, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+
+		// The check really landed with its 97 percent, so staying is the threshold at work, not a number never read.
+		const saved: unknown = JSON.parse(readFileSync(readerStatePathOf(workspace), "utf8"));
+
+		assert.ok(isJsonObject(saved) && "logins" in saved && isJsonObject(saved.logins) && "gemini" in saved.logins);
+
+		const geminiLogin: unknown = saved.logins.gemini;
+
+		assert.ok(isJsonObject(geminiLogin) && "windows" in geminiLogin && Array.isArray(geminiLogin.windows));
+
+		const weekly = geminiLogin.windows.find((window) => isJsonObject(window) && "id" in window && window.id === "weekly");
+
+		assert.ok(isJsonObject(weekly) && "percentUsed" in weekly);
+		assert.equal(weekly.percentUsed, 97);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("with 90 set for the Gemini login in the Chains file, a session at 90 percent of its week moves to the next seat (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain({ antigravity: 90 }),
+		agyUsage: agyPayload(90, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["antigravity"]);
+		assert.equal(run.plannedMarks.antigravity.utilization, 90);
+		assert.equal(run.plannedMarks.antigravity.windowId, "weekly");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Gemini login held back by a weekly planned mark is used again when a later good reader check reads lower (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		plannedAccounts: { antigravity: { resetsAt: new Date(resetsAtMs).toISOString(), utilization: 98, windowId: "weekly" } },
+		readerUsage: readerUsageFile({
+			gemini: readerSavedLogin("gemini", ["antigravity"], [readerWindow("weekly", 10, resetsAtMs)]),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [["antigravity", "gemini-helium-xhigh", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a saved reader number at the percent keeps the login skipped while its checks fail (pi-chains-okq.24.6)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	// The saved shape a failed check leaves behind: the last good numbers kept with their own
+	// time, and the failure recorded beside them. No usage payload stands, so every check
+	// the reader runs in this session fails.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": {
+				...readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 96, resetsAt, checkedAt)], checkedAt),
+				check: { state: "failed", checkedAt: Date.now() - 60_000, reason: "the provider could not be reached" },
+			},
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say again"]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["opencode-go"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a later good reader check below the percent ends a saved number's hold (pi-chains-okq.24.6)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(95, resetsAtMs),
+		silentLogins: ["meta-muse"],
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ waitMs: 1000 },
+			{
+				prompt: "say again",
+				after: () => {
+					assert.ok(workspace.museUsageFile);
+					writeFileSync(workspace.museUsageFile, JSON.stringify(musePayload(10, resetsAtMs)));
+					ageSavedReaderLogin(workspace, "muse");
+				},
+			},
+			{ prompt: "say once more" },
+			{ waitMs: 1000 },
+			{ prompt: "say goodbye" },
+		], { beforeModelChange: "record" });
+
+		// The first answer is on Muse Code, the check that settles during the wait puts it at
+		// 95 percent, and the next two messages go to the next entry. The check after the
+		// third message reads 10 percent, so the fourth climbs back to Muse Code.
+		assertReached(run, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(eventsHeardIn(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader gives its login a footer number with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "standin-a/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		standinUsage: { percentUsed: 42, resetsAt },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mstandin-a 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader moves the next message early with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "standin-a/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		standinUsage: { percentUsed: 96, resetsAt },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitMs: 1000 }, { prompt: "say again" }]);
+
+		assertReached(run, [
+			["standin-a", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["standin-a"]);
+		assert.equal(run.plannedMarks["standin-a"].utilization, 96);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader gives its hand-picked login a footer number and a planned mark with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		standinUsage: { percentUsed: 96, resetsAt },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "standin-a/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mstandin-a 5h 96% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["standin-a"]);
+		assert.equal(run.plannedMarks["standin-a"].utilization, 96);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked OpenCode Go model with no auth.json entry shows usage unknown in gray, as before (pi-chains-okq.24.14)", async () => {
+	// No auth.json stands in this workspace, and the reader finds the login's key in
+	// neither models.json nor the OPENCODE_API_KEY environment variable either: with
+	// its key found nowhere it stays account-only, under the name its base URL gave it.
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "opencode-go/flash"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked OpenRouter model shows no usage status, as before, because a balance is never a footer window (pi-chains-okq.24.14)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	writeFileSync(join(workspace.agentDir, "auth.json"), JSON.stringify({ openrouter: { type: "api_key", key: "sk-or-test-key" } }));
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "openrouter/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a provider speaking a stand-in part's API with no login of its own gets none of that part's numbers (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		standinUsage: { percentUsed: 42, resetsAt },
+		recordStatus: true,
+	});
+
+	// The stand-in part has two logins here; other-b (registered beside it, speaking its
+	// API, with no login entry) must not be credited with either one's numbers.
+	writeFileSync(
+		join(workspace.agentDir, "auth.json"),
+		JSON.stringify({
+			"standin-a": { type: "api_key", key: "test-key" },
+			"standin-b": { type: "api_key", key: "test-key" },
+		}),
+	);
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "other-b/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an OpenCode Go login held at 96 percent by a saved reader number is checked when a session asks and used again at 10 (pi-chains-okq.24.14)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const resetsAt = new Date(resetsAtMs).toISOString();
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 96, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		// The service answers late, so the check the first ask starts cannot land before the first
+		// request is routed past the held login; it lands during the wait between messages.
+		openCodeGoUsageDelayMs: 2500,
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitMs: 3500 }, { prompt: "say again" }]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an old low saved reader number clears no planned mark and starts nothing (pi-chains-okq.24.6)", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		plannedAccounts: { "opencode-go": { resetsAt, utilization: 96 } },
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt), checkedAt)], checkedAt),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say again"]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, { "opencode-go": { resetsAt, utilization: 96 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("Claude's saved reader number is not applied to a third-party login whose models speak the Anthropic API (pi-chains-okq.24.6)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	// test-c speaks anthropic-messages like Claude does, but it is not Claude's login: the
+	// reader knows Claude only as anthropic/claude-bridge, so Claude's saved 97% must not
+	// hold test-c back or mark it planned.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-c/alpha", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "high" },
+			],
+		}),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 97, resetsAt)]),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [["test-c", "alpha", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("Escape during a run is not held up by a usage check that never answers (pi-chains-okq.24.6)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsageHangs: true,
+		probeDelayMs: 4000,
+	});
+
+	try {
+		const startedAt = Date.now();
+		const run = await runPiRpcIn(workspace, [{ prompt: "call the probe tool, then say hello", abortAfterMs: 1000 }]);
+		const elapsedMs = Date.now() - startedAt;
+
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		// The abort lands about a second in, during the probe tool's four-second wait and with
+		// the hanging check still open beside the turn: a session whose Escape waited on that
+		// check would take the check's eight seconds on top of this process's startup.
+		assert.ok(elapsedMs < 5000, `the aborted run took ${elapsedMs}ms with a hanging usage check`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a second session on an account with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {
@@ -9980,6 +10996,401 @@ const resetsHHMM = (resetMs: number): string => {
 /** The reset label a status shows for a reset more than a day away: its weekday and its time in local time. The weekday is derived independently of the extension's own weekday list, with Intl.DateTimeFormat weekday short in en-US in the local time zone (Intl's default) the status uses. */
 const resetsWeekdayHHMM = (resetMs: number): string => `${new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(new Date(resetMs))} ${resetsHHMM(resetMs)}`;
 
+test("after a Claude answer carrying usage headers, the usage command prints that answer's number and time, asks for no check within the minute, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, resetSeconds).headers, ...claudeWeekly(0.24, weeklyResetSeconds).headers },
+			},
+		},
+	});
+
+	try {
+		// Seed the saved numbers with one check at 10%: the answer's 42% is then a change.
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const beforeAnswer = Date.now();
+		// A session with a screen, as the footer tests drive one.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { tuiSettleMs: 300 });
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		const fiveHour = readerWindowOf(document, "claude", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(resetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "claude", "weekly").percentUsed, 24);
+		// Within the minute of the answer, asking again spends no check on Claude.
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "claude" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[0].percentUsed, 10);
+		assert.equal(lines[0].source, "check");
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked Codex answer whose numbers come in headers, the usage command prints that answer's number and time with no new check, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"codex-a/terra": {
+				headers: {
+					...codexWindow("primary", 24, 10_080, weeklyResetSeconds).headers,
+					...codexWindow("secondary", 42, 300, fiveHourResetSeconds).headers,
+				},
+			},
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
+		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const beforeAnswer = Date.now();
+		// Picked by hand in print mode: no Chain routed it and no screen shows a footer.
+		const run = runPiIn(workspace, ["-p", "--model", "codex-a/terra", "say hello"]);
+		const afterAnswer = Date.now();
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [["codex-a", "terra"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "codex-a");
+		const fiveHour = readerWindowOf(document, "codex:codex-a", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(fiveHourResetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "codex:codex-a", "weekly").percentUsed, 24);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "codex:codex-a" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Codex answer whose numbers come only in the WebSocket event, the usage command prints that answer's number and time with no new check, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		readerLogins: true,
+		stateHome: "state",
+		// No HTTP response at all, as on pi's normal (WebSocket) connection for Codex: the
+		// rate_limits event beside the answer is the only source of its numbers.
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				{ used_percent: 42, window_minutes: 300, reset_at: fiveHourResetSeconds },
+				{ used_percent: 24, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+			),
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
+		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const beforeAnswer = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "codex-a");
+		const fiveHour = readerWindowOf(document, "codex:codex-a", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(fiveHourResetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "codex:codex-a", "weekly").percentUsed, 24);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "codex:codex-a" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a saved file that cannot be written neither delays nor fails the answer (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+	});
+
+	const stateDir = readerStateDirOf(workspace);
+
+	try {
+		// Seed one good check, so the folder holds the saved numbers and the history.
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		// First prove this workspace saves an answer's numbers while the folder is writable,
+		// and time that run, so the read-only run below is judged against it.
+		const firstStartedAt = Date.now();
+		const firstRun = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const firstElapsedMs = Date.now() - firstStartedAt;
+		assertReached(firstRun, [["claude-bridge", "opus", "high"]]);
+		const saved = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(saved, "claude", "five_hour").percentUsed, 42);
+		// Now make the folder read-only and answer again at a changed 43%.
+		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.43, resetSeconds) }));
+		chmodSync(stateDir, 0o555);
+		const startedAt = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const elapsedMs = Date.now() - startedAt;
+		chmodSync(stateDir, 0o755);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		assert.ok(elapsedMs < firstElapsedMs + 3000, `the answer took ${elapsedMs}ms with a read-only state folder, against ${firstElapsedMs}ms writable`);
+		// Nothing was saved or lost by the failed save: the first answer's numbers stand, and it added no history line.
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 42);
+		assert.deepEqual(readUsageHistory(workspace).filter((line) => line.windowId === "five_hour").map((line) => line.source), ["check", "answer"]);
+	} finally {
+		try {chmodSync(stateDir, 0o755);} catch {
+			// The folder may never have been made read-only if seeding failed first; removing the workspace below needs no help from here.
+		}
+
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer served through a Chain names the serving login as its provider in the session file, also after a move to another login (pi-chains-okq.24.12)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		headers: {
+			"codex-a/terra": codexWindow("primary", 95, 300, resetSeconds),
+			"codex-b/sol": codexWindow("primary", 42, 300, resetSeconds),
+		},
+	});
+
+	try {
+		// The first answer's 95% sends the next message to the other login: a move mid-session.
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+		const answered = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "assistant");
+		assert.deepEqual(
+			answered.map((entry) => [entry.message?.provider, entry.message?.model]),
+			[
+				["codex-a", "terra"],
+				["codex-b", "sol"],
+			],
+		);
+		assert.ok(answered.every((entry) => entry.message?.provider !== "chain"), "an answer through the Chain names the Chain as its provider");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer updates the windows it carries and keeps the others with their own times (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		// The answer carries only its five-hour window: no weekly header at all.
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(readerWindowOf(seeded, "claude", "weekly").percentUsed, 20);
+		assert.equal(readerWindowOf(seeded, "claude", "seven_day_opus").percentUsed, 88);
+		const seededWeeklyCheckedAt = readerWindowOf(seeded, "claude", "weekly").checkedAt;
+		const seededOpusCheckedAt = readerWindowOf(seeded, "claude", "seven_day_opus").checkedAt;
+		const beforeAnswer = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		const fiveHour = readerWindowOf(document, "claude", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		const fiveCheckedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(fiveCheckedAt >= beforeAnswer && fiveCheckedAt <= afterAnswer, `the carried window's time ${fiveHour.checkedAt} is not the answer's time`);
+		const weekly = readerWindowOf(document, "claude", "weekly");
+		assert.equal(weekly.percentUsed, 20);
+		assert.equal(weekly.checkedAt, seededWeeklyCheckedAt);
+		const opus = readerWindowOf(document, "claude", "seven_day_opus");
+		assert.equal(opus.percentUsed, 88);
+		assert.equal(opus.checkedAt, seededOpusCheckedAt);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const history = readUsageHistory(workspace).filter((line) => line.loginId === "claude");
+		assert.deepEqual(history.filter((line) => line.windowId === "five_hour").map((line) => line.source), ["check", "answer"]);
+		assert.deepEqual(history.filter((line) => line.windowId === "weekly").map((line) => line.source), ["check"]);
+		assert.deepEqual(history.filter((line) => line.windowId === "seven_day_opus").map((line) => line.source), ["check"]);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 7 percent after a check at 7 percent saves exactly 7 and adds no history line (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn({ claudeFiveHourPercent: 7 });
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: { "claude-bridge/opus": claudeFiveHour(0.07, resetSeconds) },
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 7);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 7);
+		assert.equal(readerWindowOf(document, "claude", "weekly").percentUsed, 20);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "claude" && line.windowId === "five_hour");
+		assert.deepEqual(lines.map((line) => [line.percentUsed, line.source]), [[7, "check"]]);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer does not cancel the wait a provider named after too many requests (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn({ claudeRefuseFirstCheck: true });
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, resetSeconds).headers, ...claudeWeekly(0.24, weeklyResetSeconds).headers },
+			},
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(seeded.logins[0].check.state, "failed");
+		assert.equal(seeded.logins[0].windows.length, 0);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		// Two minutes after the answer the saved numbers are stale by the one-minute rule,
+		// but the provider's thirty-minute wait still runs, so asking sends no new check.
+		const document = await runUsageCommand(workspace, standIn.port, "claude", afterAnswer + 120_000);
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 42);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("answers saved at the same moment for different logins are all saved (pi-chains-okq.24.12)", async () => {
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({ readerLogins: true, stateHome: "state" });
+	const script = join(workspace.dir, "save-answer.mjs");
+	writeFileSync(
+		script,
+		`import { saveAnswerReadings } from ${JSON.stringify(join(root, "lib", "usage", "reader.mjs"))};\nawait saveAnswerReadings({ login: process.argv[2], windows: [{ id: "five_hour", percentUsed: Number(process.argv[3]), resetsAt: Number(process.argv[4]) }] });\n`,
+	);
+
+	const logins: Array<[string, number]> = [
+		["codex-a", 41],
+		["codex-b", 42],
+		["codex-c", 43],
+		["codex-d", 44],
+		["codex-e", 45],
+	];
+
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	try {
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			HOME: workspace.home,
+			PI_CODING_AGENT_DIR: workspace.agentDir,
+			XDG_STATE_HOME: workspace.stateHome ?? "",
+		};
+
+		const results = await Promise.all(
+			logins.map(
+				([login, percent]) =>
+					new Promise<number | null>((resolve, reject) => {
+						const child = spawn(process.execPath, [script, login, String(percent), String(resetsAt)], { env });
+						child.on("error", reject);
+						child.on("close", (status) => resolve(status));
+					}),
+			),
+		);
+
+		assert.deepEqual(results, [0, 0, 0, 0, 0]);
+
+		const document = await runUsageCommand(workspace, standIn.port, "codex");
+
+		for (const [login, percent] of logins) {
+			assert.equal(readerWindowOf(document, `codex:${login}`, "five_hour").percentUsed, percent);
+		}
+
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 0);
+		const answerLines = readUsageHistory(workspace).filter((line) => line.source === "answer");
+		assert.deepEqual(answerLines.map((line) => line.loginId).sort(), logins.map(([login]) => `codex:${login}`).sort());
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -10302,6 +11713,41 @@ test("a hand-picked Claude answer at 95 percent writes a planned mark for its ac
 	}
 });
 
+test("a Claude answer whose header says 1.02 is saved and acted on as 102 percent used (pi-chains-okq.24.13)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		// Claude's unified utilization is a fraction at every size: 1.02 is 102% used,
+		// past full, not 1.02% used.
+		headers: { "claude-bridge/opus": claudeFiveHour(1.02, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		// A session with a screen, as the footer tests drive one, so the shown text is judged too.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		// Acted on as 102%: past the move threshold, so the answer writes its planned mark at 102.
+		assert.equal(run.plannedMarks["claude-bridge"]?.utilization, 102);
+		// Shown as 102%: the footer status is the answer's percent in red, not 1% in green.
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 102% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		// Saved as 102%: the usage command right after the answer prints it, with no new check.
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 102);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("after a Codex answer whose 300-minute window carries the reading, the footer status shows it in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -10331,7 +11777,7 @@ test("after a Codex answer whose 300-minute window carries the reading, the foot
 	}
 });
 
-test("with no HTTP headers and no usage-bar file, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
+test("with no HTTP headers, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
 	const resetSeconds = plannedResetSeconds();
 	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
 
@@ -10388,36 +11834,6 @@ test("a Codex rate_limits event tells its five-hour and weekly windows apart by 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is current and covers a Codex login, its five-hour number wins over the rate_limits event's (pi-chains-okq.28.4)", async () => {
-	const resetsAt = new Date(Date.now() + 3 * HOUR_MS).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: JSON.stringify({
-			work: [
-				{ model: "codex-a/terra", thinking: "high" },
-				{ model: "codex-b/sol", thinking: "max" },
-			],
-		}),
-		silentLogins: ["codex-a"],
-		streamEvents: {
-			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: plannedResetSeconds() }, null),
-		},
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
-		recordStatus: true,
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-		// The event's 95 percent would have written a planned mark; usage-bar's file wins, so none stands.
-		assert.deepEqual(run.plannedMarks, {});
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -10728,6 +12144,488 @@ test("when the shown reset time passes, the footer status turns to unknown until
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 4000 });
 		assert.equal(usageStatusOf(run), "\u001b[90mclaude-bridge 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an idle pane's footer shows the reader's new number within a shortened minute, with no message sent (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane asks the reader every 200ms instead of every minute. Once its footer shows
+		// the first number, the stand-in service's answer changes to 42 percent and the saved
+		// reading is made old enough for the reader to check again, as a minute passing would:
+		// the idle pane's next ask picks the new number up, and no second message is sent.
+		const change = (async () => {
+			await waitForTestCondition("the idle pane shows 10 percent", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("opencode-go 5h 10%"),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, resetsAt)));
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 8000,
+			footerRefreshMs: 200,
+		});
+
+		await change;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a number more than three minutes old shows its age in an idle pane, and the age goes after a good check (pi-chains-okq.24.7)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 8 * 60_000;
+
+	// The last good number is eight minutes old and the stand-in service's payload carries no
+	// usage windows, so every check the pane's minute asks start fails and the number keeps
+	// its own old time.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 42, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: {},
+		recordStatus: true,
+	});
+
+	try {
+		const agedText = `opencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)} \u00b7 8m old`;
+
+		// Once the aged number stands in the footer, the service starts answering: its payload
+		// stands and the saved check time is made old enough for the next ask to check again
+		// (the window's own time is left where it was, as a failed check leaves it). The good
+		// check that lands renews the number, and its age leaves the text.
+		const recover = (async () => {
+			await waitForTestCondition("the idle pane shows the number's age", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes(agedText),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, new Date(resetsAtMs).toISOString())));
+			const savedPath = readerStatePathOf(workspace);
+			const saved: unknown = JSON.parse(readFileSync(savedPath, "utf8"));
+			assert.ok(isJsonObject(saved) && isJsonObject(saved.logins));
+			const entry = saved.logins["opencode-go"];
+			assert.ok(isJsonObject(entry));
+			const aged = Date.now() - 120_000;
+			entry.lastCheckedAt = aged;
+
+			if (isJsonObject(entry.check)) {entry.check.checkedAt = aged;}
+
+			writeFileSync(savedPath, JSON.stringify(saved));
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 8000,
+			footerRefreshMs: 200,
+		});
+
+		await recover;
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes(agedText)),
+			"no published status showed the aged number before the good check",
+		);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a number over an hour old shows its age as hours and minutes (pi-chains-okq.24.7)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 64 * 60_000;
+
+	// The last good number is sixty-four minutes old and the stand-in service carries no
+	// usage windows, so checks keep failing and the age stands when the pane opens.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 42, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: {},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 2000,
+			footerRefreshMs: 200,
+		});
+
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)} \u00b7 1h4m old\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane whose footer text has not changed is not redrawn while it asks every shortened minute (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane asks every 200ms and stays open seconds past them without the number
+		// moving: the status recorder sees the 42 percent text exactly once.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 3000,
+			footerRefreshMs: 200,
+		});
+
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.equal(published.filter((text) => text?.includes("opencode-go 5h 42%")).length, 1, JSON.stringify(published));
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("three panes open at once cause one check a minute for their shared login between them (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// Three panes on the same login each ask every 200ms. Once every pane shows the first
+		// number, the saved reading is made old enough for the reader to check again, as a
+		// minute passing would: the panes' next asks cause exactly one more check between
+		// them, and the asks after it cause none.
+		const secondCheck = (async () => {
+			await waitForTestCondition("all three panes show 42 percent", () => {
+				if (workspace.statusLog === undefined || !existsSync(workspace.statusLog)) {return false;}
+
+				return readFileSync(workspace.statusLog, "utf8").split("opencode-go 5h 42%").length - 1 >= 3;
+			});
+			ageSavedReaderLogin(workspace, "opencode-go");
+			await waitForTestCondition("a second shared check lands", () => usageRequestsOf(workspace) >= 2);
+		})();
+
+		const options = { recordStatus: true, tuiSettleMs: 9000, footerRefreshMs: 200 };
+
+		await Promise.all([
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+		]);
+		await secondCheck;
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after the Chains file is edited in an open pane, its minute asks follow the login it now shows (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane opens on a Chain with no reader login. Once its first request has gone to
+		// test/alpha (the model text naming that seat is in the recorder), the Chains file is
+		// rewritten to the OpenCode Go Chain, as a person editing it in the open pane would;
+		// the next message goes to opencode-go. From there the idle pane's shortened-minute
+		// asks must follow the edit: when the service's answer changes and the saved reading
+		// ages, the next ask checks opencode-go again and the footer follows, with no third
+		// message.
+		const change = (async () => {
+			await waitForTestCondition("the first request went to alpha", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("work \u2192 alpha"),
+			);
+			rewriteChainsFile(workspace, openCodeGoChain);
+			await waitForTestCondition("the idle pane shows opencode-go at 10 percent", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("opencode-go 5h 10%"),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, resetsAt)));
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[{ prompt: "say hello", answeredBy: "answered by alpha" }, { prompt: "say hello again", answeredBy: "answered by flash" }],
+			{ recordStatus: true, tuiSettleMs: 8000, footerRefreshMs: 200 },
+		);
+
+		await change;
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("at the real minute, an idle pane is checked again about a minute after the last check landed, however long the check took (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		openCodeGoUsageDelayMs: 500,
+		recordStatus: true,
+	});
+
+	try {
+		// No shortened minute here: the stand-in service answers half a second after each
+		// request, as a real provider over a network does, and the times the test process
+		// sees the stand-in's request count move are the evidence. The answer's own check is
+		// the first; the idle pane's next check must land about a minute after it (the ask
+		// timed for when the login comes due, not a minute after the ask that started the
+		// half-second check, which would find the number 59.5s old, start nothing, and only
+		// check again a minute after that). The pane is held open past the second check and
+		// stopped before a third falls due.
+		let firstCheckAt: number | undefined;
+		let secondCheckAt: number | undefined;
+
+		const observing = (async () => {
+			await waitForTestCondition("the answer's check reached the stand-in", () => usageRequestsOf(workspace) >= 1, 60_000);
+			firstCheckAt = Date.now();
+
+			try {
+				await waitForTestCondition("the idle pane's next check reached the stand-in", () => usageRequestsOf(workspace) >= 2, 90_000);
+				secondCheckAt = Date.now();
+			} catch {
+				secondCheckAt = undefined;
+			}
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 90_000,
+			timeoutMs: 240_000,
+		});
+
+		await observing;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.ok(firstCheckAt !== undefined && secondCheckAt !== undefined, `checks observed: first=${firstCheckAt}, second=${secondCheckAt}`);
+		const gapMs = secondCheckAt - firstCheckAt;
+
+		assert.ok(gapMs > 50_000 && gapMs < 80_000, `the idle pane's checks landed ${gapMs}ms apart, not about a minute`);
+		assert.equal(usageRequestsOf(workspace), 2);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a busy pane asks at its shortened minute while requests come closer together than that, and its old number renews (pi-chains-okq.24.7)", async () => {
+	const standIn = await startReaderStandIn();
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 8 * 60_000;
+
+	// The saved Codex number is eight minutes old (12%, age showing) and the stand-in
+	// service answers 10% five-hour and 20% weekly. Codex answers here carry no usage
+	// headers, so nothing beside an answer asks the reader for this login: the pane's
+	// minute timer is the only ask that can renew it. The busy-messages fixture keeps
+	// the pane sending requests about a second apart (well under the four-second
+	// minute) while it is held open: renewing the timer's queries at each routed
+	// request must not push its ask back each time, or the ask would never fire while
+	// the work runs and the old number would stand until the pane went idle.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 12, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		recordStatus: true,
+	});
+
+	try {
+		let firstCheckAt: number | undefined;
+
+		const observing = (async () => {
+			try {
+				await waitForTestCondition("the minute ask reached the Codex stand-in", () => standIn.paths.filter((path) => path === "/codex").length >= 1, 20_000);
+				firstCheckAt = Date.now();
+			} catch {
+				firstCheckAt = undefined;
+			}
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", {
+			recordStatus: true,
+			tuiSettleMs: 6000,
+			footerRefreshMs: 4000,
+			busyMessages: 6,
+			readerStandInPort: standIn.port,
+		});
+
+		await observing;
+		assertReached(run, Array.from({ length: 7 }, (): [string, string, string] => ["codex-a", "terra", "high"]));
+
+		const lastRequestAt = Math.max(...run.requests.map((request) => request.arrivedAt ?? 0));
+
+		assert.ok(firstCheckAt !== undefined, "the stand-in Codex service was never asked");
+		assert.ok(firstCheckAt < lastRequestAt, `the minute ask reached the service at ${firstCheckAt}, after the last request at ${lastRequestAt}: the busy pane's asks were pushed back by its requests`);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes("codex-a 5h 12%") && record.text?.includes("8m old")),
+			"no published status showed the seeded old number and its age",
+		);
+		const shown = usageStatusOf(run);
+
+		assert.ok(shown?.includes("codex-a wk 20% \u00b7 resets"), `the footer did not renew to the checked numbers: ${shown}`);
+		assert.ok(!(shown?.includes("old")), `the renewed number still showed an age: ${shown}`);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a print-mode session starts no minute timer, held open past several shortened minutes (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		// The probe tool holds the print session open between its two answers for four
+		// seconds, past many shortened minutes: the window a minute timer started without
+		// a screen would ask in.
+		probeDelayMs: 4000,
+	});
+
+	try {
+		// While the session runs, the saved reading is set back in time every 250ms, as
+		// minutes passing would leave it: any ask the session makes in that window finds
+		// the login due and checks it, and the stand-in's request count moves. A print
+		// session makes exactly two such asks of its own — the background check beside
+		// each of its two answers — so the count stands at two when it exits; a minute
+		// timer started without a screen would land check after check in the probe wait
+		// and the count would climb past two. (Pi force-exits a finished print run, so
+		// merely exiting promptly cannot judge this; the checks are the evidence.)
+		const launch = launchPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { footerRefreshMs: 100 });
+		const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
+
+		let stopped = false;
+
+		const aging = (async () => {
+			while (!stopped) {
+				ageSavedReaderLogin(workspace, "opencode-go");
+				await sleep(250);
+			}
+		})();
+
+		const startedAt = Date.now();
+		const { status } = await runChildToCompletion(child, 30_000);
+		const elapsedMs = Date.now() - startedAt;
+
+		stopped = true;
+		await aging;
+		const run = outputOfLaunch(workspace, launch, status, "", "");
+
+		assert.equal(status, 0);
+		assert.ok(elapsedMs < 20_000, `the print session took ${elapsedMs}ms`);
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("leaving a session for a new one ends its minute timer, while pi stays running (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+		pickModel: "test/alpha",
+	});
+
+	try {
+		// The pane answers on opencode-go, then leaves that session for a new one (/new)
+		// and picks a hand-made model in it. In the new session the minute timer asks only
+		// about the picked model, which no reader login answers to. Once the pick stands
+		// in the recorder (the usage text cleared), the saved opencode-go reading is set
+		// back in time, as minutes passing would leave it: a timer left running for the
+		// session that was left would find it due within one shortened minute and check
+		// it again, moving the stand-in's count past the one check the left session's
+		// answer made. The new session is then held open past several shortened minutes
+		// and the count must still stand at one.
+		const age = (async () => {
+			await waitForTestCondition("the picked model cleared the usage text", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes('"key":"chains-usage","text":null'),
+			);
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "say hello", answeredBy: "answered by flash" },
+				{ prompt: "/new", answeredBy: "New session started" },
+				{ prompt: "/pickmodel", answeredBy: "picked test/alpha" },
+			],
+			{ recordStatus: true, tuiSettleMs: 5000, footerRefreshMs: 200 },
+		);
+
+		await age;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.equal(usageRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a terminal session exits at once when asked (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The driver asks pi to quit itself once the answer has settled, and reports success
+		// only if pi is gone within five seconds, so the pane a person leaves closes at
+		// once. (Pi exits itself on /quit either way, so this judges the exit a person
+		// sees, not the timer's lifetime; that the timer ends with its session is judged
+		// by the /new test above.) The settled session behind the ask has its footer
+		// number published.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 1500,
+			footerRefreshMs: 100,
+			tuiQuitAfterAnswer: true,
+		});
+
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -11076,24 +12974,21 @@ test("when a turn falls through two seats, the middle one on a login that report
 			[MUSE_LOGIN, "muse-ember-1.1", "max"],
 			["codex-b", "sol", "low"],
 		]);
-		// In order, both keys together: the fresh pane's texts, then each seat's model and
-		// usage texts as a pair at the moment the router sends that request — the first seat,
-		// the silent middle seat it falls to, and the seat it falls to next — and only then
-		// turn end republishing the last model. The two texts never settle on different seats.
+		// In order, both keys together: the fresh pane's texts, then each seat at the moment the
+		// router sends its request — the first seat (whose usage text the preview already
+		// published, so it is not redrawn unchanged), the silent middle seat it falls to, and
+		// the seat it falls to next — and only then turn end republishing the last model. The
+		// two texts never settle on different seats (pi-chains-okq.24.7).
 		assert.deepEqual(run.statuses, [
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
 			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
 		]);
@@ -11270,20 +13165,16 @@ test("when a request in the middle of a turn climbs back to a login that reports
 		// the same record. No step here is a reopened pane predicting the climb seat in advance:
 		// remove the router's publishing at the moment it sends a request and the usage text
 		// never leaves codex-b, while the model text names the climbed seat only at turn end.
+		// The usage text is published only when it changes (pi-chains-okq.24.7): the earlier
+		// seat's preview stands through its requests, and only the climb changes it.
 		assert.deepEqual(run.statuses, [
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: `\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 high\u001b[0m` },
 			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
@@ -11877,209 +13768,74 @@ test("pi-chains:serving still gets its answer when the listener throws", () => {
 	}
 });
 
-/** One meter item as usage-bar's snapshot writes it, by its id and name: its fraction used, its reset time and its color word. */
-const usageBarMeter = (id: string, name: string, fraction: number, resetsAt: string, color: string) => ({
-	id,
-	name,
-	fraction,
-	resetsAt,
-	value: { value: Math.round(fraction * 100), unit: "%", text: `${Math.round(fraction * 100)}% used`, color },
+/** One window in the usage reader's saved file: its id, percent used, reset time and the time that number was checked, in epoch milliseconds. */
+const readerWindow = (id: string, percentUsed: number, resetsAt: number, checkedAt: number = Date.now()) => ({ id, percentUsed, resetsAt, checkedAt });
+
+/** One login in the usage reader's saved file, with one good check at the time given. */
+const readerSavedLogin = (provider: string, piLogins: Array<string>, windows: Array<ReturnType<typeof readerWindow>>, checkedAt: number = Date.now()) => ({
+	provider,
+	piLogins,
+	plan: null,
+	accountName: null,
+	windows,
+	windowsCheckedAt: checkedAt,
+	lastCheckedAt: checkedAt,
+	check: { state: "good", checkedAt },
 });
 
-/** One five-hour meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
-const usageBarFiveHour = (fraction: number, resetsAt: string, color: string) => usageBarMeter("five_hour", "5 Hour", fraction, resetsAt, color);
+/** The usage reader's saved file holding the logins given, by their reader ids. */
+const readerUsageFile = (logins: Record<string, ReturnType<typeof readerSavedLogin>>) => ({ logins });
 
-/** One weekly meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
-const usageBarWeekly = (fraction: number, resetsAt: string, color: string) => usageBarMeter("weekly", "Weekly", fraction, resetsAt, color);
+/** The usage reader's saved file in a workspace: under its state folder, or the fake home's local state beside it. */
+const readerStatePathOf = (workspace: Workspace): string =>
+	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "usage.json");
 
-/** One signed-in account's meters section, listing the pi providers it covers, as usage-bar's snapshot writes it. */
-const usageBarSection = (
-	id: string,
-	piProviders: Array<string>,
-	items: Array<ReturnType<typeof usageBarMeter>>,
-) => ({
-	id,
-	kind: "meters",
-	title: id,
-	piProviders,
-	items,
-});
+/** Write the usage reader's saved file in a workspace, as a reader check in another process would leave it. */
+const writeReaderUsage = (workspace: Workspace, contents: JsonValue): void => {
+	mkdirSync(dirname(readerStatePathOf(workspace)), { recursive: true });
+	writeFileSync(readerStatePathOf(workspace), JSON.stringify(contents));
+};
 
-/** A usage-bar snapshot in the bar-snapshot/1 shape, generated at the time given, refreshing every 60 seconds. */
-const usageBarSnapshot = (sections: Array<ReturnType<typeof usageBarSection>>, generatedAt: string = new Date().toISOString()) => ({
-	generatedAt,
-	refreshSeconds: 60,
-	schema: "bar-snapshot/1",
-	source: "usage-bar",
-	title: "Usage",
-	sections,
-});
+/** Make one saved login's numbers an old check's, so the next reader ask checks it again: its check and window times two minutes ago. */
+const ageSavedReaderLogin = (workspace: Workspace, loginId: string): void => {
+	const path = readerStatePathOf(workspace);
 
-/** How many requests the extension sent OpenCode Go's usage service, as the test provider logged them. */
+	if (!existsSync(path)) {return;}
+
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	assert.ok(isJsonObject(parsed) && isJsonObject(parsed.logins));
+
+	const entry = parsed.logins[loginId];
+
+	assert.ok(isJsonObject(entry));
+
+	const aged = Date.now() - 120_000;
+
+	entry.lastCheckedAt = aged;
+	entry.windowsCheckedAt = aged;
+
+	if (isJsonObject(entry.check)) {entry.check.checkedAt = aged;}
+
+	if (Array.isArray(entry.windows)) {
+		for (const window of entry.windows) {
+			if (isJsonObject(window)) {window.checkedAt = aged;}
+		}
+	}
+
+	writeFileSync(path, JSON.stringify(parsed));
+};
+
+/** How many requests were sent to OpenCode Go's usage service, as the test provider logged them. */
 const usageRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.openCodeGoUsageLog).length;
 
-/** How many requests the extension sent Token Harbor's allowance check, as the test provider logged them. */
+/** How many requests were sent to Token Harbor's allowance check, as the test provider logged them. */
 const tokenHarborAllowanceRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.tokenHarborAllowanceLog).length;
 
 const inTwoHoursIso = (): string => new Date(Date.now() + 2 * HOUR_MS).toISOString();
 const inThreeHoursIso = (): string => new Date(Date.now() + 3 * HOUR_MS).toISOString();
 
-test("a current usage-bar file shows its five-hour percent, reset time and color word in the footer status, ahead of the answer's headers", async () => {
-	const resetsAt = inThreeHoursIso();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, resetsAt, "orange")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 67% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file whose weekly item is more used than its five-hour item shows the weekly window in the footer status, ahead of the answer's headers", async () => {
-	const fiveHourResetsAt = inTwoHoursIso();
-	const weeklyResetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [
-				usageBarFiveHour(0.12, fiveHourResetsAt, "green"),
-				usageBarWeekly(0.93, weeklyResetsAt, "red"),
-			]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(Date.parse(weeklyResetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a usage-bar file older than twice its refreshSeconds leaves a weekly reading to the answer's 7-day headers", async () => {
-	const fiveHourResetSeconds = plannedResetSeconds();
-	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
-	const generatedAt = new Date(Date.now() - 150_000).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: {
-			"claude-bridge/opus": {
-				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.5, weeklyResetSeconds).headers },
-			},
-		},
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [
-				usageBarFiveHour(0.67, inThreeHoursIso(), "orange"),
-				usageBarWeekly(0.93, new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString(), "red"),
-			]),
-		], generatedAt),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge wk 50% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file with a five-hour item but no weekly item leaves a weekly reading to the answer's 7-day headers", async () => {
-	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: {
-			"claude-bridge/opus": {
-				headers: { ...claudeFiveHour(0.42, plannedResetSeconds()).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
-			},
-		},
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.12, inTwoHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a usage-bar file older than twice its refreshSeconds leaves the footer status on the answer's headers", async () => {
-	const resetSeconds = plannedResetSeconds();
-	const generatedAt = new Date(Date.now() - 150_000).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, inThreeHoursIso(), "orange")]),
-		], generatedAt),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file with no section for the login leaves the footer status on the answer's headers", async () => {
-	const resetSeconds = plannedResetSeconds();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is current and covers OpenCode Go, pi-chains sends OpenCode Go's usage service no request", () => {
-	const workspace = makeWorkspace({
-		chainsFile: openCodeGoChain,
-		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, inTwoHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		runPiIn(workspace, ["-p", "--model", "opencode-go/flash", "say hello"]);
-		assert.equal(usageRequestsOf(workspace), 0);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is missing, pi-chains asks OpenCode Go's usage service itself", () => {
+test("an OpenCode Go answer asks the usage reader, which checks OpenCode Go's usage service once", () => {
 	const workspace = makeWorkspace({
 		chainsFile: openCodeGoChain,
 		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
@@ -12093,51 +13849,25 @@ test("while usage-bar's file is missing, pi-chains asks OpenCode Go's usage serv
 	}
 });
 
-test("OpenCode Go's footer status shows usage-bar's rolling numbers while its file is current", async () => {
+test("OpenCode Go's footer status shows the usage reader's rolling numbers", async () => {
 	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		chainsFile: openCodeGoChain,
 		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, resetsAt, "green")]),
-		]),
 	});
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 33% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 });
 
-test("an Antigravity login that pi-chains cannot read shows the five-hour numbers of usage-bar's file", async () => {
-	const resetsAt = inTwoHoursIso();
-
-	const workspace = makeWorkspace({
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("gemini", ["antigravity"], [usageBarFiveHour(0.20, resetsAt, "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mantigravity 5h 20% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("an Antigravity login that usage-bar's file does not cover shows its usage as unknown", async () => {
-	const workspace = makeWorkspace({
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
-		]),
-	});
+test("an Antigravity login with no reader login shows its usage as unknown", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
@@ -12147,25 +13877,41 @@ test("an Antigravity login that usage-bar's file does not cover shows its usage 
 	}
 });
 
-test("a hand-picked Token Harbor model maps to its login, and the footer shows usage-bar's weekly reading for it (pi-chains-okq.14.1)", async () => {
-	const resetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+test("a hand-picked Antigravity model shows the usage reader's saved gemini reading in the footer (pi-chains-okq.24.6)", async () => {
+	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("tokenharbor", ["tokenharbor"], [usageBarWeekly(0.42, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			gemini: readerSavedLogin("gemini", ["antigravity"], [readerWindow("five_hour", 42, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
-		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mtokenharbor wk 42% \u00b7 resets ${resetsWeekdayHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mantigravity 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 });
 
-test("a hand-picked Token Harbor model with no usage-bar section shows usage unknown in gray, and the footer sends no allowance check (pi-chains-okq.14.1)", async () => {
+test("a hand-picked Token Harbor model maps to its login, and the footer shows the usage reader's weekly reading for it (pi-chains-okq.14.1)", async () => {
+	const resetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		recordStatus: true,
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 42, reset_at: resetsAt }),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mtokenharbor wk 42% · resets ${resetsWeekdayHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked Token Harbor model with no reader numbers shows usage unknown in gray, and the footer sends no allowance check (pi-chains-okq.14.1)", async () => {
 	const workspace = makeWorkspace({ recordStatus: true });
 
 	try {
@@ -12177,14 +13923,14 @@ test("a hand-picked Token Harbor model with no usage-bar section shows usage unk
 	}
 });
 
-test("a fresh pane sends its first request past a login that usage-bar's file says is planned", async () => {
+test("a fresh pane sends its first request past a login the usage reader's saved numbers say is planned", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inTwoHoursIso(), "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 96, Date.parse(inThreeHoursIso()))]),
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(inTwoHoursIso()))]),
+		}),
 	});
 
 	try {
@@ -12195,42 +13941,21 @@ test("a fresh pane sends its first request past a login that usage-bar's file sa
 	}
 });
 
-test("a fresh pane's footer status names the login its first request goes to, past a login usage-bar's file says is planned", async () => {
+test("a fresh pane's footer status names the login its first request goes to, past a login the usage reader's saved numbers say is planned", async () => {
 	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 96, Date.parse(inThreeHoursIso()))]),
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("usage-bar's file wins over an answer's headers for the planned move: its reading below the threshold keeps the login for the next message", () => {
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.96, plannedResetSeconds()) },
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
-		assertReached(run, [
-			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", "high"],
-		]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

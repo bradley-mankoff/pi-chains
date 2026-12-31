@@ -1,0 +1,15 @@
+{
+  "five_hour": {
+    "utilization": 61.0,
+    "resets_at": "2026-10-23T19:39:59.627930+00:00"
+  },
+  "seven_day": {
+    "utilization": 28.0,
+    "resets_at": "2026-10-27T05:59:59.627952+00:00"
+  },
+  "seven_day_opus": null,
+  "iguana_necktie": {
+    "utilization": 0.0,
+    "limit_dollars": 100
+  }
+}

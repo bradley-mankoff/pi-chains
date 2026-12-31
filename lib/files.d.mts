@@ -13,8 +13,12 @@ export declare function errorMessage(error: unknown): string;
 /** Read one JSON file as an object, or the reason it is not one. A missing file is an empty object. */
 export declare function readJsonObject(path: string): { file: JsonObject } | { problem: string };
 
-/** Write text to a file in one move: a temporary file beside it, renamed over it, so no reader sees half of it. */
-export declare function writeFileInOneMove(path: string, text: string): void;
+/**
+ * Write text to a file in one move: a temporary file beside it, renamed over it, so no reader sees half of it.
+ * `mode`, when given, is set on the temporary file before the rename, so the file at `path`
+ * never stands readable by others for a moment.
+ */
+export declare function writeFileInOneMove(path: string, text: string, mode?: number): void;
 
 /**
  * Take a lock beside a file, waiting while another process holds it and taking a lock left by a
