@@ -71,6 +71,9 @@
  * abort during that wait, while the run is at its settle boundary with every entry marked used up,
  * as a person pressing Escape at that moment would.
  *
+ * CHAINS_TEST_STANDIN_USAGE names a JSON file holding the payload the stand-in provider
+ * part's service (tests/fixtures/standin-provider.mjs, pi-chains-okq.24.14) answers with,
+ * so a test can add a whole new provider to the reader with no change in the extension.
  * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
  * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
  * answer a rolling 5-hour reading without the extension spending a real request on the service:
@@ -297,6 +300,11 @@ const logRequest = (envName: string): void => {
 
 globalThis.fetch = (input: unknown, init?: unknown) => {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
+
+	// The stand-in provider part's service (pi-chains-okq.24.14): answered from the payload file a test sets.
+	if (url.includes("standin.invalid")) {
+		return Promise.resolve(standInResponse("CHAINS_TEST_STANDIN_USAGE"));
+	}
 
 	if (url.includes("tokenharbor.ai") && url.includes("/api/cli/free-tier")) {
 		logRequest("CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE_LOG");
@@ -655,6 +663,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// A login named muse that does not speak the Muse Code API: pi-chains must map it to no
 		// account, since the API decides, never the name.
 		muse: [model("muse-ember-1.1")],
+		// The stand-in provider part's login (pi-chains-okq.24.14): a provider the Chain extension
+		// has never heard of, speaking its own API at a dead address, read only through the reader.
+		"standin-a": [model("alpha")],
+		"standin-b": [model("alpha")],
+		// A second provider speaking the stand-in API with no stand-in login entry: the
+		// reader must not credit it with standin-a's numbers (pi-chains-okq.24.14 review).
+		"other-b": [model("alpha")],
+		openrouter: [model("alpha")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
@@ -664,6 +680,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"opencode-go-b": "anthropic-messages",
 		"test-c": "anthropic-messages",
 		"meta-muse": "muse-code-sdk",
+		"standin-a": "standin-api",
+		"standin-b": "standin-api",
+		"other-b": "standin-api",
+		openrouter: "openai-completions",
 	};
 	// OpenCode Go and Token Harbor logins point at their services' URLs, under the paths their
 	// models use there; every other provider here points at a dead local address.
@@ -674,6 +694,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		tokenharbor: "https://tokenharbor.ai/v1",
 		"harbor-b": "https://tokenharbor.ai/v1",
 		"meta-muse": "muse-code-sdk://local",
+		openrouter: "https://openrouter.ai/api/v1",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {

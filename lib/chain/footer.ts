@@ -37,16 +37,18 @@
  * never changes the login shown; a login with no reading shows usage unknown, as below.
  * Before the first routed request both texts are published from that predicted record — the
  * model text's form below decides when its arrow shows. For a model picked by hand the
- * account is the model's provider, when pi-chains can map the model to an account: a Claude or
- * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. Muse Code and
- * Antigravity show usage unknown in gray until the usage reader's check of their maker's
- * own program covers them. An answer on such a
- * hand-picked model records its reading exactly as a routed answer does — Claude or Codex
- * headers, or the usage reader's check — into the same per-account readings, so it shows its
- * percent after it answers and its five-hour reading feeds the planned marks. A model
- * pi-chains cannot map to an account, no model, and a Chain with no account that may take the
- * next request clear the status rather than leave a stale account showing. The planned move
- * reads the account's five-hour reading,
+ * account is the model's provider, when the usage reader knows a login for that provider
+ * whose login watches a five-hour or weekly window (by its pi login name, or by the API
+ * its models speak) or its models speak a Claude or Codex API. A balance-only login the
+ * reader knows, such as OpenRouter's, watches neither window and gets no status. Muse
+ * Code and Antigravity show usage unknown in gray until the usage reader's check of
+ * their maker's own program covers them. An answer on such a hand-picked model records
+ * its reading exactly as a routed answer does — Claude or Codex headers, or the usage
+ * reader's check — into the same per-account readings, so it shows its percent after it
+ * answers and its five-hour reading feeds the planned marks. A model with no login
+ * watching a five-hour or weekly window, no model, and a Chain with no account that may
+ * take the next request clear the status rather than leave a stale account showing. The
+ * planned move reads the account's five-hour reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
  * Publishing the status adds no provider request of its own: asking the reader is the
  * readings part's work beside an answer, never this publishing's, and never waits.

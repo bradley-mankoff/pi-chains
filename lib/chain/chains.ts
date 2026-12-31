@@ -1055,7 +1055,7 @@ const heldAccountsOf = (ctx: ExtensionContext): Set<string> => new Set(Object.ke
 /**
  * The usage-reader queries for one role's seats, one per account (its first seat's model
  * names its attribution). A held account's query starts its due check at the ask, as a
- * Muse Code or Antigravity account's does (readerQueryForAccount).
+ * Muse Code or Antigravity account's does (its part declares `checkOnAsk`).
  */
 const readerQueriesForEntries = (ctx: ExtensionContext, entries: Chain, role: string, moveThresholds: MoveThresholds) => {
 	const queries: Array<ReaderLoginQuery> = [];
@@ -1072,14 +1072,7 @@ const readerQueriesForEntries = (ctx: ExtensionContext, entries: Chain, role: st
 			const api = typeof model?.api === "string" ? model.api : "";
 			const baseUrl = typeof model?.baseUrl === "string" ? model.baseUrl : "";
 
-			const query = readerQueryForAccount(
-				account,
-				account,
-				api,
-				baseUrl,
-				moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]),
-				{ role, account, model: entry.model },
-			);
+			const query = readerQueryForAccount(account, api, moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]), { role, account, model: entry.model });
 
 			if (held.has(account)) {query.startCheck = true;}
 
@@ -1122,21 +1115,15 @@ export const applyReaderReadingsFor = async (
 
 		queries = readerQueriesForEntries(ctx, entries, model.id, live.moveThresholds);
 	} else {
-		const account = handPickedAccountOf(model);
-
-		if (account === undefined) {return;}
+		// A hand-picked model's provider is asked about whether or not it is known yet: the
+		// reader's answer decides (handPickedAccountOf, read after this ask at session start
+		// and on a model switch), so a provider added to the reader needs no table here.
+		const account = model.provider;
 
 		const api = typeof model.api === "string" ? model.api : "";
 		const baseUrl = typeof model.baseUrl === "string" ? model.baseUrl : "";
 
-		const query = readerQueryForAccount(
-			account,
-			model.provider,
-			api,
-			baseUrl,
-			live.moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]),
-			{ role: "hand-picked", account, model: model.id },
-		);
+		const query = readerQueryForAccount(account, api, live.moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]), { role: "hand-picked", account, model: model.id });
 
 		if (heldAccountsOf(ctx).has(account)) {query.startCheck = true;}
 
@@ -1153,8 +1140,11 @@ export const applyReaderReadingsFor = async (
  * next request would go to (the seat its latest answer came from, climbed from as the router
  * climbs) is predicted and stored as predicted. When no seat may take a request the record
  * stays empty and the usage text clears with it, so the model text shows the role alone. For a
- * hand-picked model the usage account is its provider, when pi-chains can map it to one, and
- * the usage text clears when it cannot. The publisher is captured from this live ctx
+ * hand-picked model the usage account is its provider, when the usage reader knows a login
+ * for it whose login watches a five-hour or weekly window (or its models speak a Claude or
+ * Codex API this part reads itself), and the usage text clears when it does not — as it
+ * does for a balance-only login the reader knows, such as OpenRouter's, which watches
+ * neither window. The publisher is captured from this live ctx
  * and publishes only in TUI mode, so a reading applied later through the same publisher (a
  * usage-reader ask settling) still finds the session's current account. It never throws.
  */

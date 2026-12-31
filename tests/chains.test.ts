@@ -35,6 +35,7 @@ const branchSummaryExtension = join(root, "tests", "fixtures", "branch-summary.t
 const extensionCompactionExtension = join(root, "tests", "fixtures", "extension-compaction.ts");
 const extensionBranchSummaryExtension = join(root, "tests", "fixtures", "extension-branch-summary.ts");
 const directInBeforeCompactExtension = join(root, "tests", "fixtures", "direct-in-before-compact.ts");
+const standinProviderModule = join(root, "tests", "fixtures", "standin-provider.mjs");
 const twoSessionsScript = join(root, "tests", "fixtures", "two-sessions.ts");
 const twoSessionsCompactScript = join(root, "tests", "fixtures", "two-sessions-compact.ts");
 const twoSessionsRateLimitsScript = join(root, "tests", "fixtures", "two-sessions-rate-limits.ts");
@@ -348,6 +349,8 @@ type Options = {
 	readerUsage?: JsonValue;
 	/** The reply a stand-in `muse` program prints for `muse usage --json`, kept in a payload file the program re-reads each run, for a test that rewrites Muse Code's percent mid-session. */
 	museUsage?: JsonValue;
+	/** The payload the stand-in provider part's service answers with (its five-hour percent and reset), kept in a file the test provider re-reads each fetch. */
+	standinUsage?: { percentUsed: number; resetsAt: string };
 	/** The payload Token Harbor's allowance check returns, written for the test provider to answer with: plan_exhausted, exhausted, reset_at. */
 	tokenHarborAllowance?: JsonValue;
 	/** Record every footer status the session publishes, through the recording interface stub. */
@@ -412,6 +415,8 @@ type Workspace = {
 	museProgram?: string;
 	/** The payload file the stand-in `muse` re-reads on each run, when a test sets one. */
 	museUsageFile?: string;
+	/** The payload file the stand-in provider part's service answers from, when a test sets one. */
+	standinUsageFile?: string;
 	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
 	openCodeGoUsageLog: string;
 	/** The file each request to Token Harbor's allowance check is logged to, one line each, so a test can count them. */
@@ -792,6 +797,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 		museProgram: undefined,
 		museUsageFile: undefined,
+		standinUsageFile: undefined,
 		pickModel: options.pickModel,
 		pickThinking: options.pickThinking,
 		directModel: options.directModel,
@@ -851,6 +857,11 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeFileSync(join(dir, "token-harbor-allowance.json"), JSON.stringify(options.tokenHarborAllowance));
 	}
 
+	if (options.standinUsage !== undefined) {
+		workspace.standinUsageFile = join(dir, "standin-usage.json");
+		writeFileSync(workspace.standinUsageFile, JSON.stringify(options.standinUsage));
+	}
+
 	if (options.museUsage !== undefined) {
 		workspace.museUsageFile = join(dir, "muse-usage-payload.json");
 		writeFileSync(workspace.museUsageFile, JSON.stringify(options.museUsage));
@@ -876,7 +887,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		options.openCodeGoUsage !== undefined ||
 		options.openCodeGoUsageHangs ||
 		options.tokenHarborAllowance !== undefined ||
-		options.museUsage !== undefined
+		options.museUsage !== undefined ||
+		options.standinUsage !== undefined
 	) {
 		const tokenExpires = Date.now() + 7 * 24 * 3_600_000;
 		writeFileSync(
@@ -895,6 +907,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 				"zen-b": { type: "api_key", key: "test-key" },
 				tokenharbor: { type: "api_key", key: "test-key" },
 				"harbor-b": { type: "api_key", key: "test-key" },
+				"standin-a": { type: "api_key", key: "test-key" },
 			}),
 		);
 	}
@@ -1027,9 +1040,21 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// keep their real addresses, which the fixture provider's fetch stand-in answers.
 	env.PI_CHAINS_CLAUDE_USAGE_URL = "http://127.0.0.1:0/claude";
 	env.PI_CHAINS_CODEX_USAGE_URL = "http://127.0.0.1:0/codex";
+	env.PI_CHAINS_OPENROUTER_USAGE_URL = "http://127.0.0.1:0/openrouter";
 	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
 	env.PI_CHAINS_AGY_PROGRAM = join(workspace.dir, "no-agy-program");
 	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
+
+	// A stand-in provider part stands in the reader only where a test set one (pi-chains-okq.24.14):
+	// the module file beside the built-ins, and its service's payload through the test provider's fetch.
+	if (workspace.standinUsageFile !== undefined) {
+		env.PI_CHAINS_USAGE_EXTRA_PROVIDERS = standinProviderModule;
+		env.CHAINS_TEST_STANDIN_USAGE = workspace.standinUsageFile;
+	} else {
+		delete env.PI_CHAINS_USAGE_EXTRA_PROVIDERS;
+		delete env.CHAINS_TEST_STANDIN_USAGE;
+	}
+
 	delete env.PI_CHAINS_OPENCODE_GO_USAGE_URL;
 	delete env.PI_CHAINS_TOKEN_HARBOR_USAGE_URL;
 
@@ -9527,6 +9552,159 @@ test("a later good reader check below the percent ends a saved number's hold (pi
 		]);
 		assert.deepEqual(run.plannedMarks, {});
 		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(eventsHeardIn(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader gives its login a footer number with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "standin-a/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		standinUsage: { percentUsed: 42, resetsAt },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mstandin-a 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader moves the next message early with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "standin-a/alpha", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		standinUsage: { percentUsed: 96, resetsAt },
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitMs: 1000 }, { prompt: "say again" }]);
+
+		assertReached(run, [
+			["standin-a", "alpha", "high"],
+			["test", "beta", "max"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["standin-a"]);
+		assert.equal(run.plannedMarks["standin-a"].utilization, 96);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a stand-in provider part added to the reader gives its hand-picked login a footer number and a planned mark with no change in the Chain extension (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		standinUsage: { percentUsed: 96, resetsAt },
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "standin-a/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[31mstandin-a 5h 96% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["standin-a"]);
+		assert.equal(run.plannedMarks["standin-a"].utilization, 96);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked OpenCode Go model with no auth.json entry shows usage unknown in gray, as before (pi-chains-okq.24.14)", async () => {
+	// No auth.json stands in this workspace: pi knows the login only by its models' base
+	// URL (its key may stand in models.json or the OPENCODE_API_KEY environment variable),
+	// which named its footer account before the reader decided hand-picked accounts.
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "opencode-go/flash"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), "\u001b[90mopencode-go 5h usage unknown\u001b[0m");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked OpenRouter model shows no usage status, as before, because a balance is never a footer window (pi-chains-okq.24.14)", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
+
+	writeFileSync(join(workspace.agentDir, "auth.json"), JSON.stringify({ openrouter: { type: "api_key", key: "sk-or-test-key" } }));
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "openrouter/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a provider speaking a stand-in part's API with no login of its own gets none of that part's numbers (pi-chains-okq.24.14)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		standinUsage: { percentUsed: 42, resetsAt },
+		recordStatus: true,
+	});
+
+	// The stand-in part has two logins here; other-b (registered beside it, speaking its
+	// API, with no login entry) must not be credited with either one's numbers.
+	writeFileSync(
+		join(workspace.agentDir, "auth.json"),
+		JSON.stringify({
+			"standin-a": { type: "api_key", key: "test-key" },
+			"standin-b": { type: "api_key", key: "test-key" },
+		}),
+	);
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "other-b/alpha"], "say hello", "answered by alpha", { recordStatus: true, tuiSettleMs: 300 });
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.ok(published.length > 0 && published.every((text) => text === null), JSON.stringify(published));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an OpenCode Go login held at 96 percent by a saved reader number is checked when a session asks and used again at 10 (pi-chains-okq.24.14)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const resetsAt = new Date(resetsAtMs).toISOString();
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 96, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		// The service answers late, so the check the first ask starts cannot land before the first
+		// request is routed past the held login; it lands during the wait between messages.
+		openCodeGoUsageDelayMs: 2500,
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [{ prompt: "say hello" }, { waitMs: 3500 }, { prompt: "say again" }]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

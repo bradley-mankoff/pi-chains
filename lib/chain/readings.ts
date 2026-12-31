@@ -21,10 +21,17 @@
  * and the five-hour reading is applied to the planned mark as the reader's saved reading
  * for the account then confirms it.
  *
- * An answer that carries no usage of its own — OpenCode Go (known by its models' base URL,
- * never its name), Muse Code, Gemini, Token Harbor — starts one background ask of the
- * reader for that account, on a successful answer only. The ask runs beside the answer:
- * pi awaits this event before the answer streams, and awaiting a check would delay every
+ * An answer whose login's provider part declares that its answers carry no usage numbers
+ * this part can read — OpenCode Go, Muse Code, Gemini, Token Harbor and OpenRouter today,
+ * any stand-in or future provider part tomorrow — starts one background ask of the
+ * reader for that account, on a successful answer only. The reader's answer names the pi
+ * logins behind each of its logins, so this part finds an account's login by its pi login
+ * name (or, where a part declares the API its models speak and a folder names the login
+ * otherwise, by that API) and reads the declaration from there: no table in this part
+ * turns an account, API or base URL into a reader login or into whether the reader
+ * checks it (pi-chains-okq.24.14). What stays here is only what this part reads from
+ * answers themselves, Claude's and Codex's header and event shapes above.
+ * The ask runs beside the answer: pi awaits this event before the answer streams, and awaiting a check would delay every
  * answer by a provider round trip, hang the turn outright if the provider stalled, and
  * hold Escape up. So the handler returns at once, the reader checks in this process under
  * its own timing rules and locks, and the reading is applied and the footer status
@@ -37,8 +44,9 @@
  * (applySavedReaderReadings, called at session start, on a model switch, at a new message,
  * at a settle and in the router): that ask never waits for a check — it applies the numbers
  * the reader has already saved, from an earlier check or an earlier answer in any session,
- * and beside the work it starts a due check for an account whose answers never reach this
- * part (Muse Code, Antigravity) and for a login already held back by a planned mark, so a
+ * and beside the work it starts a due check for a login whose part declares `checkOnAsk`
+ * (its answers may never reach this part: Muse Code and Gemini today) and for a login held
+ * back by a planned mark — already standing, or set by the saved number this very ask applies — so a
  * session with no screen learns Muse Code's usage during its first answer instead of at
  * its settle, when shutdown would stop the check before it saved anything, and a held login
  * can be let back by the later good check that reads lower. When such a check lands, its
@@ -57,13 +65,13 @@
  * every caller of the callback path republishes the footer's usage status afterwards.
  * Weekly and monthly windows never write a planned mark in this part.
  */
-import { ANTHROPIC_API, CLAUDE_APIS, CLAUDE_BRIDGE_API, CODEX_API, MUSE_CODE_API, OPENCODE_GO_BASE_URL_PREFIX, defaultMoveAtPercent } from "../chains-rules.mjs";
+import { CLAUDE_APIS, CODEX_API, defaultMoveAtPercent } from "../chains-rules.mjs";
 import { isObject } from "../files.mjs";
 import { getUsage, saveAnswerReadings } from "../usage/reader.mjs";
 import type { DocumentLogin, UsageDocument } from "../usage/reader.mjs";
 import type { JsonObject } from "../files.mjs";
 import type { CapturedContext } from "./shared-file.js";
-import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
+import { epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
 import type { TokenHarborAllowance } from "./usage-limits.js";
 import type { ServiceTier } from "./routing-log.js";
 
@@ -393,85 +401,70 @@ export const fiveHourReadingOf = (account: string): FiveHourReading | undefined 
 export const weeklyReadingOf = (account: string): WeeklyReading | undefined => weeklyReadings.get(account);
 
 /**
- * One account to ask the usage reader about: the account this extension knows it by, how
- * to name its login to the reader (exact reader ids where the account's kind determines
- * them, else the account's own name, which the reader matches against its logins' pi
- * login names), its move threshold, who its readings are attributed to when they write a
- * planned mark, and whether an ask for it starts a due check beside the work (see
- * readerQueryForAccount). Built by the callers that know the account's models (the
- * router, the footer prediction, an answer's own attribution).
+ * One account to ask the usage reader about: the account this extension knows it by (a pi
+ * login name, as the reader's answer names the pi logins behind each of its logins), the
+ * API its models speak (carried beside the account name so the reader can answer for a
+ * login a folder names otherwise, where its provider part declares that API), its move
+ * threshold, who its readings are attributed to when they write a planned mark, and
+ * whether a caller that knows the login is held back by a standing planned mark asks for
+ * a due check beside the work. Built by the callers that know the account's models (the
+ * router, the footer prediction, an answer's own attribution); whether an ask starts a
+ * due check for any other reason is decided from the reader's own answer in
+ * applySavedReaderReadings, never from a table here.
  */
 export type ReaderLoginQuery = {
 	account: string;
-	loginIds: Array<string>;
-	logins: Array<string>;
+	api: string;
 	threshold: number;
 	attribution: ReadingAttribution;
 	startCheck: boolean;
 };
 
 /**
- * The reader query for one account, named the way the reader knows its login precisely.
- * Precision matters: the reader answers a name its ids, providers and pi login names
- * match, so asking by an account named as its provider ("opencode-go", "tokenharbor")
- * would answer for every login of that provider and check them all, when only this
- * account was asked about. So the kinds whose reader login is one per Mac or one per pi
- * login are asked by exact reader id: Muse Code by its API (the one `muse` login,
- * whatever the account is called), an OpenCode Go or Token Harbor login by its models'
- * base URL, the one Claude login only for its own pi names (`anthropic`,
- * `claude-bridge` — a third-party login whose models merely speak the Anthropic API is
- * no more Claude than its name is, and Claude's numbers are never applied to it),
- * Antigravity as the `gemini` login it is, and a Codex seat by its name. Every other
- * account is asked by its own name, which the reader matches to the login whose pi
- * login names include it (see readerLoginOf, which never takes a provider match).
+ * The reader query for one account: its own pi login name and the API its models speak,
+ * its threshold and its attribution. No account name, API or base URL is turned into a
+ * reader login id here; the reader answers by pi login name and by the API a provider
+ * part declares, and this part then finds the login in that answer by pi login name
+ * (readerLoginOf) — so a provider added to the reader is
+ * asked about exactly as the ones there are, and a third-party login whose models speak
+ * the Anthropic API is no more Claude than its name is, because Claude's login answers
+ * to `anthropic` and `claude-bridge` only. Precision is kept the same way it always was,
+ * on the finding side: a provider match alone never takes a login, so one login's
+ * numbers are never applied to another login of the same provider.
  *
- * `startCheck` stands where a due check must start at an ask rather than at an answer:
- * a Muse Code or Antigravity account, whose answers may never reach this part (their
- * bridges report no response), so only an ask at session start, in the router or at a
- * settle can start its check in time to save before a session with no screen ends. A
- * caller that knows the login is held back by a planned mark sets it too, so the held
- * login gets the later good check that ends its hold even while no answer runs on it.
+ * `startCheck` starts false: a caller that knows the login is held back by a planned mark
+ * standing in the shared file sets it, so the held login gets the later good check that
+ * ends its hold even while no answer runs on it. The other reasons an ask starts a due
+ * check — a login whose answers may never reach this part, and a login the saved number
+ * this ask applies holds back — are read off the reader's answer in
+ * applySavedReaderReadings.
  */
-export const readerQueryForAccount = (
-	account: string,
-	provider: string,
-	api: string,
-	baseUrl: string,
-	threshold: number,
-	attribution: ReadingAttribution,
-): ReaderLoginQuery => {
-	const antigravity = account === "antigravity" || provider === "antigravity";
-	let loginIds: Array<string> = [];
-	let logins: Array<string> = [];
-
-	if (api === MUSE_CODE_API) {
-		loginIds = ["muse"];
-	} else if (baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
-		loginIds = [account === "opencode-go" ? "opencode-go" : `opencode-go:${account}`];
-	} else if (baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {
-		loginIds = [`tokenharbor:${account}`];
-	} else if (account === "anthropic" || account === "claude-bridge" || provider === "anthropic" || provider === "claude-bridge") {
-		loginIds = ["claude"];
-	} else if (antigravity) {
-		loginIds = ["gemini"];
-	} else if (api === CODEX_API) {
-		loginIds = [`codex:${account}`];
-	} else {
-		logins = [account];
-	}
-
-	return { account, loginIds, logins, threshold, attribution, startCheck: api === MUSE_CODE_API || antigravity };
-};
+export const readerQueryForAccount = (account: string, api: string, threshold: number, attribution: ReadingAttribution): ReaderLoginQuery => ({
+	account,
+	api,
+	threshold,
+	attribution,
+	startCheck: false,
+});
 
 /**
- * The login in a reader document answering to one query: by exact reader id where the
- * query named ids, else the login whose pi login names include the account (or whose id
- * is the name asked under). A provider match alone never takes a login, so one login's
- * numbers are never applied to another login of the same provider.
+ * The login in a reader document answering to one query: the login whose pi login names
+ * include the account, else — where no login answers to the name — the login whose
+ * provider part declares the API the account's models speak, and only where a single
+ * login in the answer declares that API: with several, the account is not known to be
+ * any one of them, and a login the reader does not know gets no numbers at all. A
+ * provider match alone never takes a login, so one login's numbers are never applied to
+ * another login of the same provider.
  */
-const readerLoginOf = (document: UsageDocument, query: ReaderLoginQuery): DocumentLogin | undefined =>
-	document.logins.find((login) => query.loginIds.includes(login.id)) ??
-	document.logins.find((login) => query.logins.includes(login.id) || login.piLogins.includes(query.account));
+const readerLoginOf = (document: UsageDocument, query: ReaderLoginQuery): DocumentLogin | undefined => {
+	const byPiLogin = document.logins.find((login) => login.piLogins.includes(query.account));
+
+	if (byPiLogin !== undefined || query.api.length === 0) {return byPiLogin;}
+
+	const byApi = document.logins.filter((login) => login.api === query.api);
+
+	return byApi.length === 1 ? byApi[0] : undefined;
+};
 
 /**
  * One reader window as a reading here: its percent used, the reset time the provider gave
@@ -547,10 +540,35 @@ const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, capture
 };
 
 /**
+ * Whether each account's login carries usage numbers in its answers, as the reader's
+ * answers have declared it in this process, by account: read off every document this
+ * part applies, so recording an answer decides whether to ask the reader beside it from
+ * what the reader itself said, with no provider named here. An account no reader login
+ * answered to stands as carrying them (true): its answers are read for Claude's and
+ * Codex's header shapes as every other account's are, and an account the reader does not
+ * know asks it in vain in any case. Provider parts do not change within a process, so a
+ * declaration learned from one answer stands for the next.
+ */
+const answersCarryUsageByAccount = new Map<string, boolean>();
+
+/**
+ * The accounts a reader login has answered to in this process, by the account asked about,
+ * whose login watches a window this footer's text can show (five_hour or weekly — a
+ * balance-only login such as OpenRouter's never names a hand-picked account, as it never
+ * did named in this part): learned from every document this part applies (and the Token
+ * Harbor allowance ask), beside the declaration above. A bookkeeping set only — it names
+ * no provider: a hand-picked model's account is its provider exactly when its provider
+ * is in here (the reader knows a login for it), or when its models speak a Claude or
+ * Codex API whose answers this part reads itself (handPickedAccountOf).
+ */
+const readerKnownAccounts = new Set<string>();
+
+/**
  * Apply a reader document's numbers for the accounts asked about, each through
  * applyReaderLogin, returning whether any account's reading changed: a follow-up that
  * waited for a check redraws the footer only then, so a check that lands with no new
- * numbers (signed out, or the same numbers again) republishes nothing.
+ * numbers (signed out, or the same numbers again) republishes nothing. Each match also
+ * records what the login's part declared about its answers (see above), matched or not.
  */
 const applyReaderDocument = (document: UsageDocument, queries: Array<ReaderLoginQuery>, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): boolean => {
 	let changed = false;
@@ -558,17 +576,21 @@ const applyReaderDocument = (document: UsageDocument, queries: Array<ReaderLogin
 	for (const query of queries) {
 		const login = readerLoginOf(document, query);
 
+		answersCarryUsageByAccount.set(query.account, login?.answersCarryUsage ?? true);
+
+		if (login !== undefined && (login.watchWindowId === "five_hour" || login.watchWindowId === "weekly")) {readerKnownAccounts.add(query.account);}
+
 		if (login !== undefined && applyReaderLogin(login, query, captured, applyPlannedMark, now)) {changed = true;}
 	}
 
 	return changed;
 };
 
-/** The reader ask for the queries given: exact ids and names, deduplicated. */
+/** The reader ask for the queries given: their pi login names and spoken APIs, deduplicated. */
 const readerAskOf = (queries: Array<ReaderLoginQuery>, wait: boolean, startChecks: boolean) =>
 	getUsage({
-		loginIds: [...new Set(queries.flatMap((query) => query.loginIds))],
-		logins: [...new Set(queries.flatMap((query) => query.logins))],
+		piLogins: [...new Set(queries.map((query) => query.account))],
+		apis: [...new Set(queries.flatMap((query) => (query.api.length > 0 ? [query.api] : [])))],
 		wait,
 		startChecks,
 	});
@@ -611,9 +633,13 @@ const followUpReaderChecks = (queries: Array<ReaderLoginQuery>, captured: Captur
 /**
  * Ask the usage reader for the accounts asked about and apply its saved answer: the reader
  * answers from its saved numbers at once, so choosing where a request goes never waits on
- * a provider. Beside that answer, a due check starts without waiting for every query
- * flagged to start one (readerQueryForAccount: Muse Code and Antigravity, whose answers
- * never reach this part, and a login a caller knows is held back), and a follow-up waits
+ * a provider. Beside that answer, a due check starts without waiting for every login that
+ * needs one started at an ask: a login whose part declares `checkOnAsk` (its answers may
+ * never reach this part, so only an ask at session start, in the router or at a settle can
+ * start its check in time to save before a session with no screen ends), a login a caller
+ * knows is held back by a standing planned mark, and a login the saved number this very
+ * ask applies holds back at or above its threshold — so a held login is checked again when
+ * a session asks, and let back by the later good check that reads lower. A follow-up waits
  * for that check in the background to apply its reading and redraw the footer when it
  * lands (publishStatus, where the caller gives one). A reader that cannot answer — a
  * damaged login file it told us about, thrown by its module — applies nothing and throws
@@ -638,7 +664,13 @@ export const applySavedReaderReadings = async (
 
 	applyReaderDocument(document, queries, captured, applyPlannedMark, Date.now());
 
-	const flagged = queries.filter((query) => query.startCheck);
+	const flagged = queries.filter((query) => {
+		if (query.startCheck || readerLoginOf(document, query)?.checkOnAsk === true) {return true;}
+
+		const held = fiveHourReadings.get(query.account);
+
+		return held !== undefined && held.resetsAt > Date.now() && held.percent >= query.threshold;
+	});
 
 	if (flagged.length === 0) {return;}
 
@@ -700,7 +732,7 @@ export const tokenHarborAllowanceFromReader = async (account: string): Promise<T
 	let document: UsageDocument | undefined;
 
 	try {
-		document = await Promise.race([getUsage({ loginIds: [`tokenharbor:${account}`], wait: true, refresh: true, timeoutMs: TOKEN_HARBOR_ALLOWANCE_WAIT_MS }), timedOut]);
+		document = await Promise.race([getUsage({ piLogins: [account], wait: true, refresh: true, timeoutMs: TOKEN_HARBOR_ALLOWANCE_WAIT_MS }), timedOut]);
 	} catch {
 		return undefined;
 	} finally {
@@ -709,7 +741,12 @@ export const tokenHarborAllowanceFromReader = async (account: string): Promise<T
 
 	if (document === undefined) {return undefined;}
 
-	const login = document.logins.find((candidate) => candidate.piLogins.includes(account) || candidate.id === `tokenharbor:${account}`);
+	const login = document.logins.find((candidate) => candidate.piLogins.includes(account));
+
+	if (login !== undefined) {
+		answersCarryUsageByAccount.set(account, login.answersCarryUsage);
+		readerKnownAccounts.add(account);
+	}
 
 	if (login === undefined || login.check.state !== "good") {return undefined;}
 
@@ -759,99 +796,51 @@ export type ProviderResponseDetails = {
 	applyPlannedMark: ApplyPlannedMark;
 };
 
-/** The reader query for one routed account: the names the reader knows it by, its threshold, and the answer's own attribution. */
+/** The reader query for one routed account: its pi login name and spoken API, its threshold, and the answer's own attribution. */
 const readerQueryOf = (routed: RoutedAnswer, moveThresholds: MoveThresholds): ReaderLoginQuery =>
-	readerQueryForAccount(
-		routed.account,
-		routed.provider,
-		routed.api,
-		routed.baseUrl,
-		moveThresholds[routed.account] ?? defaultMoveAtPercent([routed.api], [routed.baseUrl]),
-		routed,
-	);
+	readerQueryForAccount(routed.account, routed.api, moveThresholds[routed.account] ?? defaultMoveAtPercent([routed.api], [routed.baseUrl]), routed);
 
 /**
- * Whether an account's readings come from the usage reader's own checks rather than its
- * answers' headers: OpenCode Go and Token Harbor by their models' base URL, Muse Code by
- * its API, and Antigravity by its provider name. These accounts' answers carry no usage
- * headers this part reads, so a successful answer asks the reader for the account.
+ * Record an answer whose login's part carries no readable numbers: on a successful answer
+ * ask the reader in the background (see askReaderInBackground) and return at once — pi
+ * awaits the response handler before the answer streams, so awaiting the check would
+ * delay every answer by a provider round trip and hang the turn outright if the provider
+ * stalled. Any other answer simply redraws its status.
  */
-const isReaderCheckedAccount = (routed: RoutedAnswer): boolean =>
-	routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX) ||
-	routed.baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX) ||
-	routed.api === MUSE_CODE_API ||
-	routed.provider === "antigravity" ||
-	routed.account === "antigravity";
+const recordReaderCheckedAnswer = (query: ReaderLoginQuery, details: ProviderResponseDetails): void => {
+	if (details.status >= 200 && details.status < 300) {
+		askReaderInBackground(query, details.captured, details.applyPlannedMark, details.publishStatus);
+
+		return;
+	}
+
+	details.publishStatus();
+};
 
 /**
- * Record one provider answer's readings, attributed to the account the router sent that request
- * to (or, for a model picked by hand, to the account that model maps to).
- *
- * A Claude or Codex answer's own header readings apply at once, as they always have, and are
- * handed to the usage reader and saved there; when the save settles the reader is asked for
- * its saved answer (starting no check) and that reading applies again through the same
- * callback, so the numbers the footer and the planned move use are the reader's saved ones
- * and agree with what the reader tells anyone else. A Claude or Codex answer carrying no
- * readings changes nothing. An account the reader checks itself (isReaderCheckedAccount,
- * decided before the header path, by base URL or API) gets no
- * reading from its headers here: a successful answer asks the reader in the background (see
- * askReaderInBackground) and this function returns at once — pi awaits the response handler
- * before the answer streams, so awaiting the check would delay every answer by a provider
- * round trip and hang the turn outright if the provider stalled. Every other account's
- * reading changes nothing and its status is simply redrawn.
+ * Record an answer through the header shapes this part reads itself (Claude's unified
+ * headers, Codex's windows by length — the one provider knowledge that stays in this
+ * part, because it reads the answers): its readings apply at once and are handed to the
+ * usage reader and saved there; when the save settles the reader is asked for its saved
+ * answer and that reading applies again through the same callback (that ask starts a due
+ * check beside it where applySavedReaderReadings flags one — a login held at or above its
+ * threshold, for example, whose per-model weekly windows are due), so
+ * the numbers the footer and the planned move use are the reader's saved ones and agree
+ * with what the reader tells anyone else. An answer carrying no readings — and every
+ * answer on any other API — changes nothing, and its status is simply redrawn.
  */
-export const recordProviderResponse = (details: ProviderResponseDetails): void => {
-	const { routed, headers, status, captured, moveThresholds, now, publishStatus, applyPlannedMark } = details;
-	const query = readerQueryOf(routed, moveThresholds);
+const recordHeaderAnswer = (query: ReaderLoginQuery, details: ProviderResponseDetails): void => {
+	const { routed, headers, captured, moveThresholds, now, publishStatus, applyPlannedMark } = details;
 
-	// An account the reader checks itself comes first, by its models' base URL or API, never
-	// by the API its models happen to speak: an OpenCode Go login's models may speak a
-	// Claude API, and its readings still come only from the reader's check, never from
-	// headers those APIs report.
-	if (isReaderCheckedAccount(routed)) {
-		if (status >= 200 && status < 300) {
-			askReaderInBackground(query, captured, applyPlannedMark, publishStatus);
-
-			return;
-		}
-
+	if (!(CLAUDE_APIS.has(routed.api) || routed.api === CODEX_API)) {
 		publishStatus();
 
 		return;
 	}
 
-	if (CLAUDE_APIS.has(routed.api) || routed.api === CODEX_API) {
-		const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, headers, now);
+	const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, headers, now);
 
-		if (readings.fiveHour !== undefined || readings.weekly !== undefined) {
-			applyAnswerReadings(readings, routed, captured, applyPlannedMark, now);
-			publishStatus();
-
-			// The numbers this answer carried are handed to the usage reader and saved there as a
-			// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
-			// the rate_limits event turned into those headers above: a person asking the reader
-			// for this login soon after then sees this answer's numbers at this answer's
-			// time and spends no check of their own while every window is fresh — a window
-			// the answer did not carry and that is more than five minutes old still spends
-			// one (the reader's rule, pi-chains-okq.24.13). The percent saved is the
-			// provider's own and
-			// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
-			// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
-			// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
-			// delays nor fails the answer, in a session with a screen or without one, routed or
-			// hand-picked — every answer reaches this branch the same way.
-			const windows = [
-				...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt }]),
-				...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt }]),
-			];
-
-			void saveAnswerReadings({ login: routed.account, windows, now })
-				.then(() => applySavedReaderReadings([query], captured, applyPlannedMark))
-				.catch(() => undefined);
-
-			return;
-		}
-
+	if (readings.fiveHour === undefined && readings.weekly === undefined) {
 		// An answer carrying no readings changes nothing, as it did before the reader: its
 		// account's numbers are the ones its answers carry, and none arrived with this one.
 		publishStatus();
@@ -859,27 +848,102 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 		return;
 	}
 
+	applyAnswerReadings(readings, routed, captured, applyPlannedMark, now);
 	publishStatus();
+
+	// The numbers this answer carried are handed to the usage reader and saved there as a
+	// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
+	// the rate_limits event turned into those headers above: a person asking the reader
+	// for this login soon after then sees this answer's numbers at this answer's
+	// time and spends no check of their own while every window is fresh — a window
+	// the answer did not carry and that is more than five minutes old still spends
+	// one (the reader's rule, pi-chains-okq.24.13). The percent saved is the
+	// provider's own and
+	// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
+	// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
+	// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
+	// delays nor fails the answer, in a session with a screen or without one, routed or
+	// hand-picked — every answer reaches this branch the same way.
+	const windows = [
+		...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt }]),
+		...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt }]),
+	];
+
+	void saveAnswerReadings({ login: routed.account, windows, now })
+		.then(() => applySavedReaderReadings([query], captured, applyPlannedMark))
+		.catch(() => undefined);
 };
 
 /**
- * The account a hand-picked model runs on: its provider, when pi-chains can map the model to an
- * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), a Muse
- * Code API, an OpenCode Go or Token Harbor base URL (their accounts are known by that URL,
- * never by name), or Antigravity. The last three are read only through the usage reader, so
- * their usage shows once the reader has checked them. Undefined for any
- * other model, so the status clears instead of naming an account pi-chains knows nothing about.
+ * Record one provider answer's readings, attributed to the account the router sent that request
+ * to (or, for a model picked by hand, to the account that model maps to).
+ *
+ * Whether the answer's readings come from its headers or from the reader's own checks is
+ * the login's provider part's declared fact (`answersCarryUsage`), learned from the
+ * reader's answers in this process (answersCarryUsageByAccount) and decided before the
+ * header path, never by the API its models happen to speak: a login whose models speak a
+ * Claude API but whose part declares no readable numbers still gets its readings only
+ * from the reader's check, never from headers those APIs report. Asks in this process
+ * (at session start, in the router) learn the declaration beforehand; an answer that
+ * arrives before any ask for its account learns it from one saved ask beside the answer,
+ * then takes the same branch — the handler still returns at once either way.
+ */
+export const recordProviderResponse = (details: ProviderResponseDetails): void => {
+	const query = readerQueryOf(details.routed, details.moveThresholds);
+	const carried = answersCarryUsageByAccount.get(details.routed.account);
+
+	if (carried === false) {
+		recordReaderCheckedAnswer(query, details);
+
+		return;
+	}
+
+	if (carried === true) {
+		recordHeaderAnswer(query, details);
+
+		return;
+	}
+
+	void (async () => {
+		let login: DocumentLogin | undefined;
+
+		try {
+			login = readerLoginOf(await readerAskOf([query], false, false), query);
+		} catch {
+			login = undefined;
+		}
+
+		answersCarryUsageByAccount.set(details.routed.account, login?.answersCarryUsage ?? true);
+
+		if (login !== undefined && (login.watchWindowId === "five_hour" || login.watchWindowId === "weekly")) {readerKnownAccounts.add(details.routed.account);}
+
+		if (login?.answersCarryUsage === false) {
+			recordReaderCheckedAnswer(query, details);
+
+			return;
+		}
+
+		recordHeaderAnswer(query, details);
+	})();
+};
+
+/**
+ * The account a hand-picked model runs on: its provider, when the usage reader knows a
+ * login for that provider whose login watches a five-hour or weekly window (a login
+ * answered to its pi login name, or to the API its models speak, in this process —
+ * readerKnownAccounts, learned by the ask applyReaderReadingsFor makes before this is
+ * read at session start and on a model switch), or when its models speak a Claude or
+ * Codex API, whose answers this part reads itself and whose footer therefore names the
+ * account whether or not the reader has found the login. A balance-only login the
+ * reader knows, such as OpenRouter's, watches neither window and so names no account.
+ * No provider is named here: a provider added to the reader is known the same way, by
+ * the reader's answer for its pi login name. Undefined otherwise, so the status clears
+ * instead of naming an account with no watching login.
  */
 export const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {
-	if (model.provider === "antigravity") {return model.provider;}
+	if (readerKnownAccounts.has(model.provider)) {return model.provider;}
 
-	if (model.api === ANTHROPIC_API || model.api === CLAUDE_BRIDGE_API || model.api === CODEX_API || model.api === MUSE_CODE_API) {return model.provider;}
-
-	const baseUrl = model.baseUrl ?? "";
-
-	if (baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {return model.provider;}
-
-	if (baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {return model.provider;}
+	if (CLAUDE_APIS.has(model.api) || model.api === CODEX_API) {return model.provider;}
 
 	return undefined;
 };

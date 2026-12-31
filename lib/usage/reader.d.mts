@@ -38,6 +38,8 @@ export type ProviderContext = {
 	/** The providers pi's model list (models.json) configures, by pi login name: each one's own base URL and raw apiKey where it stands one, unresolved as stored. */
 	modelProviders: Map<string, { baseUrl: string | undefined; apiKey: string | undefined }>;
 	registeredProviders: Set<string>;
+	/** The API each registered provider's models speak, by pi login name, where the folders' registered-model lists name one. */
+	providerApis: Map<string, string>;
 	fetchJson: FetchJson;
 	runProgram: (
 		command: string,
@@ -50,13 +52,16 @@ export type ProviderContext = {
 	timeoutMs?: number;
 };
 
-/** One login a provider part found: its reader id, the pi login names sharing it, and the pi login name itself where the provider has one per login. */
-export type ProviderLogin = { id: string; piLogins: Array<string>; name?: string };
+/** One login a provider part found: its reader id, the pi login names sharing it, and the pi login name itself where the provider has one per login. An account-only login (`accountOnly`) is answered only to an exact pi-login/API ask and is never checked, saved to, or listed by the command. */
+export type ProviderLogin = { id: string; piLogins: Array<string>; name?: string; accountOnly?: boolean };
 
-/** One provider part: it finds its logins, checks one, and declares the window an early move watches. */
+/** One provider part: it finds its logins, checks one, and declares the window an early move watches. It also declares whether its answers carry usage numbers a caller can read (`answersCarryUsage`, true where undeclared), whether a check must be asked for when a caller asks because its answers may never reach the asker (`checkOnAsk`, false where undeclared), and the API its models speak where its logins are known by it (`api`). */
 export type ProviderPart = {
 	id: string;
 	watchWindowId: string;
+	api?: string;
+	answersCarryUsage?: boolean;
+	checkOnAsk?: boolean;
 	findLogins: (context: ProviderContext) => Promise<Array<ProviderLogin>>;
 	check: (login: ProviderLogin, context: ProviderContext) => Promise<CheckOutcome>;
 };
@@ -81,6 +86,12 @@ export type DocumentLogin = {
 	plan: string | null;
 	accountName: string | null;
 	watchWindowId: string;
+	/** The API this provider's models speak, where its part declares one, else null. */
+	api: string | null;
+	/** Whether this login's answers carry usage numbers a caller can read, as its provider part declares (true where it declares none). */
+	answersCarryUsage: boolean;
+	/** Whether an ask should start a due check for this login because its answers may never reach the asker, as its provider part declares. */
+	checkOnAsk: boolean;
 	windows: Array<DocumentWindow>;
 	balance: DocumentBalance | null;
 	/** Token Harbor's Pass spent flag where its reply gave one (true even below 100 percent used), else null. */
@@ -95,8 +106,10 @@ export type UsageDocument = { schema: string; checkedAt: string; logins: Array<D
 /** What a caller of getUsage may choose: which logins, whether to wait, whether to check now regardless of age, and where pi's folders and the saved state live. */
 export type GetUsageOptions = {
 	logins?: Array<string>;
-	/** Exact reader login ids to answer for, beside any names in `logins`: for a caller that must check one login of a provider whose own name is also that provider's name. */
-	loginIds?: Array<string>;
+	/** APIs whose logins to answer for, beside any names: every login whose provider part declares that API. */
+	apis?: Array<string>;
+	/** Exact pi login names to answer for, beside any names: no provider match, for a caller checking one login whose pi login name is also its provider's name. */
+	piLogins?: Array<string>;
 	wait?: boolean;
 	refresh?: boolean;
 	startChecks?: boolean;
