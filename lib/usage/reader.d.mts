@@ -32,6 +32,8 @@ export type FetchJson = (url: string, headers: Record<string, string>, signal?: 
 /** What a provider part is given: the time, environment, pi's logins and model base URLs, the model-list providers pi's models.json configures, the providers the folders' registered-model lists name, the shared HTTP half and program runner. */
 export type ProviderContext = {
 	now: () => number;
+	/** The current time read at the moment a reading is saved, for judging saved stamps against: the same clock as `now`, read later, unless a test pins the saving moment separately. */
+	saveNow: () => number;
 	env: Record<string, string | undefined>;
 	authByName: Map<string, JsonObject>;
 	baseUrlsByProvider: Map<string, Set<string>>;
@@ -123,8 +125,8 @@ export type GetUsageOptions = {
 
 /**
  * Answer for the asked-for logins (all by default) from the saved numbers, checking each
- * whose numbers are more than a minute old or whose any window is more than five minutes
- * old and five minutes gone since its last check attempt (or every one with refresh).
+ * whose numbers are more than a minute old or whose last good check is more than five
+ * minutes old and five minutes gone since its last check attempt (or every one with refresh).
  * Waits for those
  * checks unless wait is false; startChecks false only reads the saved answer. Rejects with
  * the plain reason when a pi login file (auth.json) is not one JSON object, as the command

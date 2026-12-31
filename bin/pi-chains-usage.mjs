@@ -14,10 +14,11 @@
  * (`--check-only`, an internal spelling the detached copy runs under), because the
  * process printing the saved answer is about to exit and would take an in-process
  * check with it. Without `--refresh` a login is checked when its numbers are more
- * than a minute old, or when any one of its windows is more than five minutes old
- * and five minutes have passed since its last check attempt, however recent its last
+ * than a minute old, or when its last good check is more than five minutes old and
+ * five minutes have passed since its last check attempt, however recent its last
  * answer is — Claude's weekly limits for one model come only from a check, so steady
- * answers alone would leave them old. `--refresh` asks for a
+ * answers alone would leave them old, and counting from the last good check also
+ * finds one no check has reported yet. `--refresh` asks for a
  * check now even when the saved numbers are less than a minute old; a provider that
  * answered "too many requests" is still left alone until the time it named, however
  * it is asked. `--agent-dir` names the

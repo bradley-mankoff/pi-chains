@@ -855,10 +855,10 @@ const recordHeaderAnswer = (query: ReaderLoginQuery, details: ProviderResponseDe
 	// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
 	// the rate_limits event turned into those headers above: a person asking the reader
 	// for this login soon after then sees this answer's numbers at this answer's
-	// time and spends no check of their own while every window is fresh — a window
-	// the answer did not carry and that is more than five minutes old still spends
-	// one (the reader's rule, pi-chains-okq.24.13). The percent saved is the
-	// provider's own and
+	// time and spends no check of their own while its last good check is fresh — a
+	// login whose last good check is more than five minutes old still spends one,
+	// however steady the answers are (the reader's rule, pi-chains-okq.24.15). The
+	// percent saved is the provider's own and
 	// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
 	// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
 	// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
