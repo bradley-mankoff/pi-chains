@@ -3,8 +3,10 @@
  * every pi session on the Mac, whatever its agent folder. It is a JSON object whose "accounts"
  * holds each used-up provider, when it resets and when it was last tried,
  * { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } }, whose "planned" holds
- * each account past its 5-hour threshold, when that window resets and the reading that marked
- * it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } }, whose "unavailable"
+ * each account past its watched window's threshold, when that window resets and the reading
+ * that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } } (a weekly
+ * mark also names its window, { "windowId": "weekly" }; a five-hour mark carries none and reads
+ * as the five-hour window it is), whose "unavailable"
  * holds each login and model its provider refused as does-not-exist or lack-access, with when
  * the seat was last tried, { "unavailable": { "test/alpha": { "triedAt": "..." } } }, and whose
  * "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt was
@@ -19,7 +21,7 @@
  * planned marks never reach it, so a paid-limit mark leaves the free models available and a
  * free-limit mark leaves the paid ones. Which limit a model draws on is usage-limits' to say
  * (lib/chain/usage-limits.ts); this part only stores the mark under the key it is given. When a
- * request fails because the account has run out, the extension marks that account used up here,
+ * request fails because the account has run out, seat choice marks that account used up here,
  * with the reset time the provider's message gives or twenty minutes when it gives none
  * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). The mark also
  * carries whether that time was given or guessed ("resetSource") and why the login was
@@ -27,8 +29,8 @@
  * a mark without them reads as a given time, and an older pi-chains ignores them. An
  * expired mark no longer holds its login back, but it stays in the file until a request
  * answers on that login, so a planned mark — the refusal's own windows, an earlier
- * answer's, or usage-bar's file, whenever written — cannot hold the login back past the
- * time the refusal gave (pi-chains-okq.28.5).
+ * answer's, or the usage reader's saved reading, whenever written — cannot hold the login
+ * back past the time the refusal gave (pi-chains-okq.28.5).
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing
@@ -45,6 +47,11 @@
  * sessions use the seat again, and a failed probe leaves the seat marked with the claimed try
  * time, due again fifteen minutes after that try. Restarting pi does not clear a mark, and
  * editing the Chains file does not clear one either.
+ *
+ * Beside the file, this part captures a session's mode, id, selected model and key lookups
+ * from a live ctx as plain values (CapturedContext and the helpers below it), for work that
+ * runs after that ctx has gone stale — a late usage reading, a timer firing — so it still
+ * names its session and never throws.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -67,8 +74,8 @@ type StoredMark = { resetsAt: string; triedAt: string; resetSource?: ResetSource
 
 export type Marks = Record<string, Mark>;
 
-/** An account past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
-export type PlannedMark = { resetsAt: number; utilization?: number };
+/** An account past its watched window's move threshold: when the window resets, the reading in percent that marked it, and "weekly" where the weekly window marked it (absent on a five-hour mark — including one written before the field existed — which reads as the five-hour window). */
+export type PlannedMark = { resetsAt: number; utilization?: number; windowId?: string };
 
 /** When a seat its provider refused was last tried, in epoch milliseconds. An unavailable mark carries no reset time, because the provider names none. */
 export type UnavailableMark = { triedAt?: number };
@@ -90,6 +97,56 @@ export type Claim = { account: string; triedAt: number; seatKey?: string };
  * so a late reading may still write its planned mark — it belongs to the account, not the session.
  */
 export type CapturedContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
+
+/** The session a log line names, when the context names one. */
+export const sessionIdOf = (ctx: ExtensionContext): string | null => {
+	try {
+		return ctx.sessionManager.getSessionId();
+	} catch {
+		return null;
+	}
+};
+
+/** The model a handler's ctx names, or undefined when none is selected or the ctx has gone stale. */
+export const selectedModelOf = (ctx: ExtensionContext): ExtensionContext["model"] => {
+	try {
+		return ctx.model;
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * The mode a handler's ctx names, read while it is live: once pi has disposed the session the
+ * same access throws its stale-ctx error, so anything that runs after that (a late usage
+ * reading) must hold this plain value instead of the ctx.
+ */
+export const modeOf = (ctx: ExtensionContext): ExtensionContext["mode"] | undefined => {
+	try {
+		return ctx.mode;
+	} catch {
+		return undefined;
+	}
+};
+
+/** The mode and session id a handler's ctx names, read while it is live, as plain values that stay readable after the ctx goes stale. */
+export const capturedOf = (ctx: ExtensionContext): CapturedContext => ({ mode: modeOf(ctx), session: sessionIdOf(ctx) });
+
+/** The key a pane's per-session state is filed under: its session id, or none. */
+export const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
+
+/**
+ * An account's key lookup, started now while its ctx is live and returned as a promise that
+ * rejects rather than throws: a caller that may run after the session is disposed awaits this
+ * promise and never touches the ctx again.
+ */
+export const apiKeyLookupOf = (ctx: ExtensionContext, account: string): Promise<string | undefined> => {
+	try {
+		return ctx.modelRegistry.getApiKeyForProvider(account);
+	} catch (error) {
+		return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+	}
+};
 
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an
@@ -160,8 +217,14 @@ const readPlannedMark = (value: unknown): PlannedMark | undefined => {
 	if (!Number.isFinite(resetsAt)) {return undefined;}
 
 	const utilization = typeof value.utilization === "number" && Number.isFinite(value.utilization) ? value.utilization : undefined;
+	const windowId = value.windowId === "five_hour" || value.windowId === "weekly" ? value.windowId : undefined;
+	const mark: PlannedMark = { resetsAt };
 
-	return utilization === undefined ? { resetsAt } : { resetsAt, utilization };
+	if (utilization !== undefined) {mark.utilization = utilization;}
+
+	if (windowId !== undefined) {mark.windowId = windowId;}
+
+	return mark;
 };
 
 export const plannedMarksOf = (file: SharedFile) => {
@@ -201,7 +264,10 @@ export const unavailableMarksOf = (file: SharedFile) => {
 	return unavailable;
 };
 
-/** Whether an account carries a planned mark whose 5-hour window has not yet reset. */
+/** The watched window a planned mark came from, in the words a planned-move note and a held-back line use: "weekly" where the mark names the weekly window, otherwise the five-hour one (the absent field's meaning). The one place that choice is worded, so the note and the line cannot disagree. */
+export const plannedWindowLabelOf = (windowId: string | undefined): string => (windowId === "weekly" ? "weekly" : "five-hour");
+
+/** Whether an account carries a planned mark whose watched window has not yet reset. */
 export const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
 	planned[account] !== undefined && planned[account].resetsAt > now;
 
@@ -309,7 +375,7 @@ export const clearUnavailableMark = (key: string, mode?: ExtensionContext["mode"
  * planned marks whose reset time has passed. Returns whether the account had no live planned mark
  * already, so the caller logs a mark being set once, not on every reading past the threshold.
  */
-export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"]): boolean => {
+export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"], windowId?: string): boolean => {
 	const file = readAccountsFile(mode);
 	const planned = isObject(file.planned) ? { ...file.planned } : {};
 	const now = Date.now();
@@ -323,7 +389,12 @@ export const setPlannedMark = (account: string, resetsAt: number, utilization: n
 		if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
 	}
 
-	planned[account] = { resetsAt: new Date(resetsAt).toISOString(), utilization };
+	// Only a weekly mark names its window: the five-hour window is the default every reader of
+	// the file already assumes, so a five-hour mark keeps the shape it always had.
+	planned[account] =
+		windowId === "weekly"
+			? { resetsAt: new Date(resetsAt).toISOString(), utilization, windowId }
+			: { resetsAt: new Date(resetsAt).toISOString(), utilization };
 	writeSharedFile({ ...file, planned });
 
 	return !wasPlanned;

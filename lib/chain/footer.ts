@@ -11,11 +11,12 @@
  * so a tie and an unknown weekly reading each keep the five-hour text. A reset more than a day
  * away also names its weekday ("resets Thu 19:30"); one within a day shows only the time. The
  * choice is made again each time the text is published, so the shown window changes as the
- * readings change. Weekly readings come from the same sources as five-hour ones: usage-bar's
- * file (its weekly item) while the file is current, otherwise the 7-day headers of a Claude
- * answer, the 10,080-minute window of a Codex answer, or OpenCode Go's weekly meter. Planned
- * moves keep following the five-hour window alone; a weekly reading never writes a planned
- * mark. The account follows the model in use. On a Chain role the two footer texts change
+ * readings change. Weekly readings come from the same sources as five-hour ones, all of
+ * them the usage reader's numbers: the 7-day headers of a Claude answer, the 10,080-minute
+ * window of a Codex answer, or a reader check's weekly window. Planned
+ * moves follow each login's watched window alone, so a weekly reading on a five-hour login
+ * never writes a planned mark while a weekly-watched login's weekly reading does. The
+ * account follows the model in use. On a Chain role the two footer texts change
  * together at the moment the router sends a request to a seat: where the router chooses the
  * seat, before the request goes out, it records the session's serving seat — role, login,
  * model and thinking level, keyed by session id so sessions sharing a process never show each
@@ -28,36 +29,47 @@
  * login's provider reports its response, which the Muse Code and Antigravity bridges never do.
  * Between requests both texts keep naming the last seat used, and when every seat of a Chain
  * fails both keep naming the last one tried, until another model or role is selected.
- * Selecting one clears the record, and on a Chain role a predicted seat then takes its place
- * in the same record: the seat the next request would go to, by the same choice the router
- * makes for a new message from the person, skipping used-up and planned accounts, stored as
- * predicted so the record tells it from a seat a request was really sent to, and never taking
- * a session's turn on a group of logins. The router's choice replaces the prediction as soon
- * as a request goes out. A usage reading is credited to the login whose answer carried it, and a
- * late reading for an earlier login never changes the login shown; a login with no reading
- * shows usage unknown, as below. Before the first routed request the account is the one the
- * Chain would send that request to, by that same choice; the predicted seat is set at session
- * start and on a model switch, before any request goes out, and both texts are published from
- * it — the model text's form below decides when its arrow shows. For a model picked by hand the
- * account is the model's provider, when pi-chains can map the model to an account: a Claude or
- * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
- * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
- * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such a
- * hand-picked model records its reading exactly as a routed answer does — Claude or Codex
- * headers, or the OpenCode Go usage check — into the same per-account readings, so it shows its
- * percent after it answers and its five-hour reading feeds the planned marks. A model
- * pi-chains cannot map to an account, no model, and a Chain with no account that may take the
- * next request clear the status rather than leave a stale account showing. The planned move
- * reads the account's five-hour reading,
+ * Selecting one clears the record, and on a Chain role a predicted seat may then take its place
+ * in the same record (lib/chain/chains.ts works it out by the same choice the router makes,
+ * skipping used-up and planned accounts, and never taking a session's turn on a group of
+ * logins): stored as predicted so the record tells it from a seat a request was really sent
+ * to, and replaced by the router's choice as soon as a request goes out. A usage reading is
+ * credited to the login whose answer carried it, and a late reading for an earlier login
+ * never changes the login shown; a login with no reading shows usage unknown, as below.
+ * Before the first routed request both texts are published from that predicted record — the
+ * model text's form below decides when its arrow shows. For a model picked by hand the
+ * account is the model's provider, when the usage reader knows a login for that provider
+ * whose login watches a five-hour or weekly window (by its pi login name, or by the API
+ * its models speak) or its models speak a Claude or Codex API. A balance-only login the
+ * reader knows, such as OpenRouter's, watches neither window and gets no status. Muse
+ * Code and Antigravity show usage unknown in gray until the usage reader's check of
+ * their maker's own program covers them. An answer on such a hand-picked model records
+ * its reading exactly as a routed answer does — Claude or Codex headers, or the usage
+ * reader's check — into the same per-account readings, so it shows its percent after it
+ * answers and its watched window's reading feeds the planned marks. A model with no login
+ * watching a five-hour or weekly window, no model, and a Chain with no account that may
+ * take the next request clear the status rather than leave a stale account showing. The
+ * planned move reads the account's watched-window reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
- * Publishing the status adds no provider request of its own. The numbers are the ones an
- * answer already carried (OpenCode Go's are the usage check pi-chains already makes).
+ * Publishing the status adds no provider request of its own: asking the reader is the
+ * readings part's work beside an answer, never this publishing's, and never waits. A pane
+ * with a screen is given one more ask to make: the Chains part registers a callback this
+ * part runs while the pane is open, idle or busy, timed for when the number it shows comes
+ * due at the reader (once a minute, however long the check that renews it took to land),
+ * asking the reader for the accounts the Chains part last registered for the pane — renewed
+ * whenever the router registers a seat, so an edit to the Chains file is followed — (the
+ * reader's own timing rules keep every pane together to one check a
+ * minute for each login), and this part then republishes — which redraws the text only when
+ * it changed, as every publish here does. A number more than three minutes old, because
+ * checks are failing and nothing renews it, ends its text with its age ("8m old", "1h4m
+ * old") until a good check renews it and the age leaves again. The minute timer is unref'd,
+ * so it never keeps pi from exiting, and it is cleared with the session.
  * When the reset time of the window a status shows passes, that window turns unknown until a
  * new reading arrives, and the text falls back to the other window's reading when it has one,
  * else to unknown. Only a TUI session publishes — a
- * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
- * because chains draws no footer itself. Pi shows the status on its own third footer line,
- * and a footer add-on can place the chains-usage key wherever it likes.
+ * session with no interface (print or RPC mode) publishes nothing, keeps no minute timer and
+ * is not failed by it — because chains draws no footer itself. Pi shows the status on its own
+ * third footer line, and a footer add-on can place the chains-usage key wherever it likes.
  *
  * Beside it, the pane publishes a second footer status under the key chains-model: the whole
  * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role alone
@@ -77,10 +89,22 @@
  * predicted or routed, rather than from the latest successful answer. With no
  * model it clears the status, and only a TUI session publishes it, as the usage status does.
  * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
+ *
+ * Beside the texts, this part records a provider answer's readings for the footer
+ * (recordAnswer and recordStreamAnswer below): an answer is attributed to the seat the
+ * router sent it to, or to a hand-picked model's account; its Codex refusal is held by
+ * seat choice for the settle, and its readings are recorded through
+ * lib/chain/readings.ts, which applies the planned mark through early moves.
  */
+import { CODEX_API } from "../chains-rules.mjs";
 import type { ThinkingLevel } from "../chains-rules.mjs";
-import { ANSI_GRAY, ANSI_GREEN, ANSI_ORANGE, ANSI_RED, ANSI_RESET, fiveHourReadingOf, weeklyReadingOf } from "./readings.js";
-import type { WindowReading } from "./readings.js";
+import type { ExtensionContext, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
+import { ANSI_GRAY, ANSI_GREEN, ANSI_ORANGE, ANSI_RED, ANSI_RESET, codexRateLimitsHeadersOf, fiveHourReadingOf, handPickedAccountOf, recordProviderResponse, weeklyReadingOf } from "./readings.js";
+import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds, RoutedRequest, WindowReading } from "./readings.js";
+import { capturedOf, modeOf, selectedModelOf, sessionKeyOf } from "./shared-file.js";
+import { codexRefusalOf } from "./usage-limits.js";
+import type { CapturedContext } from "./shared-file.js";
+import { branchOf, holdResponseRefusal, holdStreamRefusal, latestSuccessfulAnswerOf, localTimeOf } from "./seat-choice.js";
 
 /**
  * The seat a session's footer texts name: its role, the login (the seat's provider name as the
@@ -88,7 +112,7 @@ import type { WindowReading } from "./readings.js";
  * level. The router records it when it chooses the seat, before the request goes out, and both
  * footer texts are published from it from then on, so they name the same seat whether or not the
  * login's provider reports its response. Before any request, the seat the next request would go
- * to is predicted at session start and on a switch to the role and stored in this same value,
+ * to is predicted (by lib/chain/chains.ts) and stored in this same value,
  * with `predicted` set so the record tells a prediction from a seat a request was really sent
  * to; the router's choice replaces it as soon as a request goes out. One value per session,
  * keyed by session id, so sessions sharing a process never show each other's seat.
@@ -143,8 +167,39 @@ export const MODEL_STATUS_KEY = "chains-model";
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * How long a pane with a screen waits between asks of the usage reader, in milliseconds: one
+ * minute, as the person agreed (the Spec's departure from the screens page). A test shortens
+ * it through PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS so an idle pane can be watched asking
+ * again without waiting a minute.
+ */
+const FOOTER_REFRESH_MS = 60_000;
+
+/**
+ * How old a shown number may be before its age joins the text, in milliseconds: more than
+ * three minutes, which a check landing on the minute never reaches, so the age marks a
+ * number checks have stopped renewing.
+ */
+const STALE_NUMBER_MS = 3 * 60_000;
+
+/** The pane's ask interval: the test-shortened minute where a test set one, else the minute. */
+const footerRefreshMsOf = (): number => {
+	const shortened = Number(process.env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS);
+
+	return Number.isFinite(shortened) && shortened > 0 ? shortened : FOOTER_REFRESH_MS;
+};
+
+/**
+ * How to ask the usage reader on a pane's minute timer, supplied by the caller that knows the
+ * session's accounts (lib/chain/chains.ts) while this part only schedules it: publishing a
+ * status still asks nothing itself, and a session with no screen is given no such callback,
+ * so it keeps no minute timer. It may settle however late; the timer re-arms only after it
+ * does, so a slow ask never overlaps the next.
+ */
+export type UsageStatusRefresh = () => void | Promise<void>;
+
+/**
  * How to publish one session's footer status, captured from its handler ctx while that ctx is
- * live: setStatus may still be called after the handler returns (a late OpenCode Go reading,
+ * live: setStatus may still be called after the handler returns (a late usage-reader reading,
  * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
  * the captured ctx throws that stale-ctx error instead, which the publisher catches.
  */
@@ -152,19 +207,28 @@ export type UsageStatusPublisher = (text: string | undefined) => void;
 
 /**
  * One session's footer status: the account it currently describes (undefined when the model in
- * use maps to no account, so publishing clears the status), how to publish it, and the timer
- * that turns a shown reset time to unknown when it passes.
+ * use maps to no account, so publishing clears the status), how to publish it, the timer
+ * that turns a shown reset time to unknown when it passes, the minute timer that asks the
+ * reader again once a minute while the pane is open, idle or busy (with the callback it
+ * runs; renewing that callback keeps a running timer's due time), and the last text
+ * actually published, so a pane is redrawn only when its text changes.
  */
-type UsageStatus = { account: string | undefined; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
+type UsageStatus = {
+	account: string | undefined;
+	publisher: UsageStatusPublisher;
+	timer: ReturnType<typeof setTimeout> | undefined;
+	refreshTimer: ReturnType<typeof setTimeout> | undefined;
+	refresh: UsageStatusRefresh | undefined;
+	published: { text: string | undefined } | undefined;
+};
 
 /** Each session's footer status, by session id. */
 const usageStatuses = new Map<string, UsageStatus>();
 
 /**
- * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
- * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
- * 229-233), the canonical source, is green below 60 percent, orange from 60, red from 85,
- * and gray for unknown (handled where a reading is missing, not here).
+ * The ANSI color of a percent spent: green below 60 percent, orange from 60, red from 85,
+ * and gray for unknown (handled where a reading is missing, not here). These are the bands
+ * the menu-bar app colors its windows with, kept here so a pane and the menu bar agree.
  */
 const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
 
@@ -180,21 +244,14 @@ type ShownWindow = { label: "5h" | "wk"; reading: WindowReading };
  * The choice is made again on every call, so the shown window changes as the readings change.
  */
 const shownWindowOf = (account: string, now: number): ShownWindow | undefined => {
-	const fiveHour = fiveHourReadingOf(account, now);
-	const weekly = weeklyReadingOf(account, now);
+	const fiveHour = fiveHourReadingOf(account);
+	const weekly = weeklyReadingOf(account);
 	const fiveHourLive = fiveHour !== undefined && fiveHour.resetsAt > now ? fiveHour : undefined;
 	const weeklyLive = weekly !== undefined && weekly.resetsAt > now ? weekly : undefined;
 
 	if (weeklyLive !== undefined && (fiveHourLive === undefined || weeklyLive.percent > fiveHourLive.percent)) {return { label: "wk", reading: weeklyLive };}
 
 	return fiveHourLive !== undefined ? { label: "5h", reading: fiveHourLive } : undefined;
-};
-
-/** A reset time in local time, as "HH:MM": the footer status and the held-back wording for a guessed time both show it so. */
-export const localTimeOf = (at: number): string => {
-	const date = new Date(at);
-
-	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 };
 
 /** The weekday names a reset more than a day away shows before its time, by the day's number. */
@@ -211,29 +268,48 @@ const resetLabelOf = (resetsAt: number, now: number): string => {
 };
 
 /**
+ * How old a shown number is, as the text ends with it once it is more than three minutes old:
+ * whole minutes below an hour ("8m old"), hours and the minutes past them at an hour and
+ * more ("1h4m old"), never seconds. Undefined while the number is three minutes old or
+ * fresher, and after a good check renews it the age leaves the text again.
+ */
+const ageLabelOf = (checkedAt: number, now: number): string | undefined => {
+	const ageMs = now - checkedAt;
+
+	if (!(ageMs > STALE_NUMBER_MS)) {return undefined;}
+
+	const minutes = Math.floor(ageMs / 60_000);
+
+	return minutes >= 60 ? `${Math.floor(minutes / 60)}h${minutes % 60}m old` : `${minutes}m old`;
+};
+
+/**
  * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>", or with
  * "wk" for the weekly window when it is the more used one (shownWindowOf), its reset naming
- * the weekday when it is more than a day away, in the shown window's band color — or the color
- * its reading names, as usage-bar's file does. Else "<account> 5h usage unknown" in gray when
+ * the weekday when it is more than a day away, in the band color of how full that window is. Else "<account> 5h usage unknown" in gray when
  * neither window has a reading still ahead of its reset time. A reading whose reset time has
  * passed counts as unknown until a new one arrives, so the text never shows a reset time in
- * the past as if it were still ahead.
+ * the past as if it were still ahead. A number more than three minutes old — checks failing,
+ * so nothing has renewed it — ends with its age (ageLabelOf) until a good check renews it.
  */
 const usageStatusText = (account: string, shown: ShownWindow | undefined, now: number): string => {
 	if (shown === undefined) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
 
 	const { label, reading } = shown;
 	const percent = Math.round(reading.percent);
+	const age = ageLabelOf(reading.checkedAt, now);
 
-	return `${reading.color ?? usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
+	return `${usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${age === undefined ? "" : ` \u00b7 ${age}`}${ANSI_RESET}`;
 };
 
 /**
  * Publish one session's footer status for the account it currently describes, clearing the
- * status when it describes none, and re-arm the timer that turns the text to unknown when
- * the shown reset time passes. It never throws: a publisher called through a stale ctx
- * throws pi's stale-ctx error, and that becomes no status, never a crashed answer or a
- * crashed late reading.
+ * status when it describes none — but only when the text changed since the one last
+ * published for this session, so the many asks and answers that land on the same text
+ * redraw nothing — and re-arm the timer that turns the text to unknown when the shown reset
+ * time passes. It never throws: a publisher called through a stale ctx throws pi's
+ * stale-ctx error, and that becomes no status (and nothing marked published, so the next
+ * publish tries again), never a crashed answer or a crashed late reading.
  */
 export const publishUsageStatus = (sessionKey: string): void => {
 	const status = usageStatuses.get(sessionKey);
@@ -256,7 +332,10 @@ export const publishUsageStatus = (sessionKey: string): void => {
 			text = usageStatusText(status.account, shown, now);
 		}
 
-		status.publisher(text);
+		if (status.published === undefined || status.published.text !== text) {
+			status.publisher(text);
+			status.published = { text };
+		}
 	} catch {
 		return;
 	}
@@ -272,16 +351,123 @@ export const publishUsageStatus = (sessionKey: string): void => {
 	}
 };
 
-/** Record which account a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
-export const registerUsageStatusPublisher = (sessionKey: string, account: string | undefined, publisher: UsageStatusPublisher): void => {
-	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
+/**
+ * How long until a session's next minute ask: timed for when the number it shows comes due
+ * at the reader — one interval (plus a small buffer, so the ask's own time to reach the
+ * reader's due decision puts it past the minute) after that number was checked — rather
+ * than one interval after the ask that last ran. An ask that starts a check settles only
+ * when the check lands (the caller's waited ask), and the reading it lands carries that
+ * landing as its checked time, so the next ask falls due a minute after the landing
+ * however long the check took; an ask timed from its own start would instead find the
+ * landed number just short of a minute old, start nothing, and check again a minute
+ * after that. With no number showing, or the shown one's due time already past (checks
+ * failing leave its checked time behind), the next ask is one interval out, so a failing
+ * provider is asked on the minute and never spun on.
+ */
+const refreshDelayOf = (sessionKey: string, now: number): number => {
+	const interval = footerRefreshMsOf();
+	const status = usageStatuses.get(sessionKey);
+	const shown = status?.account !== undefined ? shownWindowOf(status.account, now) : undefined;
+
+	if (shown === undefined) {return interval;}
+
+	const dueAt = shown.reading.checkedAt + interval + Math.min(1000, Math.max(1, Math.floor(interval / 10)));
+
+	return dueAt > now ? dueAt - now : interval;
 };
 
-/** Forget one session's footer status and its reset timer: the session is gone, so nothing may publish for it again. */
+/**
+ * Arm one session's minute timer: when the shown number comes due (refreshDelayOf) it runs
+ * the session's refresh callback (the caller's waited ask of the usage reader), then arms
+ * itself again, so a pane asks once a minute for as long as it is open, idle or busy, and a
+ * slow ask never piles a second one on itself. The timer is unref'd, so it never keeps pi
+ * from exiting, and it is cleared with the session (clearUsageStatus), so it never outlives
+ * its session.
+ */
+const armFooterRefresh = (sessionKey: string): void => {
+	const status = usageStatuses.get(sessionKey);
+
+	if (status === undefined || status.refresh === undefined) {return;}
+
+	if (status.refreshTimer !== undefined) {clearTimeout(status.refreshTimer);}
+
+	// The callback and the entry are read back from the map when the timer fires, never held
+	// from arm time: registering a publisher again (every answer does) replaces the session's
+	// entry object, and the timer must go on running the current entry's callback.
+	const now = Date.now();
+	const delay = refreshDelayOf(sessionKey, now);
+
+	const timer = setTimeout(() => {
+		const current = usageStatuses.get(sessionKey);
+
+		if (current === undefined || current.refresh === undefined) {return;}
+
+		current.refreshTimer = undefined;
+		void Promise.resolve()
+			.then(() => current.refresh?.())
+			.catch(() => undefined)
+			.finally(() => {
+				const still = usageStatuses.get(sessionKey);
+
+				if (still !== undefined && still.refresh !== undefined) {armFooterRefresh(sessionKey);}
+			});
+	}, delay);
+
+	timer.unref();
+	status.refreshTimer = timer;
+};
+
+/**
+ * Record which account a session's footer status describes and how to publish it, captured
+ * while its ctx is live, and optionally the callback its minute timer runs. Timers already
+ * armed for the session and the last text published survive a re-registration that gives no
+ * callback (an answer re-recording the publisher), so shutdown can still clear them and an
+ * unchanged text is still not redrawn. A callback given while a timer is already running
+ * replaces the callback but keeps the timer and its due time: the router renews the callback
+ * at every routed request, and re-arming from each one would push the ask back forever on a
+ * busy pane whose requests come closer together than the minute, so its old number would
+ * stand for as long as the work runs. A callback given with no timer running (the first arm,
+ * or one fired and asking meanwhile, whose settle re-arms) arms it timed for when the shown
+ * number comes due. An explicit null clears the timer, as a session with no screen or
+ * nothing to ask about is given.
+ */
+export const registerUsageStatusPublisher = (
+	sessionKey: string,
+	account: string | undefined,
+	publisher: UsageStatusPublisher,
+	refresh?: UsageStatusRefresh | null,
+): void => {
+	const previous = usageStatuses.get(sessionKey);
+
+	// A callback renewing a running timer keeps that timer and its due time (see above):
+	// only a callback with no timer running arms a fresh one, and an explicit null clears it.
+	const keepTimer = refresh !== undefined && refresh !== null && previous?.refreshTimer !== undefined;
+
+	const status: UsageStatus = {
+		account,
+		publisher,
+		timer: previous?.timer,
+		refreshTimer: refresh === undefined || keepTimer ? previous?.refreshTimer : undefined,
+		refresh: refresh === undefined ? previous?.refresh : (refresh ?? undefined),
+		published: previous?.published,
+	};
+
+	usageStatuses.set(sessionKey, status);
+
+	if (refresh !== undefined && !keepTimer) {
+		if (previous?.refreshTimer !== undefined) {clearTimeout(previous.refreshTimer);}
+
+		if (refresh !== null) {armFooterRefresh(sessionKey);}
+	}
+};
+
+/** Forget one session's footer status, its reset timer and its minute timer: the session is gone, so nothing may ask or publish for it again. */
 export const clearUsageStatus = (sessionKey: string): void => {
 	const status = usageStatuses.get(sessionKey);
 
 	if (status?.timer !== undefined) {clearTimeout(status.timer);}
+
+	if (status?.refreshTimer !== undefined) {clearTimeout(status.refreshTimer);}
 
 	usageStatuses.delete(sessionKey);
 };
@@ -317,4 +503,212 @@ export const modelStatusText = (
 	return `${ANSI_GRAY}${text}${ANSI_RESET}`;
 };
 
+/**
+ * How to publish one session's usage status from a live ctx, captured while the ctx is live
+ * and publishing only in TUI mode: a session with no interface publishes no status, and a
+ * caller through a stale ctx sees publishUsageStatus swallow the stale-ctx error.
+ */
+export const usageStatusPublisherOf = (ctx: ExtensionContext, captured: CapturedContext): UsageStatusPublisher => (text) => {
+	if (captured.mode !== "tui") {return;}
 
+	ctx.ui.setStatus(USAGE_STATUS_KEY, text);
+};
+
+/**
+ * Publish one session's chains-model status from its ctx, clearing it when no model is
+ * selected. Only a TUI session publishes: a session with no interface (print or RPC mode)
+ * publishes nothing, as the usage status does. It never throws, so a stale ctx or a status
+ * pi refuses becomes no status, never a stopped session. The text itself is this part's;
+ * this adapter only reads what it needs from the live ctx: the model,
+ * its thinking level, the session's serving seat, and whether a predicted seat may be named —
+ * only when the conversation already holds a successful answer, which only this ctx's branch
+ * can say.
+ */
+export const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): void => {
+	if (modeOf(ctx) !== "tui") {return;}
+
+	const model = selectedModelOf(ctx);
+
+	if (!model) {
+		try {
+			ctx.ui.setStatus(MODEL_STATUS_KEY, undefined);
+		} catch {
+			// A status that cannot be published never stops the session.
+		}
+
+		return;
+	}
+
+	let level: ThinkingLevel | undefined = thinkingLevel;
+
+	if (level === undefined) {
+		try {
+			level = ctx.thinkingLevel;
+		} catch {
+			level = undefined;
+		}
+	}
+
+	const serving = servingSeatOf(sessionKeyOf(ctx), model);
+	const showServing = serving !== undefined && (!serving.predicted || latestSuccessfulAnswerOf(branchOf(ctx) ?? []) !== undefined);
+
+	try {
+		ctx.ui.setStatus(MODEL_STATUS_KEY, modelStatusText(model, level, serving, showServing));
+	} catch {
+		// A status that cannot be published never stops the session.
+	}
+};
+
+/**
+ * Record one answer's readings for the request it came from, publishing the session's
+ * usage status from them. This answer came from this account, so its reading is
+ * credited to routed.account. The login shown is the serving seat's, routed or
+ * predicted, when the record holds one for this role: a late reading for an earlier
+ * login (a late usage-reader reading arriving after a fall, say) never changes the login the
+ * footer names, and sessions sharing a process never show each other's seat. The
+ * publisher is captured while the ctx is live and publishes only in TUI mode: a
+ * session with no interface (print or RPC) publishes no status, and a usage-reader
+ * reading applied after the handler returns publishes through the same captured
+ * publisher. The readings themselves are recordProviderResponse's in
+ * lib/chain/readings.ts, which also owns the reader asks beside an answer, the
+ * timing rules inside the reader, and the reader's open checks stopped at
+ * session shutdown; `applyPlannedMark` is early moves' set-or-clear for a watched-window
+ * reading, passed through to it.
+ */
+const recordRoutedAnswer = (
+	ctx: ExtensionContext,
+	routed: RoutedRequest,
+	headers: Record<string, string>,
+	status: number,
+	moveThresholds: MoveThresholds,
+	now: number,
+	captured: CapturedContext,
+	sessionKey: string,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	const shownAccount = (ctx.model ? servingSeatOf(sessionKey, ctx.model)?.login : undefined) ?? routed.account;
+
+	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
+
+	recordProviderResponse({
+		routed,
+		headers,
+		status,
+		captured,
+		moveThresholds,
+		now,
+		publishStatus: () => publishUsageStatus(sessionKey),
+		applyPlannedMark,
+	});
+};
+
+/**
+ * One provider answer, attributed to the account the router sent that request to, or,
+ * for a model picked by hand, to the account that model maps to
+ * (handPickedAccountOf): a hand-picked model's answer records its readings exactly as
+ * a routed answer does, into the same per-account readings, so they feed both the
+ * footer status and — the watched one alone — the planned marks. A hand-picked
+ * model that maps to no account records nothing, as its status shows nothing. A Codex
+ * answer over HTTP also holds its refusal headers for this request's settle (seat
+ * choice reads them there); a later refusal event for the same request merges into
+ * them. Only the choice of request happens here; the readings are recorded by
+ * recordRoutedAnswer above.
+ */
+export const recordAnswer = (
+	ctx: ExtensionContext,
+	lastRouted: LastRoutedHolder,
+	headers: Record<string, string>,
+	status: number,
+	moveThresholds: MoveThresholds,
+	now: number,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	let routed: RoutedRequest;
+
+	if (model.provider === "chain") {
+		const routedRequest = lastRouted.current;
+
+		if (!routedRequest || routedRequest.role !== model.id) {return;}
+
+		routed = { ...routedRequest };
+	} else {
+		const account = handPickedAccountOf(model);
+
+		if (account === undefined) {return;}
+
+		// No router sent this request, so there is no role and no tier: the routing lines a
+		// reading writes name the hand-picked model by its account and model, as its seat does.
+		routed = { role: "hand-picked", account, model: model.id, api: typeof model.api === "string" ? model.api : "", provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier: undefined };
+	}
+
+	const captured: CapturedContext = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	// A Codex answer over HTTP carries its windows and reason name in its response headers:
+	// hold them for this request's settle, where they describe its mark if it was refused.
+	if (routed.api === CODEX_API) {holdResponseRefusal(sessionKey, routed.provider, routed.model, headers);}
+
+	recordRoutedAnswer(ctx, routed, headers, status, moveThresholds, now, captured, sessionKey, applyPlannedMark);
+};
+
+/**
+ * One raw provider stream event, before pi reduces it to an answer or an error
+ * sentence. A Codex refusal event is read here, while pi still carries its reset
+ * time, its windows and its reason: its windows go through recordRoutedAnswer exactly
+ * as an HTTP answer's headers do, and the refusal itself is held by the event's own
+ * provider and model until this session's settle describes the mark from it. Beside a
+ * successful answer, a Codex rate_limits event carries the answer's windows instead
+ * of response headers (the connection reports no HTTP response at all): its headers
+ * go through that same recording, so a window is known by its length, and its
+ * five-hour reading is saved to the usage reader and sets the planned mark
+ * and the footer status exactly as an HTTP answer's does. It is a reading only —
+ * nothing is held for a settle, since no refusal rode on it. The login is each
+ * event's own, never the last routed seat, so two sessions sharing one process never
+ * use each other's refusal or reading. Any other event is not this handler's:
+ * pi-chains opens no request of its own and changes nothing in pi to hear it. It
+ * holds no ctx past this call, and a reading it records may still publish after the
+ * session was disposed, through the publisher captured while the ctx was live.
+ */
+export const recordStreamAnswer = (
+	event: ProviderStreamEvent,
+	ctx: ExtensionContext,
+	moveThresholds: MoveThresholds,
+	now: number,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	if (event.api !== CODEX_API) {return;}
+
+	const refusal = codexRefusalOf(event.data, now);
+	const rateLimitHeaders = refusal === undefined ? codexRateLimitsHeadersOf(event.data) : undefined;
+
+	if (refusal === undefined && rateLimitHeaders === undefined) {return;}
+
+	const captured = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	if (refusal !== undefined) {holdStreamRefusal(sessionKey, event.provider, event.model, refusal);}
+
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	const registryModel = ctx.modelRegistry.find(event.provider, event.model);
+
+	const routed: RoutedRequest = {
+		role: model.provider === "chain" ? model.id : "hand-picked",
+		account: event.provider,
+		model: event.model,
+		api: event.api,
+		provider: event.provider,
+		baseUrl: registryModel?.baseUrl ?? "",
+		serviceTier: undefined,
+	};
+
+	// A rate_limits event beside an answer carries no refusal status: 200 names the answer
+	// it arrived beside, as an HTTP answer's status would.
+	recordRoutedAnswer(ctx, routed, refusal?.headers ?? rateLimitHeaders ?? {}, refusal?.status ?? 200, moveThresholds, now, captured, sessionKey, applyPlannedMark);
+};

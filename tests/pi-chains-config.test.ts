@@ -205,6 +205,11 @@ const runConfig = (
 
 	delete env.PI_CODING_AGENT_DIR;
 
+	// The reader's Gemini login also shows where an agy program stands installed on this Mac:
+	// point its program at a place that does not stand, so a folder here knows Gemini only the
+	// way the test plants it (an auth entry, or its registered-model list), never from this Mac.
+	env.PI_CHAINS_AGY_PROGRAM = join(workspace.dir, "no-agy-program");
+
 	const agentArgs = workspace.agentDirs.flatMap((agentDir) => ["--agent-dir", agentDir]);
 
 	const run = spawnSync(process.execPath, [configProgram, ...args, ...extraArgs, ...agentArgs], {
@@ -598,6 +603,118 @@ test("get shows each account's own move-at percent, or its provider's default wh
 	assert.equal(fieldOf(document, "moveAt.codex-a").value, 98);
 	assert.equal(fieldOf(document, "moveAt.codex-b").value, 90);
 	assert.equal(fieldOf(document, "moveAt.claude-bridge").value, 95);
+});
+
+test("get shows 98 percent of the week for a weekly-only login, and set saves a change to it (pi-chains-okq.24.8)", () => {
+	const workspace = makeWorkspace();
+
+	for (const agentDir of workspace.agentDirs) {
+		const authPath = join(agentDir, "auth.json");
+		const auth = asRecord<JsonObject>(readFileSync(authPath, "utf8"));
+
+		auth["antigravity"] = { type: "api_key", key: SECRET_B };
+		writeFileSync(authPath, JSON.stringify(auth));
+	}
+
+	const document = getDocument(workspace);
+	const antigravity = fieldOf(document, "moveAt.antigravity");
+
+	assert.equal(antigravity.value, 98);
+	assert.equal(antigravity.unit, "percent of the week");
+	assert.equal(fieldOf(document, "moveAt.claude-bridge").unit, "percent");
+
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.antigravity": 90 }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+
+	const printed = asRecord<GetDocument>(run.stdout);
+
+	assert.equal(fieldOf(printed, "moveAt.antigravity").value, 90);
+	assert.equal(fieldOf(printed, "moveAt.antigravity").unit, "percent of the week");
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.accounts, { "codex-a": 98, antigravity: 90 });
+	assert.equal(fieldOf(getDocument(workspace), "moveAt.antigravity").value, 90);
+});
+
+test("get shows 98 percent of the week for a Token Harbor login known only by its apiKey in models.json, and set saves a change to it (pi-chains-okq.24.8)", () => {
+	const workspace = makeWorkspace();
+
+	// No tokenharbor entry in any auth.json: this Mac keeps its key in models.json, and the
+	// usage reader names its login from that key and the provider's base URL alone.
+	for (const agentDir of workspace.agentDirs) {
+		const modelsPath = join(agentDir, "models.json");
+		const models = asRecord<JsonObject>(readFileSync(modelsPath, "utf8"));
+		const providers = asRecord<JsonObject>(JSON.stringify(models.providers));
+
+		providers["tokenharbor"] = { api: "openai-completions", apiKey: SECRET_A, baseUrl: "https://tokenharbor.ai/v1", models: [{ id: "muse-ember-1.1" }] };
+		models.providers = providers;
+		writeFileSync(modelsPath, JSON.stringify(models));
+	}
+
+	const document = getDocument(workspace);
+	const tokenharbor = fieldOf(document, "moveAt.tokenharbor");
+
+	assert.equal(tokenharbor.value, 98);
+	assert.equal(tokenharbor.unit, "percent of the week");
+
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.tokenharbor": 90 }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+
+	const printed = asRecord<GetDocument>(run.stdout);
+
+	assert.equal(fieldOf(printed, "moveAt.tokenharbor").value, 90);
+	assert.equal(fieldOf(printed, "moveAt.tokenharbor").unit, "percent of the week");
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.accounts, { "codex-a": 98, tokenharbor: 90 });
+});
+
+test("get shows 98 percent of the week for a Gemini login known only from the registered-model list, and set saves a change to it (pi-chains-okq.24.8)", () => {
+	const workspace = makeWorkspace();
+
+	// No antigravity entry in any auth.json and no agy program stands (runConfig points the
+	// reader at a place that does not stand): the registered-model list alone names the login,
+	// as the Antigravity bridge's runtime registration does on this Mac.
+	const models = [
+		{ provider: "claude-bridge", id: "opus-5-5", api: "claude-bridge" },
+		{ provider: "codex-a", id: "sol", api: "openai-codex-responses" },
+		{ provider: "codex-a", id: "terra", api: "openai-codex-responses" },
+		{ provider: "codex-b", id: "sol", api: "openai-codex-responses" },
+		{ provider: "antigravity", id: "pro", api: "chains-test" },
+	];
+
+	for (const agentDir of workspace.agentDirs) {
+		writeRegisteredList(agentDir, models);
+	}
+
+	const document = getDocument(workspace);
+	const antigravity = fieldOf(document, "moveAt.antigravity");
+
+	assert.equal(antigravity.value, 98);
+	assert.equal(antigravity.unit, "percent of the week");
+
+	const run = runConfig(workspace, ["set"], setInput({ "moveAt.antigravity": 90 }));
+
+	assert.equal(run.status, 0, run.stdout);
+	assertNoSecret(run.stdout);
+
+	const printed = asRecord<GetDocument>(run.stdout);
+
+	assert.equal(fieldOf(printed, "moveAt.antigravity").value, 90);
+	assert.equal(fieldOf(printed, "moveAt.antigravity").unit, "percent of the week");
+
+	const written: unknown = JSON.parse(run.fileText);
+
+	assert.ok(isJsonObject(written));
+	assert.deepEqual(written.accounts, { "codex-a": 98, antigravity: 90 });
 });
 
 test("get never prints a credential from the pi folders it reads", () => {

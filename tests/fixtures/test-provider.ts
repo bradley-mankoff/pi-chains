@@ -71,6 +71,9 @@
  * abort during that wait, while the run is at its settle boundary with every entry marked used up,
  * as a person pressing Escape at that moment would.
  *
+ * CHAINS_TEST_STANDIN_USAGE names a JSON file holding the payload the stand-in provider
+ * part's service (tests/fixtures/standin-provider.mjs, pi-chains-okq.24.14) answers with,
+ * so a test can add a whole new provider to the reader with no change in the extension.
  * CHAINS_TEST_OPENCODE_GO_USAGE names a JSON file holding the payload OpenCode Go's usage service
  * (GET https://opencode.ai/inference/go/v1/usage) returns, so a test can give an opencode-go
  * answer a rolling 5-hour reading without the extension spending a real request on the service:
@@ -131,6 +134,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
+import { saveAnswerReadings } from "../../lib/usage/reader.mjs";
 
 const api = "chains-test";
 const log = process.env.CHAINS_TEST_LOG ?? "/dev/null";
@@ -297,6 +301,11 @@ const logRequest = (envName: string): void => {
 globalThis.fetch = (input: unknown, init?: unknown) => {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
 
+	// The stand-in provider part's service (pi-chains-okq.24.14): answered from the payload file a test sets.
+	if (url.includes("standin.invalid")) {
+		return Promise.resolve(standInResponse("CHAINS_TEST_STANDIN_USAGE"));
+	}
+
 	if (url.includes("tokenharbor.ai") && url.includes("/api/cli/free-tier")) {
 		logRequest("CHAINS_TEST_TOKEN_HARBOR_ALLOWANCE_LOG");
 
@@ -444,11 +453,27 @@ export default function testProvider(pi: ExtensionAPI): void {
 	// another session's lower reading, the passing of the reset, or an upgrade would while this session
 	// sits idle. The first message removes them too, so a mark a test seeds before launch is gone before
 	// that message's request. A test that needs a mark to steer the first message lets that message's own
-	// turn set it, as the next-message climb test does with its quota refusal.
-	pi.on("input", () => {
+	// turn set it, as the next-message climb test does with its quota refusal. A planned clear is
+	// another session's lower reading, so it is saved to the usage reader as one (five-hour at 0
+	// percent, at the mark's own reset where it names one) before the mark comes out: the Chains
+	// extension asks the reader at this message, and must not put the mark back from its saved
+	// high number.
+	pi.on("input", async () => {
 		const plannedAccountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
 
-		if (plannedAccountToClear) {removeSharedMark("planned", plannedAccountToClear);}
+		if (plannedAccountToClear) {
+			const mark = readSharedFile().planned?.[plannedAccountToClear] as { resetsAt?: unknown } | undefined;
+			const resetsAtMs = typeof mark?.resetsAt === "string" ? Date.parse(mark.resetsAt) : Number.NaN;
+
+			if (mark !== undefined) {
+				await saveAnswerReadings({
+					login: plannedAccountToClear,
+					windows: [{ id: "five_hour", percentUsed: 0, resetsAt: Number.isFinite(resetsAtMs) ? resetsAtMs : Date.now() + 2 * 3_600_000 }],
+				});
+			}
+
+			removeSharedMark("planned", plannedAccountToClear);
+		}
 
 		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_ACCOUNT;
 
@@ -510,7 +535,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// after_provider_response event fires for each one; an answer with no headers carries
 			// no header reading. A login named silent never reports, as the Muse Code and
 			// Antigravity bridges do not, so no response event fires for its answers at all.
-			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: 200, headers }, requested);}
+			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: errorMessage !== undefined ? 500 : 200, headers }, requested);}
 			// A raw provider stream event the test file names for this model, handed to pi before
 			// the answer or the failure below, as pi's adapters hand each parsed event on.
 			const streamEvent = streamEventFor(requested, attempt);
@@ -623,9 +648,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// but points at a dead address: the base URL decides which one has two limits.
 		"zen-b": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
 		"opencode-go-decoy": [model("subq-savant-1.4-free")],
-		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
-		// Both Helium models share the login's one weekly limit, as agy has one meter for all its models.
+		// Antigravity's login: the usage reader reads its usage by running agy, never through
+		// an answer's headers. Both Helium models share the login's one weekly limit, as agy
+		// has one meter for all its models.
 		antigravity: [model("pro"), model("gemini-helium-xhigh"), model("gemini-helium-medium")],
+		// A third-party login whose models speak the Anthropic API (as others publishing
+		// anthropic-messages models do): speaking the API makes it no more Claude than its
+		// name does, so Claude's usage numbers are never its own.
+		"test-c": [model("alpha")],
 		// Meta's Muse Code plan, reached through pi-muse-subscription: the bridge registers its
 		// models with the muse-code-sdk API, whatever the login is called. Two models share the
 		// login's one account-wide allowance, as the 5-hour and weekly windows do on Muse Code.
@@ -633,6 +663,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// A login named muse that does not speak the Muse Code API: pi-chains must map it to no
 		// account, since the API decides, never the name.
 		muse: [model("muse-ember-1.1")],
+		// The stand-in provider part's login (pi-chains-okq.24.14): a provider the Chain extension
+		// has never heard of, speaking its own API at a dead address, read only through the reader.
+		"standin-a": [model("alpha")],
+		"standin-b": [model("alpha")],
+		// A second provider speaking the stand-in API with no stand-in login entry: the
+		// reader must not credit it with standin-a's numbers (pi-chains-okq.24.14 review).
+		"other-b": [model("alpha")],
+		openrouter: [model("alpha")],
 	};
 	const apiFor: Record<string, string> = {
 		"codex-a": "openai-codex-responses",
@@ -640,7 +678,12 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"claude-bridge": "claude-bridge",
 		anthropic: "anthropic-messages",
 		"opencode-go-b": "anthropic-messages",
+		"test-c": "anthropic-messages",
 		"meta-muse": "muse-code-sdk",
+		"standin-a": "standin-api",
+		"standin-b": "standin-api",
+		"other-b": "standin-api",
+		openrouter: "openai-completions",
 	};
 	// OpenCode Go and Token Harbor logins point at their services' URLs, under the paths their
 	// models use there; every other provider here points at a dead local address.
@@ -651,6 +694,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		tokenharbor: "https://tokenharbor.ai/v1",
 		"harbor-b": "https://tokenharbor.ai/v1",
 		"meta-muse": "muse-code-sdk://local",
+		openrouter: "https://openrouter.ai/api/v1",
 	};
 	for (const [provider, models] of Object.entries(accounts)) {
 		pi.registerProvider(provider, {
