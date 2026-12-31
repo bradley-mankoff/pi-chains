@@ -19,7 +19,7 @@
  * planned marks never reach it, so a paid-limit mark leaves the free models available and a
  * free-limit mark leaves the paid ones. Which limit a model draws on is usage-limits' to say
  * (lib/chain/usage-limits.ts); this part only stores the mark under the key it is given. When a
- * request fails because the account has run out, the extension marks that account used up here,
+ * request fails because the account has run out, seat choice marks that account used up here,
  * with the reset time the provider's message gives or twenty minutes when it gives none
  * (pi-chains-c9r: a Codex seat answered again 20 minutes after its mark). The mark also
  * carries whether that time was given or guessed ("resetSource") and why the login was
@@ -45,6 +45,11 @@
  * sessions use the seat again, and a failed probe leaves the seat marked with the claimed try
  * time, due again fifteen minutes after that try. Restarting pi does not clear a mark, and
  * editing the Chains file does not clear one either.
+ *
+ * Beside the file, this part captures a session's mode, id, selected model and key lookups
+ * from a live ctx as plain values (CapturedContext and the helpers below it), for work that
+ * runs after that ctx has gone stale — a late usage reading, a timer firing — so it still
+ * names its session and never throws.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -90,6 +95,56 @@ export type Claim = { account: string; triedAt: number; seatKey?: string };
  * so a late reading may still write its planned mark — it belongs to the account, not the session.
  */
 export type CapturedContext = { mode: ExtensionContext["mode"] | undefined; session: string | null };
+
+/** The session a log line names, when the context names one. */
+export const sessionIdOf = (ctx: ExtensionContext): string | null => {
+	try {
+		return ctx.sessionManager.getSessionId();
+	} catch {
+		return null;
+	}
+};
+
+/** The model a handler's ctx names, or undefined when none is selected or the ctx has gone stale. */
+export const selectedModelOf = (ctx: ExtensionContext): ExtensionContext["model"] => {
+	try {
+		return ctx.model;
+	} catch {
+		return undefined;
+	}
+};
+
+/**
+ * The mode a handler's ctx names, read while it is live: once pi has disposed the session the
+ * same access throws its stale-ctx error, so anything that runs after that (a late usage
+ * reading) must hold this plain value instead of the ctx.
+ */
+export const modeOf = (ctx: ExtensionContext): ExtensionContext["mode"] | undefined => {
+	try {
+		return ctx.mode;
+	} catch {
+		return undefined;
+	}
+};
+
+/** The mode and session id a handler's ctx names, read while it is live, as plain values that stay readable after the ctx goes stale. */
+export const capturedOf = (ctx: ExtensionContext): CapturedContext => ({ mode: modeOf(ctx), session: sessionIdOf(ctx) });
+
+/** The key a pane's per-session state is filed under: its session id, or none. */
+export const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
+
+/**
+ * An account's key lookup, started now while its ctx is live and returned as a promise that
+ * rejects rather than throws: a caller that may run after the session is disposed awaits this
+ * promise and never touches the ctx again.
+ */
+export const apiKeyLookupOf = (ctx: ExtensionContext, account: string): Promise<string | undefined> => {
+	try {
+		return ctx.modelRegistry.getApiKeyForProvider(account);
+	} catch (error) {
+		return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+	}
+};
 
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an

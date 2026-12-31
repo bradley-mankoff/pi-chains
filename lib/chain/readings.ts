@@ -40,26 +40,24 @@
  * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
  * exception is the footer status (lib/chain/footer.ts), which says the account's usage is unknown.
  *
- * A reading at or above an account's move threshold writes a planned mark for that account into
- * the shared file, under "planned", with the reset time the reading gives. A later reading
- * below the threshold, or the reset time passing, clears it. Weekly and monthly windows never
- * write a planned mark, and accounts on other APIs keep today's behaviour. usage-bar's snapshot
- * file takes precedence while it is current and covers the account; otherwise the readings
- * recorded here stand. Its five-hour reading applies its planned mark exactly as one of
- * pi-chains' own readings does.
+ * A five-hour reading is handed on, through the callback its caller passes in, to early
+ * moves (lib/chain/early-moves.ts), which sets or clears the account's planned mark from it
+ * against its threshold; this part records the reading itself and publishes nothing, and
+ * every caller of the callback path republishes the footer's usage status afterwards.
+ * Weekly and monthly windows never write a planned mark, and accounts on other APIs keep
+ * today's behaviour. usage-bar's snapshot file takes precedence while it is current and
+ * covers the account; otherwise the readings recorded here stand. Its five-hour reading is
+ * applied the same way, through that callback.
  */
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ANTHROPIC_API, CLAUDE_APIS, CLAUDE_BRIDGE_API, CODEX_API, MUSE_CODE_API, OPENCODE_GO_BASE_URL_PREFIX, defaultMoveAtPercent } from "../chains-rules.mjs";
-import { errorMessage, isObject, readJsonObject } from "../files.mjs";
+import { isObject, readJsonObject } from "../files.mjs";
 import type { JsonObject } from "../files.mjs";
-import { accountsPath, clearPlannedMark, setPlannedMark } from "./shared-file.js";
 import type { CapturedContext } from "./shared-file.js";
-import { logRoutingEvent } from "./routing-log.js";
-import type { RoutingSeat } from "./routing-log.js";
-import { reportOnce } from "./reporting.js";
 import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
+import type { ServiceTier } from "./routing-log.js";
 
 /** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
 export type MoveThresholds = Record<string, number>;
@@ -69,6 +67,12 @@ export type ReadingAttribution = { role: string; account: string; model: string 
 
 /** The routed request one provider answer came from, as far as its readings need: the attribution, plus the API, provider and base URL that decide where its readings come from. */
 export type RoutedAnswer = ReadingAttribution & { api: string; provider: string; baseUrl: string };
+
+/** The request the router last sent, as far as its answer's readings and tier need: the attribution, the API and base URL, and the tier it goes out at, if any. */
+export type RoutedRequest = RoutedAnswer & { serviceTier: ServiceTier | undefined };
+
+/** The request the router last sent, kept where the response handler can attribute a reading to it. */
+export type LastRoutedHolder = { current: RoutedRequest | undefined };
 
 /**
  * One usage window's reading: how much of the window is spent, in percent, and when it resets.
@@ -549,13 +553,17 @@ export const fiveHourReadingOf = (account: string, now: number): FiveHourReading
 export const weeklyReadingOf = (account: string, now: number): WeeklyReading | undefined =>
 	currentUsageBarVersion(now)?.weeklyByAccount.get(account) ?? weeklyReadings.get(account);
 
+/** Applying one five-hour reading to its account's planned mark: early moves' set-or-clear, passed in by the caller so this part records readings without importing early moves (which imports this part's reading types). */
+export type ApplyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext) => void;
+
 /**
  * Apply usage-bar's file to the planned marks: when the file has changed since this process last applied it and is current, each account it
  * covers gets its five-hour reading applied as one of pi-chains' own readings is, so its planned mark follows the file's number. The routing
  * lines name usage-bar as the role. A file that has not changed since its last application changes nothing, so the marks are not rewritten
- * on every session event.
+ * on every session event. Applying a reading redraws no footer: every caller publishes the
+ * usage status afterwards.
  */
-export const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number): void => {
+export const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number, applyPlannedMark: ApplyPlannedMark): void => {
 	const version = usageBarFileNow();
 
 	if (version === undefined || version.key === usageBarState.appliedKey) {return;}
@@ -637,53 +645,12 @@ const openCodeGoReadings = async (
 };
 
 /**
- * Apply one five-hour reading to the planned mark of the account it is attributed to, judged
- * against the reading's own threshold: at or above the threshold it writes the account's
- * planned mark, so every session's next request leaves the account; below it, it clears the
- * mark. Setting and clearing each write one routing line for `attribution.role`, with
- * `{ account: attribution.account, model: attribution.model }` as the line's `from` seat (and
- * its `to` seat when clearing). A failed write is reported once and never thrown into the
- * response being read.
- *
- * Recording the reading as the account's latest is each caller's work before it calls here,
- * and the two callers differ. `applyAnswerReadings` records an answer's five-hour reading in
- * `fiveHourReadings` for `attribution.account` — the account the router sent that request to,
- * carried by the attribution it passes — and `recordProviderResponse` then has the caller
- * republish that session's footer status from the same account's readings. `applyUsageBarFile` instead passes
- * `{ role: "usage-bar", account, model: "" }` for each account usage-bar's current file covers,
- * with the account's move threshold substituted into the reading; it records nothing in
- * `fiveHourReadings`, because `fiveHourReadingOf` reads the current file version itself. This
- * function therefore only writes or clears the planned mark and its routing line: it records
- * no reading and publishes no status.
- *
- * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
- * that ctx was live, because an OpenCode Go reading is applied when its fetch arrives, which
- * may be after the session was disposed and its ctx went stale. The catch reports through the
- * same captured mode, so it cannot throw a second, stale-ctx error of its own.
- */
-const applyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext): void => {
-	const routingSeat: RoutingSeat = { account: attribution.account, model: attribution.model };
-
-	try {
-		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(attribution.account, reading.resetsAt, reading.percent, captured.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
-			}
-		} else if (clearPlannedMark(attribution.account, captured.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent });
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot update the planned mark on ${attribution.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
-	}
-};
-
-/**
  * Apply one answer's own readings for the account the router sent the request to: each becomes
  * that account's latest reading of its window, the five-hour one's planned mark applies (a
  * weekly reading never writes one). `recordProviderResponse` redraws the footer status from
  * both together, so its choice between the windows sees the same answer's two readings at once.
  */
-const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttribution, captured: CapturedContext): void => {
+const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttribution, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark): void => {
 	recordAnswerReadings(readings, attribution.account);
 
 	if (readings.fiveHour !== undefined) {applyPlannedMark(readings.fiveHour, attribution, captured);}
@@ -695,7 +662,8 @@ const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttri
  * mode and session captured from that ctx, each account's move threshold, the time, and how to
  * redraw the session's footer status. `publishStatus` is called exactly where the footer status
  * would be published: on every path except a failed OpenCode Go answer and a fetch that session
- * shutdown aborted, which publish nothing.
+ * shutdown aborted, which publish nothing. `applyPlannedMark` is early moves' set-or-clear for a
+ * five-hour reading (lib/chain/early-moves.ts).
  */
 export type ProviderResponseDetails = {
 	routed: RoutedAnswer;
@@ -706,6 +674,7 @@ export type ProviderResponseDetails = {
 	moveThresholds: MoveThresholds;
 	now: number;
 	publishStatus: () => void;
+	applyPlannedMark: ApplyPlannedMark;
 };
 
 /**
@@ -736,10 +705,10 @@ export type ProviderResponseDetails = {
  * comes from this answer's headers.
  */
 export const recordProviderResponse = (details: ProviderResponseDetails): void => {
-	const { routed, headers, status, apiKeyLookup, captured, moveThresholds, now, publishStatus } = details;
+	const { routed, headers, status, apiKeyLookup, captured, moveThresholds, now, publishStatus, applyPlannedMark } = details;
 	const sessionKey = captured.session ?? "";
 
-	applyUsageBarFile(captured, moveThresholds, now);
+	applyUsageBarFile(captured, moveThresholds, now, applyPlannedMark);
 
 	const usageBarVersion = currentUsageBarVersion(now);
 	const coveredByUsageBar = usageBarVersion?.fiveHourByAccount.has(routed.account) ?? false;
@@ -774,7 +743,7 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 				// A fetch aborted by session shutdown drops its readings, even if a stand-in
 				// service answers anyway: the next answer fetches again after the interval.
 				if (!controller.signal.aborted) {
-					if (readings) {applyAnswerReadings(readings, routed, captured);}
+					if (readings) {applyAnswerReadings(readings, routed, captured, applyPlannedMark);}
 
 					publishStatus();
 				}
@@ -800,7 +769,7 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 		return;
 	}
 
-	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {applyAnswerReadings(readings, routed, captured);}
+	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {applyAnswerReadings(readings, routed, captured, applyPlannedMark);}
 
 	publishStatus();
 };

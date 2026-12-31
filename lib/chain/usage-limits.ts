@@ -9,11 +9,11 @@
  *
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present,
- * is no ordinary failure: the shared marks file marks that one login and model unavailable.
- * A refusal naming a different model, any other wording and every ordinary failure mark no seat
- * unavailable. On a Token Harbor seat its model-not-in-plan code keeps precedence over this
- * classification, and its spent-allowance check keeps its own, so such a refusal gains no
- * unavailable mark.
+ * is no ordinary failure: that one login and model are the unavailable ones, which seat choice
+ * (lib/chain/seat-choice.ts) then marks and falls from. A refusal naming a different model, any
+ * other wording and every ordinary failure are no unavailable seat. On a Token Harbor seat its
+ * model-not-in-plan code keeps precedence over this classification, and its spent-allowance
+ * check keeps its own, so such a refusal gains no unavailable mark.
  *
  * A Token Harbor login is known by its models' base URL starting with
  * https://tokenharbor.ai/, never by its name. Token Harbor does not document the wording of
@@ -22,17 +22,15 @@
  * https://tokenharbor.ai/api/cli/free-tier with the login's key): plan_exhausted says the Pass
  * allowance is spent, exhausted the separate free allowance for models whose id ends in
  * ":free", and reset_at when both come back. If the allowance the failed model draws on is
- * spent, that allowance alone is marked used up until reset_at and the Chain falls to its next
- * seat or entry as for any usage limit; otherwise, or when the check cannot be read, a refusal
- * in the observed does-not-exist or lack-access wording marks that login and model unavailable,
- * and any other failure stays an ordinary one. The check is made only after a failed request,
- * never for the footer or on a timer: the footer reads Token Harbor's weekly use from usage-bar's
- * file, as it does for every login usage-bar covers. A refusal whose code model_not_in_plan marks
- * nothing, because the Pass is fine: the Chain falls to its next seat or entry, one plain line
- * says the model is not included in the person's Token Harbor plan (once per model per
- * process), and that model on that login is skipped for the rest of the process, until the
- * Chains file changes or pi restarts. Token Harbor's two 402 refusals are told apart by their
- * code, never by their shared status.
+ * spent, that allowance alone is the spent one, used up until reset_at; otherwise, or when the
+ * check cannot be read, a refusal in the observed does-not-exist or lack-access wording is the
+ * unavailable classification above, and any other failure stays an ordinary one — seat choice
+ * (lib/chain/seat-choice.ts) marks and falls from each classification. The check is made only
+ * after a failed request, never for the footer or on a timer: the footer reads Token Harbor's
+ * weekly use from usage-bar's file, as it does for every login usage-bar covers. A refusal whose
+ * code is model_not_in_plan is no spent allowance at all, because the Pass is fine; seat choice
+ * then skips that model on that login instead. Token Harbor's two 402 refusals are told apart
+ * by their code, never by their shared status.
  */
 import { OPENCODE_GO_BASE_URL_PREFIX } from "../chains-rules.mjs";
 import { isObject } from "../files.mjs";

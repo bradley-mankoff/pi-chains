@@ -28,17 +28,15 @@
  * login's provider reports its response, which the Muse Code and Antigravity bridges never do.
  * Between requests both texts keep naming the last seat used, and when every seat of a Chain
  * fails both keep naming the last one tried, until another model or role is selected.
- * Selecting one clears the record, and on a Chain role a predicted seat then takes its place
- * in the same record: the seat the next request would go to, by the same choice the router
- * makes for a new message from the person, skipping used-up and planned accounts, stored as
- * predicted so the record tells it from a seat a request was really sent to, and never taking
- * a session's turn on a group of logins. The router's choice replaces the prediction as soon
- * as a request goes out. A usage reading is credited to the login whose answer carried it, and a
- * late reading for an earlier login never changes the login shown; a login with no reading
- * shows usage unknown, as below. Before the first routed request the account is the one the
- * Chain would send that request to, by that same choice; the predicted seat is set at session
- * start and on a model switch, before any request goes out, and both texts are published from
- * it — the model text's form below decides when its arrow shows. For a model picked by hand the
+ * Selecting one clears the record, and on a Chain role a predicted seat may then take its place
+ * in the same record (lib/chain/chains.ts works it out by the same choice the router makes,
+ * skipping used-up and planned accounts, and never taking a session's turn on a group of
+ * logins): stored as predicted so the record tells it from a seat a request was really sent
+ * to, and replaced by the router's choice as soon as a request goes out. A usage reading is
+ * credited to the login whose answer carried it, and a late reading for an earlier login
+ * never changes the login shown; a login with no reading shows usage unknown, as below.
+ * Before the first routed request both texts are published from that predicted record — the
+ * model text's form below decides when its arrow shows. For a model picked by hand the
  * account is the model's provider, when pi-chains can map the model to an account: a Claude or
  * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
  * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
@@ -77,10 +75,22 @@
  * predicted or routed, rather than from the latest successful answer. With no
  * model it clears the status, and only a TUI session publishes it, as the usage status does.
  * pi-chains still draws no footer: a footer add-on places the chains-model key wherever it likes.
+ *
+ * Beside the texts, this part records a provider answer's readings for the footer
+ * (recordAnswer and recordStreamAnswer below): an answer is attributed to the seat the
+ * router sent it to, or to a hand-picked model's account; its Codex refusal is held by
+ * seat choice for the settle, and its readings are recorded through
+ * lib/chain/readings.ts, which applies the planned mark through early moves.
  */
+import { CODEX_API } from "../chains-rules.mjs";
 import type { ThinkingLevel } from "../chains-rules.mjs";
-import { ANSI_GRAY, ANSI_GREEN, ANSI_ORANGE, ANSI_RED, ANSI_RESET, fiveHourReadingOf, weeklyReadingOf } from "./readings.js";
-import type { WindowReading } from "./readings.js";
+import type { ExtensionContext, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
+import { ANSI_GRAY, ANSI_GREEN, ANSI_ORANGE, ANSI_RED, ANSI_RESET, codexRateLimitsHeadersOf, fiveHourReadingOf, handPickedAccountOf, recordProviderResponse, weeklyReadingOf } from "./readings.js";
+import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds, RoutedRequest, WindowReading } from "./readings.js";
+import { apiKeyLookupOf, capturedOf, modeOf, selectedModelOf, sessionKeyOf } from "./shared-file.js";
+import { codexRefusalOf } from "./usage-limits.js";
+import type { CapturedContext } from "./shared-file.js";
+import { branchOf, holdResponseRefusal, holdStreamRefusal, latestSuccessfulAnswerOf, localTimeOf } from "./seat-choice.js";
 
 /**
  * The seat a session's footer texts name: its role, the login (the seat's provider name as the
@@ -88,7 +98,7 @@ import type { WindowReading } from "./readings.js";
  * level. The router records it when it chooses the seat, before the request goes out, and both
  * footer texts are published from it from then on, so they name the same seat whether or not the
  * login's provider reports its response. Before any request, the seat the next request would go
- * to is predicted at session start and on a switch to the role and stored in this same value,
+ * to is predicted (by lib/chain/chains.ts) and stored in this same value,
  * with `predicted` set so the record tells a prediction from a seat a request was really sent
  * to; the router's choice replaces it as soon as a request goes out. One value per session,
  * keyed by session id, so sessions sharing a process never show each other's seat.
@@ -188,13 +198,6 @@ const shownWindowOf = (account: string, now: number): ShownWindow | undefined =>
 	if (weeklyLive !== undefined && (fiveHourLive === undefined || weeklyLive.percent > fiveHourLive.percent)) {return { label: "wk", reading: weeklyLive };}
 
 	return fiveHourLive !== undefined ? { label: "5h", reading: fiveHourLive } : undefined;
-};
-
-/** A reset time in local time, as "HH:MM": the footer status and the held-back wording for a guessed time both show it so. */
-export const localTimeOf = (at: number): string => {
-	const date = new Date(at);
-
-	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 };
 
 /** The weekday names a reset more than a day away shows before its time, by the day's number. */
@@ -317,4 +320,215 @@ export const modelStatusText = (
 	return `${ANSI_GRAY}${text}${ANSI_RESET}`;
 };
 
+/**
+ * How to publish one session's usage status from a live ctx, captured while the ctx is live
+ * and publishing only in TUI mode: a session with no interface publishes no status, and a
+ * caller through a stale ctx sees publishUsageStatus swallow the stale-ctx error.
+ */
+export const usageStatusPublisherOf = (ctx: ExtensionContext, captured: CapturedContext): UsageStatusPublisher => (text) => {
+	if (captured.mode !== "tui") {return;}
 
+	ctx.ui.setStatus(USAGE_STATUS_KEY, text);
+};
+
+/**
+ * Publish one session's chains-model status from its ctx, clearing it when no model is
+ * selected. Only a TUI session publishes: a session with no interface (print or RPC mode)
+ * publishes nothing, as the usage status does. It never throws, so a stale ctx or a status
+ * pi refuses becomes no status, never a stopped session. The text itself is this part's;
+ * this adapter only reads what it needs from the live ctx: the model,
+ * its thinking level, the session's serving seat, and whether a predicted seat may be named —
+ * only when the conversation already holds a successful answer, which only this ctx's branch
+ * can say.
+ */
+export const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: ThinkingLevel): void => {
+	if (modeOf(ctx) !== "tui") {return;}
+
+	const model = selectedModelOf(ctx);
+
+	if (!model) {
+		try {
+			ctx.ui.setStatus(MODEL_STATUS_KEY, undefined);
+		} catch {
+			// A status that cannot be published never stops the session.
+		}
+
+		return;
+	}
+
+	let level: ThinkingLevel | undefined = thinkingLevel;
+
+	if (level === undefined) {
+		try {
+			level = ctx.thinkingLevel;
+		} catch {
+			level = undefined;
+		}
+	}
+
+	const serving = servingSeatOf(sessionKeyOf(ctx), model);
+	const showServing = serving !== undefined && (!serving.predicted || latestSuccessfulAnswerOf(branchOf(ctx) ?? []) !== undefined);
+
+	try {
+		ctx.ui.setStatus(MODEL_STATUS_KEY, modelStatusText(model, level, serving, showServing));
+	} catch {
+		// A status that cannot be published never stops the session.
+	}
+};
+
+/**
+ * Record one answer's readings for the request it came from, publishing the session's
+ * usage status from them. This answer came from this account, so its reading is
+ * credited to routed.account. The login shown is the serving seat's, routed or
+ * predicted, when the record holds one for this role: a late reading for an earlier
+ * login (an OpenCode Go fetch arriving after a fall, say) never changes the login the
+ * footer names, and sessions sharing a process never show each other's seat. The
+ * publisher is captured while the ctx is live and publishes only in TUI mode: a
+ * session with no interface (print or RPC) publishes no status, and an OpenCode Go
+ * reading applied after the handler returns publishes through the same captured
+ * publisher. The readings themselves are recordProviderResponse's in
+ * lib/chain/readings.ts, which also owns when usage-bar's file wins, the
+ * once-a-minute throttle, the fetch timeout and its abort on session shutdown;
+ * `applyPlannedMark` is early moves' set-or-clear for a five-hour reading, passed
+ * through to it.
+ */
+const recordRoutedAnswer = (
+	ctx: ExtensionContext,
+	routed: RoutedRequest,
+	headers: Record<string, string>,
+	status: number,
+	moveThresholds: MoveThresholds,
+	now: number,
+	captured: CapturedContext,
+	sessionKey: string,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	const shownAccount = (ctx.model ? servingSeatOf(sessionKey, ctx.model)?.login : undefined) ?? routed.account;
+
+	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
+
+	recordProviderResponse({
+		routed,
+		headers,
+		status,
+		// The account's key lookup, started by readings only when its fetch is due, while this
+		// ctx is still live; awaiting the promise it returns never touches the ctx again.
+		apiKeyLookup: () => apiKeyLookupOf(ctx, routed.provider),
+		captured,
+		moveThresholds,
+		now,
+		publishStatus: () => publishUsageStatus(sessionKey),
+		applyPlannedMark,
+	});
+};
+
+/**
+ * One provider answer, attributed to the account the router sent that request to, or,
+ * for a model picked by hand, to the account that model maps to
+ * (handPickedAccountOf): a hand-picked model's answer records its readings exactly as
+ * a routed answer does, into the same per-account readings, so they feed both the
+ * footer status and — the five-hour one alone — the planned marks. A hand-picked
+ * model that maps to no account records nothing, as its status shows nothing. A Codex
+ * answer over HTTP also holds its refusal headers for this request's settle (seat
+ * choice reads them there); a later refusal event for the same request merges into
+ * them. Only the choice of request happens here; the readings are recorded by
+ * recordRoutedAnswer above.
+ */
+export const recordAnswer = (
+	ctx: ExtensionContext,
+	lastRouted: LastRoutedHolder,
+	headers: Record<string, string>,
+	status: number,
+	moveThresholds: MoveThresholds,
+	now: number,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	let routed: RoutedRequest;
+
+	if (model.provider === "chain") {
+		const routedRequest = lastRouted.current;
+
+		if (!routedRequest || routedRequest.role !== model.id) {return;}
+
+		routed = { ...routedRequest };
+	} else {
+		const account = handPickedAccountOf(model);
+
+		if (account === undefined) {return;}
+
+		// No router sent this request, so there is no role and no tier: the routing lines a
+		// reading writes name the hand-picked model by its account and model, as its seat does.
+		routed = { role: "hand-picked", account, model: model.id, api: typeof model.api === "string" ? model.api : "", provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier: undefined };
+	}
+
+	const captured: CapturedContext = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	// A Codex answer over HTTP carries its windows and reason name in its response headers:
+	// hold them for this request's settle, where they describe its mark if it was refused.
+	if (routed.api === CODEX_API) {holdResponseRefusal(sessionKey, routed.provider, routed.model, headers);}
+
+	recordRoutedAnswer(ctx, routed, headers, status, moveThresholds, now, captured, sessionKey, applyPlannedMark);
+};
+
+/**
+ * One raw provider stream event, before pi reduces it to an answer or an error
+ * sentence. A Codex refusal event is read here, while pi still carries its reset
+ * time, its windows and its reason: its windows go through recordRoutedAnswer exactly
+ * as an HTTP answer's headers do, and the refusal itself is held by the event's own
+ * provider and model until this session's settle describes the mark from it. Beside a
+ * successful answer, a Codex rate_limits event carries the answer's windows instead
+ * of response headers (the connection reports no HTTP response at all): its headers
+ * go through that same recording, so usage-bar's file still wins while it is current,
+ * a window is known by its length, and its five-hour reading sets the planned mark
+ * and the footer status exactly as an HTTP answer's does. It is a reading only —
+ * nothing is held for a settle, since no refusal rode on it. The login is each
+ * event's own, never the last routed seat, so two sessions sharing one process never
+ * use each other's refusal or reading. Any other event is not this handler's:
+ * pi-chains opens no request of its own and changes nothing in pi to hear it. It
+ * holds no ctx past this call, and a reading it records may still publish after the
+ * session was disposed, through the publisher captured while the ctx was live.
+ */
+export const recordStreamAnswer = (
+	event: ProviderStreamEvent,
+	ctx: ExtensionContext,
+	moveThresholds: MoveThresholds,
+	now: number,
+	applyPlannedMark: ApplyPlannedMark,
+): void => {
+	if (event.api !== CODEX_API) {return;}
+
+	const refusal = codexRefusalOf(event.data, now);
+	const rateLimitHeaders = refusal === undefined ? codexRateLimitsHeadersOf(event.data) : undefined;
+
+	if (refusal === undefined && rateLimitHeaders === undefined) {return;}
+
+	const captured = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	if (refusal !== undefined) {holdStreamRefusal(sessionKey, event.provider, event.model, refusal);}
+
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	const registryModel = ctx.modelRegistry.find(event.provider, event.model);
+
+	const routed: RoutedRequest = {
+		role: model.provider === "chain" ? model.id : "hand-picked",
+		account: event.provider,
+		model: event.model,
+		api: event.api,
+		provider: event.provider,
+		baseUrl: registryModel?.baseUrl ?? "",
+		serviceTier: undefined,
+	};
+
+	// A rate_limits event beside an answer carries no refusal status: 200 names the answer
+	// it arrived beside, as an HTTP answer's status would.
+	recordRoutedAnswer(ctx, routed, refusal?.headers ?? rateLimitHeaders ?? {}, refusal?.status ?? 200, moveThresholds, now, captured, sessionKey, applyPlannedMark);
+};
