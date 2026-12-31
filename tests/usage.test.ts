@@ -23,7 +23,7 @@ import { dirname, join, normalize } from "node:path";
 import { afterEach, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { JsonObject } from "../lib/files.mjs";
-import { abortOpenUsageChecks, findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
+import { abortOpenUsageChecks, findKnownLogins, getUsage, saveAnswerReadings } from "../lib/usage/reader.mjs";
 
 const root = join(import.meta.dirname, "..");
 const program = join(root, "bin", "pi-chains-usage.mjs");
@@ -793,7 +793,7 @@ test("a hung Keychain program times out and the login is signed out", async () =
 	assert.equal(documentOf(run.stdout).logins[1].check.state, "good");
 });
 
-test("a login is checked only when its numbers are more than a minute old, or when asked to check now", async () => {
+test("a login with every window fresh is checked only when its numbers are more than a minute old, or when asked to check now", async () => {
 	const workspace = makeWorkspace();
 	const { port, seen } = await startStandIn(bothGood);
 
@@ -815,6 +815,345 @@ test("a login is checked only when its numbers are more than a minute old, or wh
 	// Ninety seconds after that check the numbers are more than a minute old again.
 	assert.equal((await runUsage(workspace, port, T0 + 120_000, ["--json"])).status, 0);
 	assert.equal(requestsAt(seen, "/claude"), 3);
+});
+
+test("with answers arriving every half minute, a login is checked when a window is more than five minutes old and no oftener (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+	// The captured check reply, with the weekly limit for one model added: the window no
+	// Claude answer carries, so only a check of its own can keep it current.
+	const opusBody = structuredClone(claudeBody);
+	opusBody["seven_day_opus"] = { utilization: 88, resets_at: "2026-10-27T05:59:59.627930+00:00" };
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			sendJson(response, 200, opusBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "claude"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+	assert.equal(documentOf(seeded.stdout).logins[0].windows.find((window) => window.id === "seven_day_opus")?.percentUsed, 88);
+
+	const env = { ...process.env, HOME: workspace.home };
+	const fiveReset = T0 + 2 * 3_600_000;
+	const weeklyReset = T0 + 3 * 24 * 3_600_000;
+
+	// An answer every half minute, each followed by asking for the login then:
+	// the answers keep the login's last-checked time fresh, but they carry no opus week,
+	// so that window ages until it is more than five minutes old and the ask checks the
+	// login then — once in each five minutes, and no oftener. The steps exactly five
+	// minutes after a check sit on the boundary (the check is stamped a moment after its
+	// pinned time), so they assert no count; every other step is thirty seconds clear of it.
+	for (let step = 1; step <= 22; step += 1) {
+		const at = T0 + step * 30_000;
+
+		await saveAnswerReadings({
+			login: "claude",
+			windows: [
+				{ id: "five_hour", percentUsed: 42, resetsAt: fiveReset },
+				{ id: "weekly", percentUsed: 24, resetsAt: weeklyReset },
+			],
+			agentDirs: [workspace.agentDir],
+			stateDir: workspace.stateDir,
+			env,
+			now: at,
+		});
+
+		const run = await runUsage(workspace, port, at, ["--json", "claude"]);
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const expected = step <= 9 ? 1 : step === 10 ? undefined : step <= 20 ? 2 : step === 21 ? undefined : 3;
+
+		if (expected !== undefined) {
+			assert.equal(requestsAt(seen, "/claude"), expected, `claude checks ${step * 30} seconds after the first check`);
+		}
+
+		if (step === 9) {
+			const login = documentOf(run.stdout).logins[0];
+			const fiveHour = login.windows.find((window) => window.id === "five_hour");
+			const opus = login.windows.find((window) => window.id === "seven_day_opus");
+
+			// The last answer's numbers stand, at its time, beside the still-unchecked opus week.
+			assert.equal(fiveHour?.percentUsed, 42);
+			assert.equal(fiveHour?.checkedAt, new Date(at).toISOString());
+			assert.equal(opus?.percentUsed, 88);
+			assert.ok(opus !== undefined && nearTime(opus.checkedAt, T0), "the opus week's time moved before any check of its own");
+		}
+
+		if (step === 11) {
+			const opus = documentOf(run.stdout).logins[0].windows.find((window) => window.id === "seven_day_opus");
+
+			assert.ok(opus !== undefined && nearTime(opus.checkedAt, at), "the opus week was not checked once it was more than five minutes old");
+		}
+	}
+});
+
+test("with answers arriving every half minute and checks failing, a login is still checked no oftener than once in five minutes for a stale window (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+	// The captured check reply, with the weekly limit for one model added, answering well
+	// once and failing every check after: the stale window's rule must count from the last
+	// check attempt, or every ask would contact the failing provider again.
+	const opusBody = structuredClone(claudeBody);
+	opusBody["seven_day_opus"] = { utilization: 88, resets_at: "2026-10-27T05:59:59.627930+00:00" };
+	let claudeRequests = 0;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			claudeRequests += 1;
+
+			if (claudeRequests === 1) {
+				sendJson(response, 200, opusBody);
+			} else {
+				sendJson(response, 500, { error: "the provider is failing" });
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "claude"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+
+	const env = { ...process.env, HOME: workspace.home };
+	const fiveReset = T0 + 2 * 3_600_000;
+	const weeklyReset = T0 + 3 * 24 * 3_600_000;
+
+	// As in the passing-provider test beside this one: an answer every half minute, each
+	// followed by asking, for eleven minutes. The failed check a stale opus week spends
+	// at five minutes must hold the next one off for five more, however often the login
+	// is asked meanwhile, and the answers in between must not reset that hold.
+	for (let step = 1; step <= 22; step += 1) {
+		const at = T0 + step * 30_000;
+
+		await saveAnswerReadings({
+			login: "claude",
+			windows: [
+				{ id: "five_hour", percentUsed: 42, resetsAt: fiveReset },
+				{ id: "weekly", percentUsed: 24, resetsAt: weeklyReset },
+			],
+			agentDirs: [workspace.agentDir],
+			stateDir: workspace.stateDir,
+			env,
+			now: at,
+		});
+
+		const run = await runUsage(workspace, port, at, ["--json", "claude"]);
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const expected = step <= 9 ? 1 : step === 10 ? undefined : step <= 20 ? 2 : step === 21 ? undefined : 3;
+
+		if (expected !== undefined) {
+			assert.equal(requestsAt(seen, "/claude"), expected, `claude checks ${step * 30} seconds after the first check`);
+		}
+	}
+});
+
+test("a login parked by too many requests is left alone however old a window is (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+	let claudeRequests = 0;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/claude") {
+			claudeRequests += 1;
+
+			if (claudeRequests === 2) {
+				sendJson(response, 429, { error: "slow down" }, { "retry-after": "1800" });
+			} else {
+				sendJson(response, 200, claudeBody);
+			}
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+
+	// A check now, refused with a thirty-minute wait: the login is parked until then, and
+	// its saved windows keep the first check's time.
+	assert.equal((await runUsage(workspace, port, T0 + 30_000, ["--json", "--refresh", "claude"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 2);
+
+	// Six minutes on, every window is more than five minutes old, but the provider asked
+	// to be left alone, so asking still sends no check.
+	const parked = await runUsage(workspace, port, T0 + 360_000, ["--json", "claude"]);
+
+	assert.equal(parked.status, 0, parked.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 2);
+	assert.equal(documentOf(parked.stdout).logins[0].check.state, "failed");
+});
+
+test("a reading older than the saved one of the same window changes neither the saved number nor the history, and a fresher window in the same reading still lands (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+
+	const { port, seen } = await startStandIn(bothGood);
+	const env = { ...process.env, HOME: workspace.home };
+	const fiveReset = T0 + 2 * 3_600_000;
+	const weeklyReset = T0 + 3 * 24 * 3_600_000;
+
+	const save = (now: number, windows: Array<{ id: string; percentUsed: number; resetsAt: number }>) =>
+		saveAnswerReadings({ login: "claude", windows, agentDirs: [workspace.agentDir], stateDir: workspace.stateDir, env, now });
+
+	// Two panes on one login get their answers together and save them in the wrong order:
+	// the reading from five minutes on is saved first, then the older one from two minutes on.
+	await save(T0, [
+		{ id: "five_hour", percentUsed: 10, resetsAt: fiveReset },
+		{ id: "weekly", percentUsed: 20, resetsAt: weeklyReset },
+	]);
+	await save(T0 + 300_000, [{ id: "five_hour", percentUsed: 50, resetsAt: fiveReset }]);
+	await save(T0 + 120_000, [
+		{ id: "five_hour", percentUsed: 99, resetsAt: fiveReset },
+		{ id: "weekly", percentUsed: 22, resetsAt: weeklyReset },
+	]);
+
+	// Asked at the newer reading's time, no check runs: the older reading changed neither
+	// window's saved number or time, and did not move the login's last-checked time back.
+	const run = await runUsage(workspace, port, T0 + 300_000, ["--json", "claude"]);
+
+	assert.equal(run.status, 0, run.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 0);
+
+	const login = documentOf(run.stdout).logins[0];
+	const fiveHour = login.windows.find((window) => window.id === "five_hour");
+	const weekly = login.windows.find((window) => window.id === "weekly");
+
+	assert.equal(fiveHour?.percentUsed, 50);
+	assert.equal(fiveHour?.checkedAt, new Date(T0 + 300_000).toISOString());
+	// The older reading's weekly window was fresher than the saved weekly reading, so it lands.
+	assert.equal(weekly?.percentUsed, 22);
+	assert.equal(weekly?.checkedAt, new Date(T0 + 120_000).toISOString());
+
+	const lines = historyLinesOf(workspace);
+
+	assert.deepEqual(
+		lines.filter((line) => line.windowId === "five_hour").map((line) => line.percentUsed),
+		[10, 50],
+	);
+	assert.deepEqual(
+		lines.filter((line) => line.windowId === "weekly").map((line) => line.percentUsed),
+		[20, 22],
+	);
+});
+
+test("a check older than a saved answer changes neither the saved number nor the history (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+	const { port, seen } = await startStandIn(bothGood);
+	const env = { ...process.env, HOME: workspace.home };
+
+	// One good check seeds the login: five-hour at 61%, stamped at T0.
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+
+	// A newer answer lands two minutes on, at 77%, saved at its own time.
+	await saveAnswerReadings({
+		login: "claude",
+		windows: [{ id: "five_hour", percentUsed: 77, resetsAt: Date.parse("2026-10-23T19:39:59.627Z") }],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env,
+		now: T0 + 120_000,
+	});
+
+	// A check asked for now at one minute on: its reply is stamped when it lands, before
+	// the answer's time (its save may also wait on the saved file's lock while an answer
+	// saves first), so for the five-hour window it is the older reading and must leave
+	// the newer answer standing, with no history line for its 61%.
+	const run = await runUsage(workspace, port, T0 + 60_000, ["--json", "--refresh", "claude"]);
+
+	assert.equal(run.status, 0, run.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 2);
+
+	const fiveHour = documentOf(run.stdout).logins[0].windows.find((window) => window.id === "five_hour");
+
+	assert.equal(fiveHour?.percentUsed, 77);
+	assert.equal(fiveHour?.checkedAt, new Date(T0 + 120_000).toISOString());
+	assert.deepEqual(
+		historyLinesOf(workspace)
+			.filter((line) => line.windowId === "five_hour")
+			.map((line) => [line.percentUsed, line.source]),
+		[
+			[61, "check"],
+			[77, "answer"],
+		],
+	);
+});
+
+test("a caller waiting on another process's check does not stop waiting when an answer lands meanwhile (pi-chains-okq.24.13)", async () => {
+	const workspace = makeWorkspace();
+	// The captured check reply with the weekly limit for one model added, answering at
+	// once for the seeding check and slowly (one second, inside the test fetch limit)
+	// for the check under test, so
+	// the second caller is waiting on the first process's lock when the answer lands.
+	const opusBody = structuredClone(claudeBody);
+	opusBody["seven_day_opus"] = { utilization: 88, resets_at: "2026-10-27T05:59:59.627930+00:00" };
+	let claudeRequests = 0;
+
+	const { port, seen } = await startStandIn(async (request, response) => {
+		if (request.url === "/claude") {
+			claudeRequests += 1;
+
+			if (claudeRequests > 1) {
+				await new Promise((resolve) => {
+					setTimeout(resolve, 1000);
+				});
+			}
+
+			sendJson(response, 200, opusBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+
+	// Six minutes on, the login is due: the first caller checks, slowly, under its lock.
+	const first = spawnUsage(workspace, port, T0 + 360_000, ["--json", "claude"]);
+
+	await waitFor(() => requestsAt(seen, "/claude") >= 2, "the first caller's check to reach the stand-in service");
+
+	// The second caller asks for the same login and waits on the first caller's check.
+	const second = spawnUsage(workspace, port, T0 + 360_000, ["--json", "claude"]);
+
+	await new Promise((resolve) => {
+		setTimeout(resolve, 500);
+	});
+
+	// An answer lands meanwhile, at five and a half minutes: it saves the five-hour
+	// number at its own time, but it is no check, and the waiter must not take it for
+	// the check landing and print the old opus week.
+	await saveAnswerReadings({
+		login: "claude",
+		windows: [{ id: "five_hour", percentUsed: 77, resetsAt: Date.parse("2026-10-23T19:39:59.627Z") }],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env: { ...process.env, HOME: workspace.home },
+		now: T0 + 330_000,
+	});
+
+	const firstRun = await first;
+	const secondRun = await second;
+
+	assert.equal(firstRun.status, 0, firstRun.stderr);
+	assert.equal(secondRun.status, 0, secondRun.stderr);
+	assert.equal(requestsAt(seen, "/claude"), 2);
+
+	const secondLogin = documentOf(secondRun.stdout).logins[0];
+	const fiveHour = secondLogin.windows.find((window) => window.id === "five_hour");
+	const opus = secondLogin.windows.find((window) => window.id === "seven_day_opus");
+
+	// The waiter stayed for the check: it prints the check's numbers, stamped at its
+	// time, not the seeding check's opus week beside the answer's five-hour number.
+	assert.equal(fiveHour?.percentUsed, 61);
+	assert.ok(opus !== undefined && nearTime(opus.checkedAt, T0 + 360_000), "the waiting caller stopped waiting when the answer landed");
 });
 
 test("twenty processes asking at once for stale numbers cause one check for each login", async () => {
@@ -1155,7 +1494,7 @@ test("a too-many-requests reply naming a zero wait still parks the login for a m
 	assert.equal(requestsAt(seen, "/claude"), 1);
 
 	// Thirty seconds on, asked even to check now: the named zero wait extends the
-	// once-a-minute rule, it never shortens it, so still no request.
+	// timing rules, it never shortens them, so still no request.
 	const early = await runUsage(workspace, port, T0 + 30_000, ["--json", "--refresh"]);
 
 	assert.equal(early.status, 0, early.stderr);
@@ -2298,7 +2637,10 @@ test("Gemini's buckets: the other group is ignored, a disabled bucket is left ou
 		`printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"five_hour","remaining_fraction":1,"disabled":true},{"window":"weekly","remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}'`,
 	);
 
-	const disabled = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"]);
+	// A minute on, not the same pinned time: a reading stamped before the saved windows
+	// is older than them and leaves them standing, however late it is saved, so a later
+	// run in this test pins a later time.
+	const disabled = await runUsage(workspace, port, T0 + 60_000, ["--json", "--refresh", "gemini"]);
 
 	assert.equal(disabled.status, 0, disabled.stderr);
 
@@ -2314,7 +2656,7 @@ test("Gemini's buckets: the other group is ignored, a disabled bucket is left ou
 		`printf '%s' '{"status":"ERROR","error":"usage is unavailable when signed in with a Gemini API key"}'`,
 	);
 
-	const apiKey = await runUsage(workspace, port, T0, ["--json", "--refresh", "gemini"]);
+	const apiKey = await runUsage(workspace, port, T0 + 120_000, ["--json", "--refresh", "gemini"]);
 
 	assert.equal(apiKey.status, 0, apiKey.stderr);
 

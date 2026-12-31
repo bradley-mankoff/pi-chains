@@ -110,7 +110,9 @@ export type GetUsageOptions = {
 
 /**
  * Answer for the asked-for logins (all by default) from the saved numbers, checking each
- * whose numbers are more than a minute old (or every one with refresh). Waits for those
+ * whose numbers are more than a minute old or whose any window is more than five minutes
+ * old and five minutes gone since its last check attempt (or every one with refresh).
+ * Waits for those
  * checks unless wait is false; startChecks false only reads the saved answer. Rejects with
  * the plain reason when a pi login file (auth.json) is not one JSON object, as the command
  * refuses it by name, instead of answering with an empty list of logins.
@@ -145,6 +147,8 @@ export type SaveAnswerReadingsOptions = {
  * waits only briefly for the saved file's lock: a login no discovered login answers to,
  * or a saved file that cannot be written, simply saves nothing. The reading is partial
  * where a check's is whole: it updates the windows it carries at the answer's time,
- * keeps the others at their own times, and cancels no wait a provider named.
+ * keeps the others at their own times, and cancels no wait a provider named. A window
+ * older than the saved one of the same window changes nothing: the newer reading stays,
+ * with no history line for the older one.
  */
 export declare function saveAnswerReadings(options: SaveAnswerReadingsOptions): Promise<void>;

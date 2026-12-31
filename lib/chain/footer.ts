@@ -386,7 +386,7 @@ export const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: Thinki
  * reading applied after the handler returns publishes through the same captured
  * publisher. The readings themselves are recordProviderResponse's in
  * lib/chain/readings.ts, which also owns the reader asks beside an answer, the
- * once-a-minute throttle inside the reader, and the reader's open checks stopped at
+ * timing rules inside the reader, and the reader's open checks stopped at
  * session shutdown; `applyPlannedMark` is early moves' set-or-clear for a five-hour
  * reading, passed through to it.
  */

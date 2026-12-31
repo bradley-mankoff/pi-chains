@@ -13,9 +13,14 @@
  * the saved numbers at once and leaves the check to a detached copy of itself
  * (`--check-only`, an internal spelling the detached copy runs under), because the
  * process printing the saved answer is about to exit and would take an in-process
- * check with it. `--refresh` asks for a check now even when the saved numbers are
- * less than a minute old; a provider that answered "too many requests" is still
- * left alone until the time it named, however it is asked. `--agent-dir` names the
+ * check with it. Without `--refresh` a login is checked when its numbers are more
+ * than a minute old, or when any one of its windows is more than five minutes old
+ * and five minutes have passed since its last check attempt, however recent its last
+ * answer is — Claude's weekly limits for one model come only from a check, so steady
+ * answers alone would leave them old. `--refresh` asks for a
+ * check now even when the saved numbers are less than a minute old; a provider that
+ * answered "too many requests" is still left alone until the time it named, however
+ * it is asked. `--agent-dir` names the
  * pi folder(s) holding logins and models files, repeatable; the default is pi's
  * agent folder (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`), as the
  * extension reads it.

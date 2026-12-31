@@ -27,7 +27,7 @@
  * pi awaits this event before the answer streams, and awaiting a check would delay every
  * answer by a provider round trip, hang the turn outright if the provider stalled, and
  * hold Escape up. So the handler returns at once, the reader checks in this process under
- * its own once-a-minute rule and locks, and the reading is applied and the footer status
+ * its own timing rules and locks, and the reading is applied and the footer status
  * redrawn when the ask settles. Session shutdown stops the reader's open checks
  * (abortOpenUsageChecks, re-exported below), so a finished session is never held open by
  * one, and a reading that arrives after its session was disposed never crashes the process:
@@ -92,7 +92,7 @@ export type LastRoutedHolder = { current: RoutedRequest | undefined };
  * provider gives none it stands one window out for the footer and the planned move, an
  * invented time that must never be saved as the provider's own.
  */
-export type WindowReading = { percent: number; resetsAt: number; givenResetsAt?: number | null };
+export type WindowReading = { percent: number; resetsAt: number; givenResetsAt: number | null };
 
 /**
  * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
@@ -169,12 +169,21 @@ const resetNamedOf = (value: unknown): number | undefined => {
 const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => resetNamedOf(value) ?? now + windowMs;
 
 /**
- * A Claude unified utilization as a percent spent: a fraction, or already a percent past 1.
- * The fraction times 100 is rounded back to the decimal the provider sent: in binary
- * floating point 0.07 * 100 is 7.000000000000001, and saving that beside a check's exact
- * 7 would add a false history line at every such percent (and print the error back).
+ * A Claude unified utilization header as a percent spent: the share used the provider
+ * sends, times 100 at every size — 1.02 is 102 percent used, a login past full, never
+ * 1.02 percent. The fraction times 100 is rounded back to the decimal the provider
+ * sent: in binary floating point 0.07 * 100 is 7.000000000000001, and saving that beside
+ * a check's exact 7 would add a false history line at every such percent (and print the
+ * error back).
+ *
+ * What was found when this stopped guessing past 1: no captured answer header in this
+ * repo is a percent — every header its tests send is a fraction (0.42, 0.95 and the
+ * like). The one percent-form utilization the repo holds is in the OAuth usage reply a
+ * check reads (`tests/fixtures/claude-usage.json`: 61.0), a different source the Claude
+ * provider part reads as a percent itself; it is not an answer header, so it decides
+ * nothing here.
  */
-const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : Number((utilization * 100).toFixed(10)));
+const claudePercentOf = (utilization: number): number => Number((utilization * 100).toFixed(10));
 
 /** One Codex window a header set reports, whichever slot carries it: how much of it is spent, in percent, when it resets where it names a reset time, and its length in minutes where it names one. */
 export type CodexWindow = { percent: number; resetsAt: number | undefined; windowMinutes: number | undefined };
@@ -647,8 +656,8 @@ export const applySavedReaderReadings = async (
  * runs beside the answer that started it (this function returns at once), and when it
  * settles the reading is applied — its planned mark written, its footer status redrawn
  * through publishStatus — in whatever session then holds the account. The reader throttles
- * the check itself (once a minute per login, shared between askers), so answers in a tool
- * loop do not each spend one. A check that never answers settles at its own limit or when
+ * the check itself (its timing rules, shared between askers), so answers in a tool loop
+ * do not each spend one. A check that never answers settles at its own limit or when
  * session shutdown stops the reader's open checks, never holding the answer, the request
  * or Escape up meanwhile.
  */
@@ -821,16 +830,19 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 			// The numbers this answer carried are handed to the usage reader and saved there as a
 			// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
 			// the rate_limits event turned into those headers above: a person asking the reader
-			// for this login within the minute then sees this answer's numbers at this answer's
-			// time and spends no check of their own. The percent saved is the provider's own and
+			// for this login soon after then sees this answer's numbers at this answer's
+			// time and spends no check of their own while every window is fresh — a window
+			// the answer did not carry and that is more than five minutes old still spends
+			// one (the reader's rule, pi-chains-okq.24.13). The percent saved is the
+			// provider's own and
 			// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
 			// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
 			// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
 			// delays nor fails the answer, in a session with a screen or without one, routed or
 			// hand-picked — every answer reaches this branch the same way.
 			const windows = [
-				...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt === undefined ? readings.fiveHour.resetsAt : readings.fiveHour.givenResetsAt }]),
-				...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt === undefined ? readings.weekly.resetsAt : readings.weekly.givenResetsAt }]),
+				...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt }]),
+				...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt }]),
 			];
 
 			void saveAnswerReadings({ login: routed.account, windows, now })

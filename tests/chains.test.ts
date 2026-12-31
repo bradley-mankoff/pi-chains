@@ -11254,6 +11254,41 @@ test("a hand-picked Claude answer at 95 percent writes a planned mark for its ac
 	}
 });
 
+test("a Claude answer whose header says 1.02 is saved and acted on as 102 percent used (pi-chains-okq.24.13)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		// Claude's unified utilization is a fraction at every size: 1.02 is 102% used,
+		// past full, not 1.02% used.
+		headers: { "claude-bridge/opus": claudeFiveHour(1.02, resetSeconds) },
+		recordStatus: true,
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		// A session with a screen, as the footer tests drive one, so the shown text is judged too.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		// Acted on as 102%: past the move threshold, so the answer writes its planned mark at 102.
+		assert.equal(run.plannedMarks["claude-bridge"]?.utilization, 102);
+		// Shown as 102%: the footer status is the answer's percent in red, not 1% in green.
+		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge 5h 102% \u00b7 resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
+		// Saved as 102%: the usage command right after the answer prints it, with no new check.
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 102);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("after a Codex answer whose 300-minute window carries the reading, the footer status shows it in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();
 
