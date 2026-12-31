@@ -10,7 +10,9 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -358,6 +360,8 @@ type Options = {
 	directModel?: string;
 	/** Load the fixture whose physical chain/extra model makes pi throw when a re-read tries to register role "extra" after start-up, as a stale runtime does. */
 	registrationConflicts?: boolean;
+	/** Plant an auth.json holding Claude and Codex logins, so the usage reader finds those logins in this workspace (pi-chains-okq.24.12). */
+	readerLogins?: boolean;
 	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
 	loopReadyFile?: string;
 	/** Carry the clock-forward preload, so a long timer this pi arms (a timed resume twenty minutes out) fires almost at once on a jumped clock instead of being waited out. */
@@ -433,6 +437,198 @@ type UnavailableMark = { triedAt?: string };
 
 /** The routing lines the Mac's log holds, oldest first, as the sessions wrote them. */
 const readRoutingLog = (workspace: Workspace): Array<RoutingLine> => readJsonLines<RoutingLine>(routingPath(workspace));
+
+/** The usage reader's state folder in this workspace: the folder its saved numbers and history live in, under the state home the pi session was launched with. */
+const readerStateDirOf = (workspace: Workspace): string =>
+	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains");
+
+/** One line of the usage reader's history file, as far as these tests read it. */
+type HistoryLine = {
+	checkedAt: string;
+	loginId: string;
+	windowId: string;
+	percentUsed: number | null;
+	source: string;
+	previousPercentLastSeenAt: string | null;
+};
+
+/** The usage history lines this workspace's reader saved, oldest first. */
+const readUsageHistory = (workspace: Workspace): Array<HistoryLine> =>
+	readJsonLines<HistoryLine>(join(readerStateDirOf(workspace), "usage-history.jsonl"));
+
+/** One window in a printed usage document, as far as these tests read it. */
+type ReaderWindow = { id: string; percentUsed: number; resetsAt: string | null; checkedAt: string };
+
+/** A printed pi-chains-usage/1 document, as far as these tests read it. */
+type ReaderDocument = {
+	logins: Array<{
+		id: string;
+		windows: Array<ReaderWindow>;
+		check: { state: string; checkedAt?: string; reason?: string };
+	}>;
+};
+
+/**
+ * The stand-in usage service the reader tests ask: it stands in for Anthropic's and
+ * ChatGPT's usage addresses at the edge, answers each with one known reply (10% of the
+ * five-hour window, 20% of the weekly one, 88% of Claude's opus week), and records every
+ * path it was asked, so a test can count the checks the reader made. Its clock is the
+ * real one: a reply's reset times are counted from when it answers. A test may ask for a
+ * different Claude five-hour percent, or for the first Claude check to be refused with
+ * "too many requests" naming a thirty-minute wait.
+ */
+const startReaderStandIn = async (options?: {
+	claudeFiveHourPercent?: number;
+	claudeRefuseFirstCheck?: boolean;
+}): Promise<{ port: number; paths: Array<string>; close: () => Promise<void> }> => {
+	const paths: Array<string> = [];
+	let claudeChecks = 0;
+
+	const server: Server = createServer((request, response) => {
+		paths.push(request.url ?? "");
+		const now = Date.now();
+
+		const send = (body: unknown): void => {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(JSON.stringify(body));
+		};
+
+		if (request.url === "/claude") {
+			claudeChecks += 1;
+
+			if (options?.claudeRefuseFirstCheck === true && claudeChecks === 1) {
+				response.writeHead(429, { "content-type": "application/json", "retry-after": "1800" });
+				response.end("{}");
+
+				return;
+			}
+
+			send({
+				five_hour: { utilization: options?.claudeFiveHourPercent ?? 10, resets_at: new Date(now + 2 * HOUR_MS).toISOString() },
+				seven_day: { utilization: 20, resets_at: new Date(now + 3 * 24 * HOUR_MS).toISOString() },
+				seven_day_opus: { utilization: 88, resets_at: new Date(now + 3 * 24 * HOUR_MS).toISOString() },
+				seven_day_sonnet: null,
+			});
+		} else if (request.url === "/codex") {
+			send({
+				plan_type: "plus",
+				rate_limit: {
+					primary_window: { used_percent: 10, limit_window_seconds: 18_000, reset_at: Math.floor((now + 2 * HOUR_MS) / 1000) },
+					secondary_window: { used_percent: 20, limit_window_seconds: 604_800, reset_at: Math.floor((now + 3 * 24 * HOUR_MS) / 1000) },
+				},
+			});
+		} else {
+			response.writeHead(404, { "content-type": "application/json" });
+			response.end("{}");
+		}
+	});
+
+	await new Promise<void>((resolve) => {server.listen(0, "127.0.0.1", resolve);});
+	const address = server.address();
+	assert.ok(address !== null && typeof address === "object");
+
+	return {
+		port: address.port,
+		paths,
+		close: async () => {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => {server.close(() => resolve());});
+		},
+	};
+};
+
+/**
+ * Run the usage command for one login in this workspace, against the stand-in service:
+ * the same command a person runs after an answer. The Keychain stand-in fails, so a
+ * Claude check reads pi's own planted token alone, and no vendor program of this Mac
+ * (agy, muse) and no real OpenRouter key leaks in.
+ */
+const runUsageCommand = async (workspace: Workspace, port: number, login: string, pinnedNow?: number): Promise<ReaderDocument> => {
+	const securityProgram = join(workspace.dir, "security-stand-in");
+	writeFileSync(securityProgram, "#!/bin/sh\nexit 1\n");
+	chmodSync(securityProgram, 0o755);
+
+	const env: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME: workspace.home,
+		PI_CODING_AGENT_DIR: workspace.agentDir,
+		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
+		PI_CHAINS_CODEX_USAGE_URL: `http://127.0.0.1:${port}/codex`,
+		PI_CHAINS_SECURITY_PROGRAM: securityProgram,
+		PI_CHAINS_AGY_PROGRAM: join(workspace.dir, "no-agy-program"),
+		PI_CHAINS_MUSE_PROGRAM: join(workspace.dir, "no-muse-program"),
+	};
+
+	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
+	else {delete env.XDG_STATE_HOME;}
+
+	delete env.OPENROUTER_API_KEY;
+
+	if (pinnedNow === undefined) {delete env.PI_CHAINS_USAGE_TEST_NOW_MS;}
+	else {env.PI_CHAINS_USAGE_TEST_NOW_MS = String(pinnedNow);}
+
+	delete env.PI_CHAINS_USAGE_TEST_TIMEOUT_MS;
+
+	// Spawned without blocking: the stand-in service lives in this process and must answer while the command runs.
+	const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+		const child = spawn(process.execPath, [join(root, "bin", "pi-chains-usage.mjs"), "--json", login], { env });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (chunk: Buffer) => {stdout += chunk.toString();});
+		child.stderr.on("data", (chunk: Buffer) => {stderr += chunk.toString();});
+		const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+		child.on("error", (error) => {clearTimeout(timer); reject(error);});
+		child.on("close", (status) => {clearTimeout(timer); resolve({ status, stdout, stderr });});
+	});
+
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+
+	const document: unknown = JSON.parse(result.stdout);
+	assert.ok(isReaderDocument(document), `expected a usage document, got: ${result.stdout}`);
+
+	return document;
+};
+
+/** Whether a value is one window of a usage document, with every field these tests read. */
+const isReaderWindow = (value: unknown): value is ReaderWindow =>
+	isJsonObject(value) &&
+	"id" in value &&
+	typeof value.id === "string" &&
+	"percentUsed" in value &&
+	typeof value.percentUsed === "number" &&
+	"resetsAt" in value &&
+	(value.resetsAt === null || typeof value.resetsAt === "string") &&
+	"checkedAt" in value &&
+	typeof value.checkedAt === "string";
+
+/** Whether a value is a usage document with every field these tests read. */
+const isReaderDocument = (value: unknown): value is ReaderDocument =>
+	isJsonObject(value) &&
+	"logins" in value &&
+	Array.isArray(value.logins) &&
+	value.logins.every(
+		(login) =>
+			isJsonObject(login) &&
+			"id" in login &&
+			typeof login.id === "string" &&
+			"windows" in login &&
+			Array.isArray(login.windows) &&
+			login.windows.every(isReaderWindow) &&
+			"check" in login &&
+			isJsonObject(login.check) &&
+			"state" in login.check &&
+			typeof login.check.state === "string",
+	);
+
+/** The one window of one login a usage document prints under the id named. */
+const readerWindowOf = (document: ReaderDocument, loginId: string, windowId: string): ReaderWindow => {
+	const login = document.logins.find((entry) => entry.id === loginId);
+	assert.ok(login, `the usage document holds no login ${loginId}`);
+	const window = login.windows.find((entry) => entry.id === windowId);
+	assert.ok(window, `login ${loginId} holds no ${windowId} window`);
+
+	return window;
+};
 
 /** One line of the cached-compaction add-on's trace: the event, the path it took, and the model it sent to. */
 type CachedTrace = { event: string; outcome?: string; model?: string };
@@ -643,6 +839,28 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	}
 
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
+
+	if (options.readerLogins) {
+		// Planted credentials no real service is ever asked with: the fixture provider answers
+		// every model, and the usage reader's own stand-in service (started by the test) is the
+		// only address these tokens reach. Each entry carries its token twice over: as the
+		// api_key pi reads it by (the fixture provider registers an API key, so an OAuth entry
+		// pi cannot refresh would read as no credentials at all) and as the access token a
+		// usage check reads, with an expiry a week out.
+		const tokenExpires = Date.now() + 7 * 24 * 3_600_000;
+		writeFileSync(
+			join(agentDir, "auth.json"),
+			JSON.stringify({
+				anthropic: { type: "api_key", key: "test-claude-pi-token", access: "test-claude-pi-token", expires: tokenExpires },
+				"claude-bridge": { type: "api_key", key: "test-claude-bridge-key", access: "test-claude-bridge-key", expires: tokenExpires },
+				"codex-a": { type: "api_key", key: "test-codex-a-token", access: "test-codex-a-token", expires: tokenExpires, accountId: "test-codex-a-account" },
+				"codex-b": { type: "api_key", key: "test-codex-b-token", access: "test-codex-b-token", expires: tokenExpires, accountId: "test-codex-b-account" },
+				"codex-c": { type: "api_key", key: "test-codex-c-token", access: "test-codex-c-token", expires: tokenExpires, accountId: "test-codex-c-account" },
+				"codex-d": { type: "api_key", key: "test-codex-d-token", access: "test-codex-d-token", expires: tokenExpires, accountId: "test-codex-d-account" },
+				"codex-e": { type: "api_key", key: "test-codex-e-token", access: "test-codex-e-token", expires: tokenExpires, accountId: "test-codex-e-account" },
+			}),
+		);
+	}
 
 	return workspace;
 };
@@ -9979,6 +10197,401 @@ const resetsHHMM = (resetMs: number): string => {
 
 /** The reset label a status shows for a reset more than a day away: its weekday and its time in local time. The weekday is derived independently of the extension's own weekday list, with Intl.DateTimeFormat weekday short in en-US in the local time zone (Intl's default) the status uses. */
 const resetsWeekdayHHMM = (resetMs: number): string => `${new Intl.DateTimeFormat("en-US", { weekday: "short" }).format(new Date(resetMs))} ${resetsHHMM(resetMs)}`;
+
+test("after a Claude answer carrying usage headers, the usage command prints that answer's number and time, asks for no check within the minute, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, resetSeconds).headers, ...claudeWeekly(0.24, weeklyResetSeconds).headers },
+			},
+		},
+	});
+
+	try {
+		// Seed the saved numbers with one check at 10%: the answer's 42% is then a change.
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const beforeAnswer = Date.now();
+		// A session with a screen, as the footer tests drive one.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { tuiSettleMs: 300 });
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		const fiveHour = readerWindowOf(document, "claude", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(resetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "claude", "weekly").percentUsed, 24);
+		// Within the minute of the answer, asking again spends no check on Claude.
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "claude" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[0].percentUsed, 10);
+		assert.equal(lines[0].source, "check");
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a hand-picked Codex answer whose numbers come in headers, the usage command prints that answer's number and time with no new check, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"codex-a/terra": {
+				headers: {
+					...codexWindow("primary", 24, 10_080, weeklyResetSeconds).headers,
+					...codexWindow("secondary", 42, 300, fiveHourResetSeconds).headers,
+				},
+			},
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
+		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const beforeAnswer = Date.now();
+		// Picked by hand in print mode: no Chain routed it and no screen shows a footer.
+		const run = runPiIn(workspace, ["-p", "--model", "codex-a/terra", "say hello"]);
+		const afterAnswer = Date.now();
+		assert.deepEqual(run.requests.map((request) => [request.provider, request.model]), [["codex-a", "terra"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "codex-a");
+		const fiveHour = readerWindowOf(document, "codex:codex-a", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(fiveHourResetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "codex:codex-a", "weekly").percentUsed, 24);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "codex:codex-a" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after a Codex answer whose numbers come only in the WebSocket event, the usage command prints that answer's number and time with no new check, and the changed number adds an answer history line (pi-chains-okq.24.12)", async () => {
+	const fiveHourResetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		readerLogins: true,
+		stateHome: "state",
+		// No HTTP response at all, as on pi's normal (WebSocket) connection for Codex: the
+		// rate_limits event beside the answer is the only source of its numbers.
+		silentLogins: ["codex-a"],
+		streamEvents: {
+			"codex-a/terra": codexRateLimitsEvent(
+				{ used_percent: 42, window_minutes: 300, reset_at: fiveHourResetSeconds },
+				{ used_percent: 24, window_minutes: 10_080, reset_at: weeklyResetSeconds },
+			),
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
+		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const beforeAnswer = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["codex-a", "terra", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "codex-a");
+		const fiveHour = readerWindowOf(document, "codex:codex-a", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		assert.equal(fiveHour.resetsAt, new Date(fiveHourResetSeconds * 1000).toISOString());
+		const checkedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(checkedAt >= beforeAnswer && checkedAt <= afterAnswer, `the saved number's time ${fiveHour.checkedAt} is not the answer's time`);
+		assert.equal(readerWindowOf(document, "codex:codex-a", "weekly").percentUsed, 24);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "codex:codex-a" && line.windowId === "five_hour");
+		assert.equal(lines.length, 2);
+		assert.equal(lines[1].percentUsed, 42);
+		assert.equal(lines[1].source, "answer");
+		assert.equal(lines[1].previousPercentLastSeenAt, lines[0].checkedAt);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a saved file that cannot be written neither delays nor fails the answer (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+	});
+
+	const stateDir = readerStateDirOf(workspace);
+
+	try {
+		// Seed one good check, so the folder holds the saved numbers and the history.
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		// First prove this workspace saves an answer's numbers while the folder is writable,
+		// and time that run, so the read-only run below is judged against it.
+		const firstStartedAt = Date.now();
+		const firstRun = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const firstElapsedMs = Date.now() - firstStartedAt;
+		assertReached(firstRun, [["claude-bridge", "opus", "high"]]);
+		const saved = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(saved, "claude", "five_hour").percentUsed, 42);
+		// Now make the folder read-only and answer again at a changed 43%.
+		writeFileSync(join(workspace.dir, "headers.json"), JSON.stringify({ "claude-bridge/opus": claudeFiveHour(0.43, resetSeconds) }));
+		chmodSync(stateDir, 0o555);
+		const startedAt = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const elapsedMs = Date.now() - startedAt;
+		chmodSync(stateDir, 0o755);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		assert.ok(elapsedMs < firstElapsedMs + 3000, `the answer took ${elapsedMs}ms with a read-only state folder, against ${firstElapsedMs}ms writable`);
+		// Nothing was saved or lost by the failed save: the first answer's numbers stand, and it added no history line.
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 42);
+		assert.deepEqual(readUsageHistory(workspace).filter((line) => line.windowId === "five_hour").map((line) => line.source), ["check", "answer"]);
+	} finally {
+		try {chmodSync(stateDir, 0o755);} catch {
+			// The folder may never have been made read-only if seeding failed first; removing the workspace below needs no help from here.
+		}
+
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer served through a Chain names the serving login as its provider in the session file, also after a move to another login (pi-chains-okq.24.12)", () => {
+	const resetSeconds = plannedResetSeconds();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "codex-a/terra", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "max" },
+			],
+		}),
+		headers: {
+			"codex-a/terra": codexWindow("primary", 95, 300, resetSeconds),
+			"codex-b/sol": codexWindow("primary", 42, 300, resetSeconds),
+		},
+	});
+
+	try {
+		// The first answer's 95% sends the next message to the other login: a move mid-session.
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say goodbye"]);
+		assertReached(run, [
+			["codex-a", "terra", "high"],
+			["codex-b", "sol", "max"],
+		]);
+		const answered = run.session.filter((entry) => entry.type === "message" && entry.message?.role === "assistant");
+		assert.deepEqual(
+			answered.map((entry) => [entry.message?.provider, entry.message?.model]),
+			[
+				["codex-a", "terra"],
+				["codex-b", "sol"],
+			],
+		);
+		assert.ok(answered.every((entry) => entry.message?.provider !== "chain"), "an answer through the Chain names the Chain as its provider");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer updates the windows it carries and keeps the others with their own times (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		// The answer carries only its five-hour window: no weekly header at all.
+		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 10);
+		assert.equal(readerWindowOf(seeded, "claude", "weekly").percentUsed, 20);
+		assert.equal(readerWindowOf(seeded, "claude", "seven_day_opus").percentUsed, 88);
+		const seededWeeklyCheckedAt = readerWindowOf(seeded, "claude", "weekly").checkedAt;
+		const seededOpusCheckedAt = readerWindowOf(seeded, "claude", "seven_day_opus").checkedAt;
+		const beforeAnswer = Date.now();
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		const fiveHour = readerWindowOf(document, "claude", "five_hour");
+		assert.equal(fiveHour.percentUsed, 42);
+		const fiveCheckedAt = Date.parse(fiveHour.checkedAt);
+		assert.ok(fiveCheckedAt >= beforeAnswer && fiveCheckedAt <= afterAnswer, `the carried window's time ${fiveHour.checkedAt} is not the answer's time`);
+		const weekly = readerWindowOf(document, "claude", "weekly");
+		assert.equal(weekly.percentUsed, 20);
+		assert.equal(weekly.checkedAt, seededWeeklyCheckedAt);
+		const opus = readerWindowOf(document, "claude", "seven_day_opus");
+		assert.equal(opus.percentUsed, 88);
+		assert.equal(opus.checkedAt, seededOpusCheckedAt);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const history = readUsageHistory(workspace).filter((line) => line.loginId === "claude");
+		assert.deepEqual(history.filter((line) => line.windowId === "five_hour").map((line) => line.source), ["check", "answer"]);
+		assert.deepEqual(history.filter((line) => line.windowId === "weekly").map((line) => line.source), ["check"]);
+		assert.deepEqual(history.filter((line) => line.windowId === "seven_day_opus").map((line) => line.source), ["check"]);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Claude answer at 7 percent after a check at 7 percent saves exactly 7 and adds no history line (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const standIn = await startReaderStandIn({ claudeFiveHourPercent: 7 });
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: { "claude-bridge/opus": claudeFiveHour(0.07, resetSeconds) },
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(seeded, "claude", "five_hour").percentUsed, 7);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		const document = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 7);
+		assert.equal(readerWindowOf(document, "claude", "weekly").percentUsed, 20);
+		const lines = readUsageHistory(workspace).filter((line) => line.loginId === "claude" && line.windowId === "five_hour");
+		assert.deepEqual(lines.map((line) => [line.percentUsed, line.source]), [[7, "check"]]);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an answer does not cancel the wait a provider named after too many requests (pi-chains-okq.24.12)", async () => {
+	const resetSeconds = plannedResetSeconds();
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+	const standIn = await startReaderStandIn({ claudeRefuseFirstCheck: true });
+
+	const workspace = makeWorkspace({
+		chainsFile: claudeChain,
+		readerLogins: true,
+		stateHome: "state",
+		headers: {
+			"claude-bridge/opus": {
+				headers: { ...claudeFiveHour(0.42, resetSeconds).headers, ...claudeWeekly(0.24, weeklyResetSeconds).headers },
+			},
+		},
+	});
+
+	try {
+		const seeded = await runUsageCommand(workspace, standIn.port, "claude");
+		assert.equal(seeded.logins[0].check.state, "failed");
+		assert.equal(seeded.logins[0].windows.length, 0);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+		const afterAnswer = Date.now();
+		assertReached(run, [["claude-bridge", "opus", "high"]]);
+		// Two minutes after the answer the saved numbers are stale by the one-minute rule,
+		// but the provider's thirty-minute wait still runs, so asking sends no new check.
+		const document = await runUsageCommand(workspace, standIn.port, "claude", afterAnswer + 120_000);
+		assert.equal(readerWindowOf(document, "claude", "five_hour").percentUsed, 42);
+		assert.equal(standIn.paths.filter((path) => path === "/claude").length, 1);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("answers saved at the same moment for different logins are all saved (pi-chains-okq.24.12)", async () => {
+	const standIn = await startReaderStandIn();
+
+	const workspace = makeWorkspace({ readerLogins: true, stateHome: "state" });
+	const script = join(workspace.dir, "save-answer.mjs");
+	writeFileSync(
+		script,
+		`import { saveAnswerReadings } from ${JSON.stringify(join(root, "lib", "usage", "reader.mjs"))};\nawait saveAnswerReadings({ login: process.argv[2], windows: [{ id: "five_hour", percentUsed: Number(process.argv[3]), resetsAt: Number(process.argv[4]) }] });\n`,
+	);
+
+	const logins: Array<[string, number]> = [
+		["codex-a", 41],
+		["codex-b", 42],
+		["codex-c", 43],
+		["codex-d", 44],
+		["codex-e", 45],
+	];
+
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	try {
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			HOME: workspace.home,
+			PI_CODING_AGENT_DIR: workspace.agentDir,
+			XDG_STATE_HOME: workspace.stateHome ?? "",
+		};
+
+		const results = await Promise.all(
+			logins.map(
+				([login, percent]) =>
+					new Promise<number | null>((resolve, reject) => {
+						const child = spawn(process.execPath, [script, login, String(percent), String(resetsAt)], { env });
+						child.on("error", reject);
+						child.on("close", (status) => resolve(status));
+					}),
+			),
+		);
+
+		assert.deepEqual(results, [0, 0, 0, 0, 0]);
+
+		const document = await runUsageCommand(workspace, standIn.port, "codex");
+
+		for (const [login, percent] of logins) {
+			assert.equal(readerWindowOf(document, `codex:${login}`, "five_hour").percentUsed, percent);
+		}
+
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 0);
+		const answerLines = readUsageHistory(workspace).filter((line) => line.source === "answer");
+		assert.deepEqual(answerLines.map((line) => line.loginId).sort(), logins.map(([login]) => `codex:${login}`).sort());
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
 
 test("after a claude-bridge answer carrying 5-hour headers, the footer status shows its account, percent and reset time in green at 42 percent", async () => {
 	const resetSeconds = plannedResetSeconds();

@@ -54,6 +54,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ANTHROPIC_API, CLAUDE_APIS, CLAUDE_BRIDGE_API, CODEX_API, MUSE_CODE_API, OPENCODE_GO_BASE_URL_PREFIX, defaultMoveAtPercent } from "../chains-rules.mjs";
 import { isObject, readJsonObject } from "../files.mjs";
+import { saveAnswerReadings } from "../usage/reader.mjs";
 import type { JsonObject } from "../files.mjs";
 import type { CapturedContext } from "./shared-file.js";
 import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
@@ -77,9 +78,13 @@ export type LastRoutedHolder = { current: RoutedRequest | undefined };
 /**
  * One usage window's reading: how much of the window is spent, in percent, and when it resets.
  * `color` is the ANSI color the footer draws it in when the reading names one, as usage-bar's
- * file does; undefined draws the band the percent falls in.
+ * file does; undefined draws the band the percent falls in. `givenResetsAt` is the reset time
+ * the provider actually gave (null where it gave none), for saving the reading beside a
+ * check's: `resetsAt` alone cannot say so, because where the provider gives none it stands
+ * one window out for the footer and the planned move, an invented time that must never be
+ * saved as the provider's own.
  */
-export type WindowReading = { percent: number; resetsAt: number; color?: string };
+export type WindowReading = { percent: number; resetsAt: number; color?: string; givenResetsAt?: number | null };
 
 /**
  * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
@@ -224,8 +229,13 @@ const resetNamedOf = (value: unknown): number | undefined => {
  */
 const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => resetNamedOf(value) ?? now + windowMs;
 
-/** A Claude unified utilization as a percent spent: a fraction, or already a percent past 1. */
-const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : utilization * 100);
+/**
+ * A Claude unified utilization as a percent spent: a fraction, or already a percent past 1.
+ * The fraction times 100 is rounded back to the decimal the provider sent: in binary
+ * floating point 0.07 * 100 is 7.000000000000001, and saving that beside a check's exact
+ * 7 would add a false history line at every such percent (and print the error back).
+ */
+const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : Number((utilization * 100).toFixed(10)));
 
 /** One Codex window a header set reports, whichever slot carries it: how much of it is spent, in percent, when it resets where it names a reset time, and its length in minutes where it names one. */
 export type CodexWindow = { percent: number; resetsAt: number | undefined; windowMinutes: number | undefined };
@@ -355,8 +365,8 @@ const readingsFromAnswerHeaders = (
 		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
 
 		return {
-			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), threshold },
-			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS) },
+			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-5h-reset"]) ?? null, threshold },
+			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-7d-reset"]) ?? null },
 		};
 	}
 
@@ -368,9 +378,9 @@ const readingsFromAnswerHeaders = (
 		// window out, as it always has. A refusal's windows take no such default (see
 		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
 		for (const window of codexWindowsOf(rawHeaders)) {
-			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
+			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, givenResetsAt: window.resetsAt ?? null, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
 
-			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS };}
+			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS, givenResetsAt: window.resetsAt ?? null };}
 		}
 
 		return { fiveHour, weekly };
@@ -758,6 +768,27 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 	}
 
 	const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, headers, now);
+
+	// The numbers this answer carried are handed to the usage reader and saved there as a
+	// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
+	// the rate_limits event turned into those headers above: a person asking the reader
+	// for this login within the minute then sees this answer's numbers at this answer's
+	// time and spends no check of their own. The percent saved is the provider's own and
+	// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
+	// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
+	// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
+	// delays nor fails the answer, in a session with a
+	// screen or without one, routed or hand-picked — every answer reaches this branch the
+	// same way. It changes nothing the early move or the footer reads: those keep taking
+	// usage-bar's file while it is current and these readings otherwise, below.
+	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {
+		const windows = [
+			...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt === undefined ? readings.fiveHour.resetsAt : readings.fiveHour.givenResetsAt }]),
+			...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt === undefined ? readings.weekly.resetsAt : readings.weekly.givenResetsAt }]),
+		];
+
+		void saveAnswerReadings({ login: routed.account, windows, now });
+	}
 
 	if (coveredByUsageBar) {
 		// The file's five-hour reading drives the planned move and the footer; this answer's

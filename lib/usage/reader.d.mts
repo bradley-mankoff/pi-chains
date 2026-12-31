@@ -109,3 +109,23 @@ export declare function getUsage(options?: GetUsageOptions): Promise<UsageDocume
 
 /** Every login the reader can find, without checking anything: for refusing a name none of them answers to. */
 export declare function findKnownLogins(options?: { agentDirs?: Array<string>; env?: Record<string, string | undefined>; now?: number }): Promise<Array<{ id: string; provider: string; piLogins: Array<string> }>>;
+
+/** What saveAnswerReadings is given: one login (its reader id, or any pi login name sharing its usage), the windows an answer carried for it, and where pi's folders and the saved state live. */
+export type SaveAnswerReadingsOptions = {
+	login: string;
+	windows: Array<WindowReading>;
+	agentDirs?: Array<string>;
+	stateDir?: string;
+	env?: Record<string, string | undefined>;
+	now?: number;
+};
+
+/**
+ * Save the usage numbers one provider answer carried for one login, as a check's numbers
+ * are saved, with their history lines marked as coming from an answer. Never throws and
+ * waits only briefly for the saved file's lock: a login no discovered login answers to,
+ * or a saved file that cannot be written, simply saves nothing. The reading is partial
+ * where a check's is whole: it updates the windows it carries at the answer's time,
+ * keeps the others at their own times, and cancels no wait a provider named.
+ */
+export declare function saveAnswerReadings(options: SaveAnswerReadingsOptions): Promise<void>;
