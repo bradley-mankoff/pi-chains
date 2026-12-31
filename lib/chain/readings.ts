@@ -42,8 +42,10 @@
  *
  * Before choosing where a request goes, this part also reads the reader's saved answer
  * (applySavedReaderReadings, called at session start, on a model switch, at a new message,
- * at a settle and in the router): that ask never waits for a check — it applies the numbers
- * the reader has already saved, from an earlier check or an earlier answer in any session,
+ * at a settle, in the router and once a minute from a pane with a screen, idle or busy, so
+ * its footer never shows a number more than about a minute old): that ask never waits for a
+ * check — it applies the numbers the reader has already saved, from an earlier check or an
+ * earlier answer in any session,
  * and beside the work it starts a due check for a login whose part declares `checkOnAsk`
  * (its answers may never reach this part: Muse Code and Gemini today) and for a login held
  * back by a planned mark — already standing, or set by the saved number this very ask applies — so a
@@ -94,13 +96,16 @@ export type RoutedRequest = RoutedAnswer & { serviceTier: ServiceTier | undefine
 export type LastRoutedHolder = { current: RoutedRequest | undefined };
 
 /**
- * One usage window's reading: how much of the window is spent, in percent, and when it resets.
+ * One usage window's reading: how much of the window is spent, in percent, when it resets and
+ * when that number was obtained (`checkedAt`: an answer's time where it came with an answer, a
+ * check's time where the reader checked it, kept with the number when a later check fails).
  * `givenResetsAt` is the reset time the provider actually gave (null where it gave none), for
  * saving the reading beside a check's: `resetsAt` alone cannot say so, because where the
  * provider gives none it stands one window out for the footer and the planned move, an
- * invented time that must never be saved as the provider's own.
+ * invented time that must never be saved as the provider's own. The footer shows a reading's
+ * age past three minutes from `checkedAt` (lib/chain/footer.ts), so every reading carries it.
  */
-export type WindowReading = { percent: number; resetsAt: number; givenResetsAt: number | null };
+export type WindowReading = { percent: number; resetsAt: number; givenResetsAt: number | null; checkedAt: number };
 
 /**
  * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
@@ -321,8 +326,8 @@ const readingsFromAnswerHeaders = (
 		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
 
 		return {
-			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-5h-reset"]) ?? null, threshold },
-			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-7d-reset"]) ?? null },
+			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-5h-reset"]) ?? null, checkedAt: now, threshold },
+			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-7d-reset"]) ?? null, checkedAt: now },
 		};
 	}
 
@@ -334,9 +339,9 @@ const readingsFromAnswerHeaders = (
 		// window out, as it always has. A refusal's windows take no such default (see
 		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
 		for (const window of codexWindowsOf(rawHeaders)) {
-			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, givenResetsAt: window.resetsAt ?? null, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
+			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, givenResetsAt: window.resetsAt ?? null, checkedAt: now, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
 
-			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS, givenResetsAt: window.resetsAt ?? null };}
+			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS, givenResetsAt: window.resetsAt ?? null, checkedAt: now };}
 		}
 
 		return { fiveHour, weekly };
@@ -467,19 +472,22 @@ const readerLoginOf = (document: UsageDocument, query: ReaderLoginQuery): Docume
 };
 
 /**
- * One reader window as a reading here: its percent used, the reset time the provider gave
- * (null where it gave none) and the reset this extension shows, one window out from when
- * the number was checked where the provider gave none, as an answer's reading without a
- * reset has always stood.
+ * One reader window as a reading here: its percent used, the time that number was checked,
+ * the reset time the provider gave (null where it gave none) and the reset this extension
+ * shows, one window out from when the number was checked where the provider gave none, as an
+ * answer's reading without a reset has always stood. A window whose checked time does not
+ * read stands checked now, as its invented reset already did.
  */
 const readerWindowReadingOf = (window: DocumentLogin["windows"][number], windowMs: number): WindowReading => {
 	const givenResetsAt = window.resetsAt === null ? null : Date.parse(window.resetsAt);
 	const checkedAt = Date.parse(window.checkedAt);
+	const obtainedAt = Number.isFinite(checkedAt) ? checkedAt : Date.now();
 
 	return {
 		percent: window.percentUsed,
-		resetsAt: givenResetsAt ?? (Number.isFinite(checkedAt) ? checkedAt + windowMs : Date.now() + windowMs),
+		resetsAt: givenResetsAt ?? obtainedAt + windowMs,
 		givenResetsAt,
+		checkedAt: obtainedAt,
 	};
 };
 
@@ -494,7 +502,9 @@ const readerWindowReadingOf = (window: DocumentLogin["windows"][number], windowM
  * reset writes no mark. The check state the reader reports changes none of this: a failed
  * check keeps its last good numbers with their own times, and those times decide, exactly
  * as a good check's do. Returns whether either window's reading changed from the one
- * already applied here, so a caller waiting on a check redraws the footer only then.
+ * already applied here — in its percent, its reset or the time it was checked, the last
+ * because a good check that reads the same numbers again still ends the age the footer
+ * shows for them — so a caller waiting on a check redraws the footer only then.
  */
 const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): boolean => {
 	let changed = false;
@@ -511,7 +521,7 @@ const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, capture
 			fiveHourReadings.set(query.account, { ...reading, threshold: query.threshold });
 			fiveHourSeenAt.set(query.account, checkedAt);
 
-			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt) {changed = true;}
+			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt || previous.checkedAt !== reading.checkedAt) {changed = true;}
 
 			if (reading.resetsAt > now && (reading.percent >= query.threshold || now - checkedAt <= READER_FRESH_MS)) {
 				applyPlannedMark({ ...reading, threshold: query.threshold }, query.attribution, captured);
@@ -532,7 +542,7 @@ const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, capture
 			weeklyReadings.set(query.account, reading);
 			weeklySeenAt.set(query.account, checkedAt);
 
-			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt) {changed = true;}
+			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt || previous.checkedAt !== reading.checkedAt) {changed = true;}
 		}
 	}
 
@@ -639,9 +649,19 @@ const followUpReaderChecks = (queries: Array<ReaderLoginQuery>, captured: Captur
  * start its check in time to save before a session with no screen ends), a login a caller
  * knows is held back by a standing planned mark, and a login the saved number this very
  * ask applies holds back at or above its threshold — so a held login is checked again when
- * a session asks, and let back by the later good check that reads lower. A follow-up waits
+ * a session asks, and let back by the later good check that reads lower. A caller that asks
+ * on a pane's minute timer passes `startDueChecks` instead: every login asked about then
+ * gets the due check the reader itself decides (its numbers more than a minute old, or its
+ * last good check more than five minutes old with five minutes gone since its last attempt),
+ * so an idle pane's numbers stay current while the reader's own timing rules and per-login
+ * lock keep every pane on one check a minute between them. A follow-up waits
  * for that check in the background to apply its reading and redraw the footer when it
- * lands (publishStatus, where the caller gives one). A reader that cannot answer — a
+ * lands (publishStatus, where the caller gives one); the one caller that asks on a timer
+ * passes `waitForChecks` instead, so its ask applies each login's reading as that login's
+ * check lands (shared with any other process checking the same login meanwhile) and
+ * settles when they all have, and the timer can time its next ask from the shown landing,
+ * never from the ask's start — a slow seat nobody is showing therefore never delays the
+ * shown login's new number. A reader that cannot answer — a
  * damaged login file it told us about, thrown by its module — applies nothing and throws
  * nothing into the session: its last saved numbers simply stand unapplied, and the marks
  * already in the shared file carry their own meaning.
@@ -650,7 +670,7 @@ export const applySavedReaderReadings = async (
 	queries: Array<ReaderLoginQuery>,
 	captured: CapturedContext,
 	applyPlannedMark: ApplyPlannedMark,
-	options: { publishStatus?: () => void } = {},
+	options: { publishStatus?: () => void; startDueChecks?: boolean; waitForChecks?: boolean } = {},
 ): Promise<void> => {
 	if (queries.length === 0) {return;}
 
@@ -665,7 +685,7 @@ export const applySavedReaderReadings = async (
 	applyReaderDocument(document, queries, captured, applyPlannedMark, Date.now());
 
 	const flagged = queries.filter((query) => {
-		if (query.startCheck || readerLoginOf(document, query)?.checkOnAsk === true) {return true;}
+		if (options.startDueChecks === true || query.startCheck || readerLoginOf(document, query)?.checkOnAsk === true) {return true;}
 
 		const held = fiveHourReadings.get(query.account);
 
@@ -677,6 +697,24 @@ export const applySavedReaderReadings = async (
 	try {
 		await readerAskOf(flagged, false, true);
 	} catch {
+		return;
+	}
+
+	if (options.waitForChecks === true) {
+		// Each flagged login's waited ask on its own, applied as it lands: the checks run
+		// together in the reader as they did, but a slow or stalled seat that nobody is
+		// showing no longer holds back the shown login's reading behind it. One login's
+		// failed ask applies nothing and stops none of the others landing.
+		await Promise.all(flagged.map(async (query) => {
+			try {
+				const document = await readerAskOf([query], true, true);
+
+				if (applyReaderDocument(document, [query], captured, applyPlannedMark, Date.now())) {options.publishStatus?.();}
+			} catch {
+				return;
+			}
+		}));
+
 		return;
 	}
 

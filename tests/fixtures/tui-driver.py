@@ -15,6 +15,11 @@ answering text is on screen and the terminal has gone quiet, as it does when the
 turn has settled and the editor is ready again (the footer hint is not redrawn
 then, so its words do not return).
 
+CHAINS_TEST_TUI_QUIT_AFTER_ANSWER=1 asks pi to quit itself (/quit, as a person
+leaving would) once the settle past the answer is up, instead of killing it:
+the driver then reports success only if pi is gone within five seconds, so a
+session held open by a timer that outlives it fails instead of passing.
+
 A pseudo-terminal is the only way pi enters its TUI mode: with stdin or stdout
 not a terminal it runs in print mode instead, where ctx.mode is never "tui".
 Node has no pseudo-terminal of its own, so this driver stands in for the
@@ -58,7 +63,11 @@ last_data_at = time.time()
 answered = False
 settle_deadline = None
 settle_seconds = float(os.environ.get("CHAINS_TEST_TUI_SETTLE_MS", "0") or 0) / 1000
-deadline = time.time() + 30
+quit_after_answer = os.environ.get("CHAINS_TEST_TUI_QUIT_AFTER_ANSWER") == "1"
+quit_deadline = None
+# A test that watches a real minute pass names its own deadline in milliseconds;
+# every other session keeps the thirty seconds above.
+deadline = time.time() + float(os.environ.get("CHAINS_TEST_TUI_DEADLINE_MS", "30000") or 30000) / 1000
 
 while time.time() < deadline:
     ready, _, _ = select.select([fd], [], [], 0.2)
@@ -106,7 +115,19 @@ while time.time() < deadline:
                 if settle_deadline is None:
                     settle_deadline = time.time() + settle_seconds
                 if time.time() >= settle_deadline:
-                    break
+                    if quit_after_answer and quit_deadline is None:
+                        # Ask pi to leave as a person would, and give its exit five
+                        # seconds: gone by then is the prompt exit the test judges.
+                        os.write(fd, b"/quit\r")
+                        quit_deadline = time.time() + 5
+                    elif quit_deadline is not None:
+                        if pi_gone():
+                            break
+                        if time.time() >= quit_deadline:
+                            answered = False
+                            break
+                    else:
+                        break
 
 if not pi_gone():
     os.kill(pid, signal.SIGKILL)

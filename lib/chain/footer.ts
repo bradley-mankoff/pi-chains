@@ -51,13 +51,24 @@
  * planned move reads the account's five-hour reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
  * Publishing the status adds no provider request of its own: asking the reader is the
- * readings part's work beside an answer, never this publishing's, and never waits.
+ * readings part's work beside an answer, never this publishing's, and never waits. A pane
+ * with a screen is given one more ask to make: the Chains part registers a callback this
+ * part runs while the pane is open, idle or busy, timed for when the number it shows comes
+ * due at the reader (once a minute, however long the check that renews it took to land),
+ * asking the reader for the accounts the Chains part last registered for the pane — renewed
+ * whenever the router registers a seat, so an edit to the Chains file is followed — (the
+ * reader's own timing rules keep every pane together to one check a
+ * minute for each login), and this part then republishes — which redraws the text only when
+ * it changed, as every publish here does. A number more than three minutes old, because
+ * checks are failing and nothing renews it, ends its text with its age ("8m old", "1h4m
+ * old") until a good check renews it and the age leaves again. The minute timer is unref'd,
+ * so it never keeps pi from exiting, and it is cleared with the session.
  * When the reset time of the window a status shows passes, that window turns unknown until a
  * new reading arrives, and the text falls back to the other window's reading when it has one,
  * else to unknown. Only a TUI session publishes — a
- * session with no interface (print or RPC mode) publishes nothing and is not failed by it —
- * because chains draws no footer itself. Pi shows the status on its own third footer line,
- * and a footer add-on can place the chains-usage key wherever it likes.
+ * session with no interface (print or RPC mode) publishes nothing, keeps no minute timer and
+ * is not failed by it — because chains draws no footer itself. Pi shows the status on its own
+ * third footer line, and a footer add-on can place the chains-usage key wherever it likes.
  *
  * Beside it, the pane publishes a second footer status under the key chains-model: the whole
  * model display pi's own footer shows, as plain text in gray — "(chain) pm" for the role alone
@@ -155,6 +166,37 @@ export const MODEL_STATUS_KEY = "chains-model";
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * How long a pane with a screen waits between asks of the usage reader, in milliseconds: one
+ * minute, as the person agreed (the Spec's departure from the screens page). A test shortens
+ * it through PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS so an idle pane can be watched asking
+ * again without waiting a minute.
+ */
+const FOOTER_REFRESH_MS = 60_000;
+
+/**
+ * How old a shown number may be before its age joins the text, in milliseconds: more than
+ * three minutes, which a check landing on the minute never reaches, so the age marks a
+ * number checks have stopped renewing.
+ */
+const STALE_NUMBER_MS = 3 * 60_000;
+
+/** The pane's ask interval: the test-shortened minute where a test set one, else the minute. */
+const footerRefreshMsOf = (): number => {
+	const shortened = Number(process.env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS);
+
+	return Number.isFinite(shortened) && shortened > 0 ? shortened : FOOTER_REFRESH_MS;
+};
+
+/**
+ * How to ask the usage reader on a pane's minute timer, supplied by the caller that knows the
+ * session's accounts (lib/chain/chains.ts) while this part only schedules it: publishing a
+ * status still asks nothing itself, and a session with no screen is given no such callback,
+ * so it keeps no minute timer. It may settle however late; the timer re-arms only after it
+ * does, so a slow ask never overlaps the next.
+ */
+export type UsageStatusRefresh = () => void | Promise<void>;
+
+/**
  * How to publish one session's footer status, captured from its handler ctx while that ctx is
  * live: setStatus may still be called after the handler returns (a late usage-reader reading,
  * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
@@ -164,10 +206,20 @@ export type UsageStatusPublisher = (text: string | undefined) => void;
 
 /**
  * One session's footer status: the account it currently describes (undefined when the model in
- * use maps to no account, so publishing clears the status), how to publish it, and the timer
- * that turns a shown reset time to unknown when it passes.
+ * use maps to no account, so publishing clears the status), how to publish it, the timer
+ * that turns a shown reset time to unknown when it passes, the minute timer that asks the
+ * reader again once a minute while the pane is open, idle or busy (with the callback it
+ * runs; renewing that callback keeps a running timer's due time), and the last text
+ * actually published, so a pane is redrawn only when its text changes.
  */
-type UsageStatus = { account: string | undefined; publisher: UsageStatusPublisher; timer: ReturnType<typeof setTimeout> | undefined };
+type UsageStatus = {
+	account: string | undefined;
+	publisher: UsageStatusPublisher;
+	timer: ReturnType<typeof setTimeout> | undefined;
+	refreshTimer: ReturnType<typeof setTimeout> | undefined;
+	refresh: UsageStatusRefresh | undefined;
+	published: { text: string | undefined } | undefined;
+};
 
 /** Each session's footer status, by session id. */
 const usageStatuses = new Map<string, UsageStatus>();
@@ -215,28 +267,48 @@ const resetLabelOf = (resetsAt: number, now: number): string => {
 };
 
 /**
+ * How old a shown number is, as the text ends with it once it is more than three minutes old:
+ * whole minutes below an hour ("8m old"), hours and the minutes past them at an hour and
+ * more ("1h4m old"), never seconds. Undefined while the number is three minutes old or
+ * fresher, and after a good check renews it the age leaves the text again.
+ */
+const ageLabelOf = (checkedAt: number, now: number): string | undefined => {
+	const ageMs = now - checkedAt;
+
+	if (!(ageMs > STALE_NUMBER_MS)) {return undefined;}
+
+	const minutes = Math.floor(ageMs / 60_000);
+
+	return minutes >= 60 ? `${Math.floor(minutes / 60)}h${minutes % 60}m old` : `${minutes}m old`;
+};
+
+/**
  * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>", or with
  * "wk" for the weekly window when it is the more used one (shownWindowOf), its reset naming
  * the weekday when it is more than a day away, in the band color of how full that window is. Else "<account> 5h usage unknown" in gray when
  * neither window has a reading still ahead of its reset time. A reading whose reset time has
  * passed counts as unknown until a new one arrives, so the text never shows a reset time in
- * the past as if it were still ahead.
+ * the past as if it were still ahead. A number more than three minutes old — checks failing,
+ * so nothing has renewed it — ends with its age (ageLabelOf) until a good check renews it.
  */
 const usageStatusText = (account: string, shown: ShownWindow | undefined, now: number): string => {
 	if (shown === undefined) {return `${ANSI_GRAY}${account} 5h usage unknown${ANSI_RESET}`;}
 
 	const { label, reading } = shown;
 	const percent = Math.round(reading.percent);
+	const age = ageLabelOf(reading.checkedAt, now);
 
-	return `${usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
+	return `${usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${age === undefined ? "" : ` \u00b7 ${age}`}${ANSI_RESET}`;
 };
 
 /**
  * Publish one session's footer status for the account it currently describes, clearing the
- * status when it describes none, and re-arm the timer that turns the text to unknown when
- * the shown reset time passes. It never throws: a publisher called through a stale ctx
- * throws pi's stale-ctx error, and that becomes no status, never a crashed answer or a
- * crashed late reading.
+ * status when it describes none — but only when the text changed since the one last
+ * published for this session, so the many asks and answers that land on the same text
+ * redraw nothing — and re-arm the timer that turns the text to unknown when the shown reset
+ * time passes. It never throws: a publisher called through a stale ctx throws pi's
+ * stale-ctx error, and that becomes no status (and nothing marked published, so the next
+ * publish tries again), never a crashed answer or a crashed late reading.
  */
 export const publishUsageStatus = (sessionKey: string): void => {
 	const status = usageStatuses.get(sessionKey);
@@ -259,7 +331,10 @@ export const publishUsageStatus = (sessionKey: string): void => {
 			text = usageStatusText(status.account, shown, now);
 		}
 
-		status.publisher(text);
+		if (status.published === undefined || status.published.text !== text) {
+			status.publisher(text);
+			status.published = { text };
+		}
 	} catch {
 		return;
 	}
@@ -275,16 +350,123 @@ export const publishUsageStatus = (sessionKey: string): void => {
 	}
 };
 
-/** Record which account a session's footer status describes and how to publish it, captured while its ctx is live. A timer already armed for the session survives, so shutdown can still clear it. */
-export const registerUsageStatusPublisher = (sessionKey: string, account: string | undefined, publisher: UsageStatusPublisher): void => {
-	usageStatuses.set(sessionKey, { account, publisher, timer: usageStatuses.get(sessionKey)?.timer });
+/**
+ * How long until a session's next minute ask: timed for when the number it shows comes due
+ * at the reader — one interval (plus a small buffer, so the ask's own time to reach the
+ * reader's due decision puts it past the minute) after that number was checked — rather
+ * than one interval after the ask that last ran. An ask that starts a check settles only
+ * when the check lands (the caller's waited ask), and the reading it lands carries that
+ * landing as its checked time, so the next ask falls due a minute after the landing
+ * however long the check took; an ask timed from its own start would instead find the
+ * landed number just short of a minute old, start nothing, and check again a minute
+ * after that. With no number showing, or the shown one's due time already past (checks
+ * failing leave its checked time behind), the next ask is one interval out, so a failing
+ * provider is asked on the minute and never spun on.
+ */
+const refreshDelayOf = (sessionKey: string, now: number): number => {
+	const interval = footerRefreshMsOf();
+	const status = usageStatuses.get(sessionKey);
+	const shown = status?.account !== undefined ? shownWindowOf(status.account, now) : undefined;
+
+	if (shown === undefined) {return interval;}
+
+	const dueAt = shown.reading.checkedAt + interval + Math.min(1000, Math.max(1, Math.floor(interval / 10)));
+
+	return dueAt > now ? dueAt - now : interval;
 };
 
-/** Forget one session's footer status and its reset timer: the session is gone, so nothing may publish for it again. */
+/**
+ * Arm one session's minute timer: when the shown number comes due (refreshDelayOf) it runs
+ * the session's refresh callback (the caller's waited ask of the usage reader), then arms
+ * itself again, so a pane asks once a minute for as long as it is open, idle or busy, and a
+ * slow ask never piles a second one on itself. The timer is unref'd, so it never keeps pi
+ * from exiting, and it is cleared with the session (clearUsageStatus), so it never outlives
+ * its session.
+ */
+const armFooterRefresh = (sessionKey: string): void => {
+	const status = usageStatuses.get(sessionKey);
+
+	if (status === undefined || status.refresh === undefined) {return;}
+
+	if (status.refreshTimer !== undefined) {clearTimeout(status.refreshTimer);}
+
+	// The callback and the entry are read back from the map when the timer fires, never held
+	// from arm time: registering a publisher again (every answer does) replaces the session's
+	// entry object, and the timer must go on running the current entry's callback.
+	const now = Date.now();
+	const delay = refreshDelayOf(sessionKey, now);
+
+	const timer = setTimeout(() => {
+		const current = usageStatuses.get(sessionKey);
+
+		if (current === undefined || current.refresh === undefined) {return;}
+
+		current.refreshTimer = undefined;
+		void Promise.resolve()
+			.then(() => current.refresh?.())
+			.catch(() => undefined)
+			.finally(() => {
+				const still = usageStatuses.get(sessionKey);
+
+				if (still !== undefined && still.refresh !== undefined) {armFooterRefresh(sessionKey);}
+			});
+	}, delay);
+
+	timer.unref();
+	status.refreshTimer = timer;
+};
+
+/**
+ * Record which account a session's footer status describes and how to publish it, captured
+ * while its ctx is live, and optionally the callback its minute timer runs. Timers already
+ * armed for the session and the last text published survive a re-registration that gives no
+ * callback (an answer re-recording the publisher), so shutdown can still clear them and an
+ * unchanged text is still not redrawn. A callback given while a timer is already running
+ * replaces the callback but keeps the timer and its due time: the router renews the callback
+ * at every routed request, and re-arming from each one would push the ask back forever on a
+ * busy pane whose requests come closer together than the minute, so its old number would
+ * stand for as long as the work runs. A callback given with no timer running (the first arm,
+ * or one fired and asking meanwhile, whose settle re-arms) arms it timed for when the shown
+ * number comes due. An explicit null clears the timer, as a session with no screen or
+ * nothing to ask about is given.
+ */
+export const registerUsageStatusPublisher = (
+	sessionKey: string,
+	account: string | undefined,
+	publisher: UsageStatusPublisher,
+	refresh?: UsageStatusRefresh | null,
+): void => {
+	const previous = usageStatuses.get(sessionKey);
+
+	// A callback renewing a running timer keeps that timer and its due time (see above):
+	// only a callback with no timer running arms a fresh one, and an explicit null clears it.
+	const keepTimer = refresh !== undefined && refresh !== null && previous?.refreshTimer !== undefined;
+
+	const status: UsageStatus = {
+		account,
+		publisher,
+		timer: previous?.timer,
+		refreshTimer: refresh === undefined || keepTimer ? previous?.refreshTimer : undefined,
+		refresh: refresh === undefined ? previous?.refresh : (refresh ?? undefined),
+		published: previous?.published,
+	};
+
+	usageStatuses.set(sessionKey, status);
+
+	if (refresh !== undefined && !keepTimer) {
+		if (previous?.refreshTimer !== undefined) {clearTimeout(previous.refreshTimer);}
+
+		if (refresh !== null) {armFooterRefresh(sessionKey);}
+	}
+};
+
+/** Forget one session's footer status, its reset timer and its minute timer: the session is gone, so nothing may ask or publish for it again. */
 export const clearUsageStatus = (sessionKey: string): void => {
 	const status = usageStatuses.get(sessionKey);
 
 	if (status?.timer !== undefined) {clearTimeout(status.timer);}
+
+	if (status?.refreshTimer !== undefined) {clearTimeout(status.refreshTimer);}
 
 	usageStatuses.delete(sessionKey);
 };

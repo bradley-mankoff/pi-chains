@@ -24,6 +24,7 @@ const root = join(import.meta.dirname, "..");
 const chainsExtension = join(root, "extensions", "chains.ts");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
 const noticeExtension = join(root, "tests", "fixtures", "notice.ts");
+const busyMessagesExtension = join(root, "tests", "fixtures", "busy-messages.ts");
 const statusRecorderExtension = join(root, "tests", "fixtures", "status-recorder.ts");
 const modelSwitchExtension = join(root, "tests", "fixtures", "model-switch.ts");
 const directRequestExtension = join(root, "tests", "fixtures", "direct-request.ts");
@@ -357,6 +358,12 @@ type Options = {
 	recordStatus?: boolean;
 	/** How long, in milliseconds, a TUI session stays open past its answer before the driver stops it, so a status published after the answer still lands. */
 	tuiSettleMs?: number;
+	/** Shorten, in milliseconds, the once-a-minute reader ask a pane with a screen makes, so a test can watch an idle pane ask again without waiting a minute (pi-chains-okq.24.7). */
+	footerRefreshMs?: number;
+	/** Load the busy-messages fixture, sending itself this many follow-up user messages a second apart from session start, so a test's pane stays busy (pi-chains-okq.24.7). */
+	busyMessages?: number;
+	/** Have the TUI driver ask pi to quit after the answer, instead of killing it, so a test can judge that pi exits at once (pi-chains-okq.24.7). */
+	tuiQuitAfterAnswer?: boolean;
 	/** The "provider/model" the model-switch fixture's /pickmodel command picks by hand, as a person picking a model would. */
 	pickModel?: string;
 	/** The thinking level the model-switch fixture's /pickthinking command picks by hand, as a person picking a thinking level would. */
@@ -367,6 +374,8 @@ type Options = {
 	registrationConflicts?: boolean;
 	/** Plant an auth.json holding Claude and Codex logins, so the usage reader finds those logins in this workspace (pi-chains-okq.24.12). */
 	readerLogins?: boolean;
+	/** Point the reader's Claude and Codex checks at a stand-in service on this port (startReaderStandIn), instead of the dead local address every other pi launch uses. */
+	readerStandInPort?: number;
 	/** Load the looping fixture, which records its pid in this file and then loops for ever (pi-chains-okq.26.1). */
 	loopReadyFile?: string;
 	/** Carry the clock-forward preload, so a long timer this pi arms (a timed resume twenty minutes out) fires almost at once on a jumped clock instead of being waited out. */
@@ -948,6 +957,10 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 		extensions.push("-e", noticeExtension);
 	}
 
+	if (options.busyMessages !== undefined) {
+		extensions.push("-e", busyMessagesExtension);
+	}
+
 	if (workspace.pickModel || workspace.pickThinking) {
 		extensions.push("-e", modelSwitchExtension);
 	}
@@ -1022,6 +1035,12 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ""} --require "${strayPiWatch}"${options.clockForward ? ` --require "${clockForward}"` : ""}`.trim();
 	env.CHAINS_TEST_RUN_PIDS = testRunPids().join(",");
 
+	if (options.busyMessages !== undefined) {env.CHAINS_TEST_BUSY_MESSAGES = String(options.busyMessages);}
+	else {delete env.CHAINS_TEST_BUSY_MESSAGES;}
+
+	if (options.footerRefreshMs !== undefined) {env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS = String(options.footerRefreshMs);}
+	else {delete env.PI_CHAINS_USAGE_TEST_FOOTER_REFRESH_MS;}
+
 	if (options.loopReadyFile) {env.CHAINS_TEST_LOOP_READY_FILE = options.loopReadyFile;}
 	else {delete env.CHAINS_TEST_LOOP_READY_FILE;}
 
@@ -1038,8 +1057,8 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// at once), its Keychain read goes to the failing stand-in, and its agy and muse programs
 	// are absent unless the test planted a stand-in muse. OpenCode Go and Token Harbor checks
 	// keep their real addresses, which the fixture provider's fetch stand-in answers.
-	env.PI_CHAINS_CLAUDE_USAGE_URL = "http://127.0.0.1:0/claude";
-	env.PI_CHAINS_CODEX_USAGE_URL = "http://127.0.0.1:0/codex";
+	env.PI_CHAINS_CLAUDE_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/claude` : "http://127.0.0.1:0/claude";
+	env.PI_CHAINS_CODEX_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/codex` : "http://127.0.0.1:0/codex";
 	env.PI_CHAINS_OPENROUTER_USAGE_URL = "http://127.0.0.1:0/openrouter";
 	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
 	env.PI_CHAINS_AGY_PROGRAM = join(workspace.dir, "no-agy-program");
@@ -1184,15 +1203,16 @@ type ChildOutput = { status: number | null; stdout: string; stderr: string };
 
 /**
  * Run one spawned child to completion and collect what it prints. A child that loops
- * never exits, so after a minute it is killed and the test fails on its output instead
- * of hanging: the same bound the synchronous runner puts on one pi process.
+ * never exits, so after a minute (or the bound a test watching a real minute pass
+ * names) it is killed and the test fails on its output instead of hanging: the same
+ * bound the synchronous runner puts on one pi process.
  */
-const runChildToCompletion = (child: ReturnType<typeof spawn>): Promise<ChildOutput> =>
+const runChildToCompletion = (child: ReturnType<typeof spawn>, timeoutMs = 60_000): Promise<ChildOutput> =>
 	new Promise<ChildOutput>((resolve, reject) => {
 		let stdout = "";
 		let stderr = "";
 
-		const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+		const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
 
 		child.stdout.on("data", (chunk: Buffer) => {
 			stdout += chunk.toString();
@@ -1259,6 +1279,23 @@ const sleep = async (ms: number): Promise<void> => {
 	await new Promise((resolve) => {
 		setTimeout(resolve, ms);
 	});
+};
+
+/**
+ * Wait until the condition a test changes a TUI session around holds, polling it while that
+ * session stays open past its answer: a test that rewrites a stand-in payload or the reader's
+ * saved file once the pane has shown the number it started from, then watches the idle pane
+ * pick the change up with no further message (pi-chains-okq.24.7). A condition that never
+ * holds fails the test naming what was waited for, rather than hanging the suite.
+ */
+const waitForTestCondition = async (description: string, reached: () => boolean, timeoutMs = 30_000): Promise<void> => {
+	const deadline = Date.now() + timeoutMs;
+
+	while (!reached()) {
+		if (Date.now() > deadline) {throw new Error(`the condition never held: ${description}`);}
+
+		await sleep(50);
+	}
 };
 
 /**
@@ -1475,6 +1512,12 @@ const runPiTuiStepsIn = async (
 
 	if (options.tuiSettleMs !== undefined) {env.CHAINS_TEST_TUI_SETTLE_MS = String(options.tuiSettleMs);}
 
+	if (options.tuiQuitAfterAnswer) {env.CHAINS_TEST_TUI_QUIT_AFTER_ANSWER = "1";}
+	else {delete env.CHAINS_TEST_TUI_QUIT_AFTER_ANSWER;}
+
+	if (options.timeoutMs !== undefined) {env.CHAINS_TEST_TUI_DEADLINE_MS = String(options.timeoutMs);}
+	else {delete env.CHAINS_TEST_TUI_DEADLINE_MS;}
+
 	env.CHAINS_TEST_TUI_STEPS = JSON.stringify(later.map((step) => [step.prompt, step.answeredBy]));
 
 	const driver = join(root, "tests", "fixtures", "tui-driver.py");
@@ -1485,7 +1528,7 @@ const runPiTuiStepsIn = async (
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 
-	const { status, stdout, stderr } = await runChildToCompletion(child);
+	const { status, stdout, stderr } = await runChildToCompletion(child, options.timeoutMs ?? 60_000);
 	const output = stdout + stderr;
 	const prompts = steps.map((step) => step.prompt).join('", "');
 
@@ -11868,6 +11911,488 @@ test("when the shown reset time passes, the footer status turns to unknown until
 	}
 });
 
+test("an idle pane's footer shows the reader's new number within a shortened minute, with no message sent (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane asks the reader every 200ms instead of every minute. Once its footer shows
+		// the first number, the stand-in service's answer changes to 42 percent and the saved
+		// reading is made old enough for the reader to check again, as a minute passing would:
+		// the idle pane's next ask picks the new number up, and no second message is sent.
+		const change = (async () => {
+			await waitForTestCondition("the idle pane shows 10 percent", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("opencode-go 5h 10%"),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, resetsAt)));
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 8000,
+			footerRefreshMs: 200,
+		});
+
+		await change;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a number more than three minutes old shows its age in an idle pane, and the age goes after a good check (pi-chains-okq.24.7)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 8 * 60_000;
+
+	// The last good number is eight minutes old and the stand-in service's payload carries no
+	// usage windows, so every check the pane's minute asks start fails and the number keeps
+	// its own old time.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 42, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: {},
+		recordStatus: true,
+	});
+
+	try {
+		const agedText = `opencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)} \u00b7 8m old`;
+
+		// Once the aged number stands in the footer, the service starts answering: its payload
+		// stands and the saved check time is made old enough for the next ask to check again
+		// (the window's own time is left where it was, as a failed check leaves it). The good
+		// check that lands renews the number, and its age leaves the text.
+		const recover = (async () => {
+			await waitForTestCondition("the idle pane shows the number's age", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes(agedText),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, new Date(resetsAtMs).toISOString())));
+			const savedPath = readerStatePathOf(workspace);
+			const saved: unknown = JSON.parse(readFileSync(savedPath, "utf8"));
+			assert.ok(isJsonObject(saved) && isJsonObject(saved.logins));
+			const entry = saved.logins["opencode-go"];
+			assert.ok(isJsonObject(entry));
+			const aged = Date.now() - 120_000;
+			entry.lastCheckedAt = aged;
+
+			if (isJsonObject(entry.check)) {entry.check.checkedAt = aged;}
+
+			writeFileSync(savedPath, JSON.stringify(saved));
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 8000,
+			footerRefreshMs: 200,
+		});
+
+		await recover;
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes(agedText)),
+			"no published status showed the aged number before the good check",
+		);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a number over an hour old shows its age as hours and minutes (pi-chains-okq.24.7)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 64 * 60_000;
+
+	// The last good number is sixty-four minutes old and the stand-in service carries no
+	// usage windows, so checks keep failing and the age stands when the pane opens.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 42, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		openCodeGoUsage: {},
+		recordStatus: true,
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 2000,
+			footerRefreshMs: 200,
+		});
+
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(resetsAtMs)} \u00b7 1h4m old\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a pane whose footer text has not changed is not redrawn while it asks every shortened minute (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane asks every 200ms and stays open seconds past them without the number
+		// moving: the status recorder sees the 42 percent text exactly once.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 3000,
+			footerRefreshMs: 200,
+		});
+
+		const published = statusRecordsOf(run, "chains-usage").map((record) => record.text);
+
+		assert.equal(published.filter((text) => text?.includes("opencode-go 5h 42%")).length, 1, JSON.stringify(published));
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("three panes open at once cause one check a minute for their shared login between them (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// Three panes on the same login each ask every 200ms. Once every pane shows the first
+		// number, the saved reading is made old enough for the reader to check again, as a
+		// minute passing would: the panes' next asks cause exactly one more check between
+		// them, and the asks after it cause none.
+		const secondCheck = (async () => {
+			await waitForTestCondition("all three panes show 42 percent", () => {
+				if (workspace.statusLog === undefined || !existsSync(workspace.statusLog)) {return false;}
+
+				return readFileSync(workspace.statusLog, "utf8").split("opencode-go 5h 42%").length - 1 >= 3;
+			});
+			ageSavedReaderLogin(workspace, "opencode-go");
+			await waitForTestCondition("a second shared check lands", () => usageRequestsOf(workspace) >= 2);
+		})();
+
+		const options = { recordStatus: true, tuiSettleMs: 9000, footerRefreshMs: 200 };
+
+		await Promise.all([
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+			runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", options),
+		]);
+		await secondCheck;
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("after the Chains file is edited in an open pane, its minute asks follow the login it now shows (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "test/alpha", thinking: "high" }] }),
+		openCodeGoUsage: openCodeGoUsage(10, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The pane opens on a Chain with no reader login. Once its first request has gone to
+		// test/alpha (the model text naming that seat is in the recorder), the Chains file is
+		// rewritten to the OpenCode Go Chain, as a person editing it in the open pane would;
+		// the next message goes to opencode-go. From there the idle pane's shortened-minute
+		// asks must follow the edit: when the service's answer changes and the saved reading
+		// ages, the next ask checks opencode-go again and the footer follows, with no third
+		// message.
+		const change = (async () => {
+			await waitForTestCondition("the first request went to alpha", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("work \u2192 alpha"),
+			);
+			rewriteChainsFile(workspace, openCodeGoChain);
+			await waitForTestCondition("the idle pane shows opencode-go at 10 percent", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes("opencode-go 5h 10%"),
+			);
+			assert.ok(workspace.openCodeGoUsage);
+			writeFileSync(workspace.openCodeGoUsage, JSON.stringify(openCodeGoUsage(42, resetsAt)));
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[{ prompt: "say hello", answeredBy: "answered by alpha" }, { prompt: "say hello again", answeredBy: "answered by flash" }],
+			{ recordStatus: true, tuiSettleMs: 8000, footerRefreshMs: 200 },
+		);
+
+		await change;
+		assertReached(run, [
+			["test", "alpha", "high"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("at the real minute, an idle pane is checked again about a minute after the last check landed, however long the check took (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		openCodeGoUsageDelayMs: 500,
+		recordStatus: true,
+	});
+
+	try {
+		// No shortened minute here: the stand-in service answers half a second after each
+		// request, as a real provider over a network does, and the times the test process
+		// sees the stand-in's request count move are the evidence. The answer's own check is
+		// the first; the idle pane's next check must land about a minute after it (the ask
+		// timed for when the login comes due, not a minute after the ask that started the
+		// half-second check, which would find the number 59.5s old, start nothing, and only
+		// check again a minute after that). The pane is held open past the second check and
+		// stopped before a third falls due.
+		let firstCheckAt: number | undefined;
+		let secondCheckAt: number | undefined;
+
+		const observing = (async () => {
+			await waitForTestCondition("the answer's check reached the stand-in", () => usageRequestsOf(workspace) >= 1, 60_000);
+			firstCheckAt = Date.now();
+
+			try {
+				await waitForTestCondition("the idle pane's next check reached the stand-in", () => usageRequestsOf(workspace) >= 2, 90_000);
+				secondCheckAt = Date.now();
+			} catch {
+				secondCheckAt = undefined;
+			}
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 90_000,
+			timeoutMs: 240_000,
+		});
+
+		await observing;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.ok(firstCheckAt !== undefined && secondCheckAt !== undefined, `checks observed: first=${firstCheckAt}, second=${secondCheckAt}`);
+		const gapMs = secondCheckAt - firstCheckAt;
+
+		assert.ok(gapMs > 50_000 && gapMs < 80_000, `the idle pane's checks landed ${gapMs}ms apart, not about a minute`);
+		assert.equal(usageRequestsOf(workspace), 2);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a busy pane asks at its shortened minute while requests come closer together than that, and its old number renews (pi-chains-okq.24.7)", async () => {
+	const standIn = await startReaderStandIn();
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 8 * 60_000;
+
+	// The saved Codex number is eight minutes old (12%, age showing) and the stand-in
+	// service answers 10% five-hour and 20% weekly. Codex answers here carry no usage
+	// headers, so nothing beside an answer asks the reader for this login: the pane's
+	// minute timer is the only ask that can renew it. The busy-messages fixture keeps
+	// the pane sending requests about a second apart (well under the four-second
+	// minute) while it is held open: renewing the timer's queries at each routed
+	// request must not push its ask back each time, or the ask would never fire while
+	// the work runs and the old number would stand until the pane went idle.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [{ model: "codex-a/terra", thinking: "high" }] }),
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 12, resetsAtMs, checkedAt)], checkedAt),
+		}),
+		recordStatus: true,
+	});
+
+	try {
+		let firstCheckAt: number | undefined;
+
+		const observing = (async () => {
+			try {
+				await waitForTestCondition("the minute ask reached the Codex stand-in", () => standIn.paths.filter((path) => path === "/codex").length >= 1, 20_000);
+				firstCheckAt = Date.now();
+			} catch {
+				firstCheckAt = undefined;
+			}
+		})();
+
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", {
+			recordStatus: true,
+			tuiSettleMs: 6000,
+			footerRefreshMs: 4000,
+			busyMessages: 6,
+			readerStandInPort: standIn.port,
+		});
+
+		await observing;
+		assertReached(run, Array.from({ length: 7 }, (): [string, string, string] => ["codex-a", "terra", "high"]));
+
+		const lastRequestAt = Math.max(...run.requests.map((request) => request.arrivedAt ?? 0));
+
+		assert.ok(firstCheckAt !== undefined, "the stand-in Codex service was never asked");
+		assert.ok(firstCheckAt < lastRequestAt, `the minute ask reached the service at ${firstCheckAt}, after the last request at ${lastRequestAt}: the busy pane's asks were pushed back by its requests`);
+		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		assert.ok(
+			statusRecordsOf(run, "chains-usage").some((record) => record.text?.includes("codex-a 5h 12%") && record.text?.includes("8m old")),
+			"no published status showed the seeded old number and its age",
+		);
+		const shown = usageStatusOf(run);
+
+		assert.ok(shown?.includes("codex-a wk 20% \u00b7 resets"), `the footer did not renew to the checked numbers: ${shown}`);
+		assert.ok(!(shown?.includes("old")), `the renewed number still showed an age: ${shown}`);
+	} finally {
+		await standIn.close();
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a print-mode session starts no minute timer, held open past several shortened minutes (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		// The probe tool holds the print session open between its two answers for four
+		// seconds, past many shortened minutes: the window a minute timer started without
+		// a screen would ask in.
+		probeDelayMs: 4000,
+	});
+
+	try {
+		// While the session runs, the saved reading is set back in time every 250ms, as
+		// minutes passing would leave it: any ask the session makes in that window finds
+		// the login due and checks it, and the stand-in's request count moves. A print
+		// session makes exactly two such asks of its own — the background check beside
+		// each of its two answers — so the count stands at two when it exits; a minute
+		// timer started without a screen would land check after check in the probe wait
+		// and the count would climb past two. (Pi force-exits a finished print run, so
+		// merely exiting promptly cannot judge this; the checks are the evidence.)
+		const launch = launchPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"], { footerRefreshMs: 100 });
+		const child = spawn("pi", launch.commandArgs, { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
+
+		let stopped = false;
+
+		const aging = (async () => {
+			while (!stopped) {
+				ageSavedReaderLogin(workspace, "opencode-go");
+				await sleep(250);
+			}
+		})();
+
+		const startedAt = Date.now();
+		const { status } = await runChildToCompletion(child, 30_000);
+		const elapsedMs = Date.now() - startedAt;
+
+		stopped = true;
+		await aging;
+		const run = outputOfLaunch(workspace, launch, status, "", "");
+
+		assert.equal(status, 0);
+		assert.ok(elapsedMs < 20_000, `the print session took ${elapsedMs}ms`);
+		assertReached(run, [
+			["opencode-go", "flash", "max"],
+			["opencode-go", "flash", "max"],
+		]);
+		assert.equal(usageRequestsOf(workspace), 2);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("leaving a session for a new one ends its minute timer, while pi stays running (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+		pickModel: "test/alpha",
+	});
+
+	try {
+		// The pane answers on opencode-go, then leaves that session for a new one (/new)
+		// and picks a hand-made model in it. In the new session the minute timer asks only
+		// about the picked model, which no reader login answers to. Once the pick stands
+		// in the recorder (the usage text cleared), the saved opencode-go reading is set
+		// back in time, as minutes passing would leave it: a timer left running for the
+		// session that was left would find it due within one shortened minute and check
+		// it again, moving the stand-in's count past the one check the left session's
+		// answer made. The new session is then held open past several shortened minutes
+		// and the count must still stand at one.
+		const age = (async () => {
+			await waitForTestCondition("the picked model cleared the usage text", () =>
+				workspace.statusLog !== undefined && existsSync(workspace.statusLog) && readFileSync(workspace.statusLog, "utf8").includes('"key":"chains-usage","text":null'),
+			);
+			ageSavedReaderLogin(workspace, "opencode-go");
+		})();
+
+		const run = await runPiTuiStepsIn(
+			workspace,
+			["--model", "chain/work"],
+			[
+				{ prompt: "say hello", answeredBy: "answered by flash" },
+				{ prompt: "/new", answeredBy: "New session started" },
+				{ prompt: "/pickmodel", answeredBy: "picked test/alpha" },
+			],
+			{ recordStatus: true, tuiSettleMs: 5000, footerRefreshMs: 200 },
+		);
+
+		await age;
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		assert.equal(usageRequestsOf(workspace), 1);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a terminal session exits at once when asked (pi-chains-okq.24.7)", async () => {
+	const resetsAt = inTwoHoursIso();
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
+		recordStatus: true,
+	});
+
+	try {
+		// The driver asks pi to quit itself once the answer has settled, and reports success
+		// only if pi is gone within five seconds, so the pane a person leaves closes at
+		// once. (Pi exits itself on /quit either way, so this judges the exit a person
+		// sees, not the timer's lifetime; that the timer ends with its session is judged
+		// by the /new test above.) The settled session behind the ask has its footer
+		// number published.
+		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", {
+			recordStatus: true,
+			tuiSettleMs: 1500,
+			footerRefreshMs: 100,
+			tuiQuitAfterAnswer: true,
+		});
+
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a session with no interface publishes no footer status in print mode and does not fail", () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -12211,24 +12736,21 @@ test("when a turn falls through two seats, the middle one on a login that report
 			[MUSE_LOGIN, "muse-ember-1.1", "max"],
 			["codex-b", "sol", "low"],
 		]);
-		// In order, both keys together: the fresh pane's texts, then each seat's model and
-		// usage texts as a pair at the moment the router sends that request — the first seat,
-		// the silent middle seat it falls to, and the seat it falls to next — and only then
-		// turn end republishing the last model. The two texts never settle on different seats.
+		// In order, both keys together: the fresh pane's texts, then each seat at the moment the
+		// router sends its request — the first seat (whose usage text the preview already
+		// published, so it is not redrawn unchanged), the silent middle seat it falls to, and
+		// the seat it falls to next — and only then turn end republishing the last model. The
+		// two texts never settle on different seats (pi-chains-okq.24.7).
 		assert.deepEqual(run.statuses, [
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-a 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 terra \u2022 high\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
 			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 low\u001b[0m" },
 		]);
@@ -12405,20 +12927,16 @@ test("when a request in the middle of a turn climbs back to a login that reports
 		// the same record. No step here is a reopened pane predicting the climb seat in advance:
 		// remove the router's publishing at the moment it sends a request and the usage text
 		// never leaves codex-b, while the model text names the climbed seat only at turn end.
+		// The usage text is published only when it changes (pi-chains-okq.24.7): the earlier
+		// seat's preview stands through its requests, and only the climb changes it.
 		assert.deepEqual(run.statuses, [
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
-			{ key: "chains-usage", text: "\u001b[90mcodex-b 5h usage unknown\u001b[0m" },
+			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: "\u001b[90m(chain) work \u2192 sol \u2022 max\u001b[0m" },
 			{ key: "chains-model", text: `\u001b[90m(chain) work \u2192 muse-ember-1.1 \u2022 high\u001b[0m` },
 			{ key: "chains-usage", text: `\u001b[90m${MUSE_LOGIN} 5h usage unknown\u001b[0m` },

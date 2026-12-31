@@ -169,6 +169,7 @@ import {
 	capturedOf,
 	clearExpiredPlannedMarks,
 	marksOf,
+	modeOf,
 	plannedMarksOf,
 	readAccountsFile,
 	selectedModelOf,
@@ -176,6 +177,7 @@ import {
 	sessionKeyOf,
 	unavailableMarksOf,
 } from "./shared-file.js";
+import type { CapturedContext } from "./shared-file.js";
 import { isUsageLimit } from "./usage-limits.js";
 import { applySavedReaderReadings, handPickedAccountOf, readerQueryForAccount } from "./readings.js";
 import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds, ReaderLoginQuery } from "./readings.js";
@@ -187,7 +189,7 @@ import {
 	replaceServingSeat,
 	usageStatusPublisherOf,
 } from "./footer.js";
-import type { ServingSeat } from "./footer.js";
+import type { ServingSeat, UsageStatusRefresh } from "./footer.js";
 import { logRoutingEvent } from "./routing-log.js";
 import type { RoutingEventDetails } from "./routing-log.js";
 import { reportOnce, reportWarning } from "./reporting.js";
@@ -1091,17 +1093,19 @@ const readerQueriesForEntries = (ctx: ExtensionContext, entries: Chain, role: st
  * Antigravity account and for a held login, whose reading applies and redraws the footer
  * when it lands. Called before a predicted seat is worked out, before a planned move is
  * prepared, and in the router before it chooses, so every choice is made on the reader's
- * latest saved numbers. It never throws.
+ * latest saved numbers. It never throws. The queries it asked about are returned, so the
+ * caller that publishes the footer can hand them to the pane's minute timer (below): a Chain
+ * role's queries name every seat's account, whichever login ends up serving the pane.
  */
 export const applyReaderReadingsFor = async (
 	ctx: ExtensionContext,
 	live: LiveChains,
 	applyPlannedMark: ApplyPlannedMark,
 	selectedModel?: ExtensionContext["model"],
-): Promise<void> => {
+): Promise<Array<ReaderLoginQuery>> => {
 	const model = selectedModel ?? selectedModelOf(ctx);
 
-	if (!model) {return;}
+	if (!model) {return [];}
 
 	const captured = capturedOf(ctx);
 	let queries: Array<ReaderLoginQuery>;
@@ -1111,7 +1115,7 @@ export const applyReaderReadingsFor = async (
 
 		const entries = live.holders[model.id]?.entries;
 
-		if (!entries) {return;}
+		if (!entries) {return [];}
 
 		queries = readerQueriesForEntries(ctx, entries, model.id, live.moveThresholds);
 	} else {
@@ -1131,6 +1135,34 @@ export const applyReaderReadingsFor = async (
 	}
 
 	await applySavedReaderReadings(queries, captured, applyPlannedMark, { publishStatus: () => publishUsageStatus(captured.session ?? "") });
+
+	return queries;
+};
+
+/**
+ * The minute ask for a pane with a screen, as a callback for the footer part's timer: for
+ * the queries given, with a due check started for each (the reader decides due and shares
+ * one check a minute for each login between every pane asking), waited on until it lands,
+ * then a republish, which redraws only when the text — number, reset or a stale number's
+ * age — actually changed. The queries and captured mode are plain values taken while a ctx
+ * is live, so the ask still works when the timer fires between events. Handed out at
+ * session start and on a model switch by publishCurrentFooterStatuses (below) and renewed
+ * by the router whenever it registers a seat, with the queries of the Chain as it then
+ * stands; the footer part replaces the callback without restarting a running timer, so a
+ * busy pane still asks on its minute.
+ */
+const footerRefreshOf = (
+	queries: Array<ReaderLoginQuery>,
+	captured: CapturedContext,
+	sessionKey: string,
+	applyPlannedMark: ApplyPlannedMark,
+): UsageStatusRefresh => async (): Promise<void> => {
+	await applySavedReaderReadings(queries, captured, applyPlannedMark, {
+		publishStatus: () => publishUsageStatus(sessionKey),
+		startDueChecks: true,
+		waitForChecks: true,
+	});
+	publishUsageStatus(sessionKey);
 };
 
 /**
@@ -1144,7 +1176,14 @@ export const applyReaderReadingsFor = async (
  * for it whose login watches a five-hour or weekly window (or its models speak a Claude or
  * Codex API this part reads itself), and the usage text clears when it does not — as it
  * does for a balance-only login the reader knows, such as OpenRouter's, which watches
- * neither window. The publisher is captured from this live ctx
+ * neither window. A session with a screen is also given its minute timer here: the callback
+ * registered with the footer part asks the reader once a minute for the accounts asked about
+ * here (starting each login's due check, which the reader throttles and shares between panes,
+ * and waiting for it to land), applies what it saved or landed, and republishes, so an idle
+ * pane's number stays at most about a minute old with the login still the serving seat's; the
+ * router renews that callback with the queries of the Chain as it stands whenever it registers
+ * a seat, so an edit to the Chains file in the open pane is followed from the next request,
+ * as the edit itself is; a session with no screen is given no timer. The publisher is captured from this live ctx
  * and publishes only in TUI mode, so a reading applied later through the same publisher (a
  * usage-reader ask settling) still finds the session's current account. It never throws.
  */
@@ -1163,7 +1202,12 @@ export const publishCurrentFooterStatuses = async (
 
 	// The usage reader's saved numbers may have moved since this process last applied them:
 	// their planned marks apply before the account the Chain would route to is worked out.
-	await applyReaderReadingsFor(ctx, live, applyPlannedMark, model);
+	const queries = await applyReaderReadingsFor(ctx, live, applyPlannedMark, model);
+
+	// The session may have shut down during that ask (a /new while the saved file was read):
+	// its mode no longer reads, and registering now would arm a minute timer for a session
+	// that is gone, which nothing would clear. A disposed session publishes nothing more.
+	if (modeOf(ctx) === undefined) {return;}
 
 	let account: string | undefined;
 
@@ -1190,7 +1234,14 @@ export const publishCurrentFooterStatuses = async (
 		account = handPickedAccountOf(model);
 	}
 
-	registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, captured));
+	// The minute ask for a pane with a screen (footerRefreshOf, above): for the accounts
+	// this publish asked about. When the router next registers a seat it renews it with
+	// the queries of the Chain as it then stands (below), so an edit to the Chains file
+	// in the open pane is followed to the login the pane then shows, without restarting
+	// the running timer.
+	const refreshFooter = captured.mode === "tui" && queries.length > 0 ? footerRefreshOf(queries, captured, sessionKey, applyPlannedMark) : null;
+
+	registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, captured), refreshFooter);
 	publishModelStatus(ctx);
 	publishUsageStatus(sessionKey);
 };
@@ -1403,7 +1454,19 @@ export const register = (live: LiveChains, role: string, holder: ChainHolder): v
 				}
 
 				publishModelStatus(ctx);
-				registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, capturedOf(ctx)));
+
+				// Renew the pane's minute timer with this request's Chain as it stands now:
+				// the entries above are the re-read file's, so a login the edit brought in (or
+				// took out) is the one the timer asks about from here, and the login this
+				// request is serving is among them. The queries and captured mode are plain
+				// values taken while this ctx is live, as at session start (above).
+				const capturedNow = capturedOf(ctx);
+				const tickQueries = readerQueriesForEntries(ctx, entries, role, live.moveThresholds);
+				const tickApplyPlannedMark = live.applyPlannedMark;
+
+				const refreshFooter = capturedNow.mode === "tui" && tickApplyPlannedMark ? footerRefreshOf(tickQueries, capturedNow, sessionKey, tickApplyPlannedMark) : undefined;
+
+				registerUsageStatusPublisher(sessionKey, account, usageStatusPublisherOf(ctx, capturedNow), refreshFooter);
 				publishUsageStatus(sessionKey);
 			}
 
