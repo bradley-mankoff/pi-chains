@@ -118,9 +118,10 @@
  *   }
  *
  * "accounts" is reserved and is therefore never a role: it maps each account to the percent of its
- * 5-hour window at which sessions leave it on purpose, a number from 1 to 100, for accounts on
+ * watched window at which sessions leave it on purpose, a number from 1 to 100, for accounts on
  * bigger plans that can run closer to their limit. An account it does not name keeps its provider's
- * default (Claude 95, Codex 90, OpenCode Go 95). An invalid value is reported like a malformed
+ * default (Claude 95, Codex 90, OpenCode Go 95, and 98 of the week where the usage reader says its
+ * provider part watches the weekly window). An invalid value is reported like a malformed
  * role, that account gets its default, and no role is unregistered and no session is stopped by it.
  *
  * An entry may also carry "fast": true or false, plain or seat-group alike, to choose the
@@ -154,7 +155,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	ACCOUNTS_KEY,
-	defaultMoveAtPercent,
 	isPercent,
 	isPathSegment,
 	mergeProjectChains,
@@ -1074,7 +1074,7 @@ const readerQueriesForEntries = (ctx: ExtensionContext, entries: Chain, role: st
 			const api = typeof model?.api === "string" ? model.api : "";
 			const baseUrl = typeof model?.baseUrl === "string" ? model.baseUrl : "";
 
-			const query = readerQueryForAccount(account, api, moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]), { role, account, model: entry.model });
+			const query = readerQueryForAccount(account, api, baseUrl, moveThresholds[account], { role, account, model: entry.model });
 
 			if (held.has(account)) {query.startCheck = true;}
 
@@ -1127,7 +1127,7 @@ export const applyReaderReadingsFor = async (
 		const api = typeof model.api === "string" ? model.api : "";
 		const baseUrl = typeof model.baseUrl === "string" ? model.baseUrl : "";
 
-		const query = readerQueryForAccount(account, api, live.moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]), { role: "hand-picked", account, model: model.id });
+		const query = readerQueryForAccount(account, api, baseUrl, live.moveThresholds[account], { role: "hand-picked", account, model: model.id });
 
 		if (heldAccountsOf(ctx).has(account)) {query.startCheck = true;}
 

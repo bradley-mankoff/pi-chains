@@ -46,11 +46,14 @@ export declare const CODEX_MOVE_THRESHOLD: number;
 /** The default move-at percent for an OpenCode Go account. */
 export declare const OPENCODE_GO_MOVE_THRESHOLD: number;
 
+/** The default move-at percent for a login watched by its weekly window. */
+export declare const WEEKLY_MOVE_THRESHOLD: number;
+
 /** The default move-at percent for an account on no known API. */
 export declare const FALLBACK_MOVE_AT: number;
 
-/** One account's default move-at percent, from the APIs and base URLs its models are known by. */
-export declare function defaultMoveAtPercent(apis: Iterable<string>, baseUrls: Iterable<string>): number;
+/** One account's default move-at percent, from the APIs and base URLs its models are known by, and the window its provider part declares (weekly defaults to 98). */
+export declare function defaultMoveAtPercent(apis: Iterable<string>, baseUrls: Iterable<string>, watchWindowId?: string): number;
 
 /** Whether a value is a move-at percent: a number from 1 to 100. */
 export declare function isPercent(value: unknown): value is number;

@@ -1,19 +1,23 @@
 /**
- * Early moves: leaving a login on purpose when its five-hour window is nearly spent, on a
- * planned mark, after pi-cached-compaction has been asked first.
+ * Early moves: leaving a login on purpose when its watched window is nearly spent (its
+ * five-hour window for most logins, its week for a weekly-watched one), on a planned mark,
+ * after pi-cached-compaction has been asked first.
  *
  * An account's move threshold is the percent its own entry under the Chains file's reserved
  * "accounts" key names, when it names one ("accounts": { "codex-a": 98 } lets that account
  * run to 98 percent). Otherwise it is its provider's default: 95 percent for an account whose
  * models use a Claude API — anthropic-messages, or claude-bridge through pi-claude-bridge —
  * the $100/month plan, 90 for one whose models use the Codex API, the $20 to $25/month and
- * business plans, and 95 for OpenCode Go, the $10/month plan. The thresholds themselves are
+ * business plans, 95 for OpenCode Go, the $10/month plan, and 98 for a login whose provider
+ * part declares the weekly window the watched one. The thresholds themselves are
  * read with the Chains file in lib/chain/chains.ts and applied to readings in
  * lib/chain/readings.ts; this part sets and clears the planned mark a reading past its
  * threshold writes, in the shared marks file, with the reset time the reading gives. A later
  * reading below the threshold clears it; a mark whose reset time has passed is cleared by
- * the route when it first finds it expired (lib/chain/chains.ts). Weekly and monthly
- * windows never write a planned mark. Every five-hour reading comes through the usage
+ * the route when it first finds it expired (lib/chain/chains.ts). The unwatched window
+ * never writes a planned mark: a weekly reading on a five-hour login and a five-hour
+ * reading on a weekly login are footer numbers only, as a monthly one is. Every watched
+ * reading comes through the usage
  * reader (lib/chain/readings.ts applies it and confirms answer readings from the reader's
  * saved answer); an old low reader reading clears nothing, and a reading at or above the
  * threshold holds until its window resets or a later good reading reads lower. Which
@@ -46,7 +50,7 @@
  * the add-on's settings, holds no size rule of its own, and starts no compaction or summary
  * request of its own: whether a conversation is worth compacting is pi-cached-compaction's
  * alone to decide. The run the person's message starts then leaves a note naming the
- * account, its 5-hour reading and the seat or entry it continues on, saying whether the
+ * account, its watched-window reading and the seat or entry it continues on, saying whether the
  * conversation was compacted as the add-on answered, and writes one planned-move line to
  * the shared routing log.
  */
@@ -63,6 +67,7 @@ import {
 	clearPlannedMark,
 	marksOf,
 	plannedMarksOf,
+	plannedWindowLabelOf,
 	readAccountsFile,
 	readTurn,
 	sessionIdOf,
@@ -88,7 +93,7 @@ import {
 import { logRoutingEvent } from "./routing-log.js";
 import type { RoutingEventDetails, RoutingSeat, ServiceTier } from "./routing-log.js";
 import { reportOnce } from "./reporting.js";
-import type { FiveHourReading, ReadingAttribution } from "./readings.js";
+import type { WatchedReading, ReadingAttribution } from "./readings.js";
 
 /** The channel on pi's event bus a planned move announces itself on, asking pi-cached-compaction whether to compact first. */
 const BEFORE_MODEL_CHANGE_CHANNEL = "cached-compaction:before-model-change";
@@ -114,6 +119,7 @@ export type PlannedMove = {
 	to: RoutingSeat;
 	resetsAt: number;
 	utilization?: number;
+	windowId?: string;
 	serviceTier?: ServiceTier;
 	compacted: boolean;
 };
@@ -122,7 +128,7 @@ export type PlannedMove = {
 export type PendingPlannedMoves = Map<string, PlannedMove>;
 
 /**
- * Apply one five-hour reading to the planned mark of the account it is attributed to, judged
+ * Apply one watched-window reading to the planned mark of the account it is attributed to, judged
  * against the reading's own threshold: at or above the threshold it writes the account's
  * planned mark, so every session's next request leaves the account; below it, it clears the
  * mark. Setting and clearing each write one routing line for `attribution.role`, with
@@ -146,16 +152,16 @@ export type PendingPlannedMoves = Map<string, PlannedMove>;
  * reports through the same captured mode, so it cannot throw a second, stale-ctx error of
  * its own.
  */
-export const applyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext): void => {
+export const applyPlannedMark = (reading: WatchedReading, attribution: ReadingAttribution, captured: CapturedContext): void => {
 	const routingSeat: RoutingSeat = { account: attribution.account, model: attribution.model };
 
 	try {
 		if (reading.percent >= reading.threshold) {
-			if (setPlannedMark(attribution.account, reading.resetsAt, reading.percent, captured.mode)) {
-				logRoutingEvent({ event: "planned_mark_set", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent });
+			if (setPlannedMark(attribution.account, reading.resetsAt, reading.percent, captured.mode, reading.windowId)) {
+				logRoutingEvent({ event: "planned_mark_set", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: null, resetsAt: reading.resetsAt, utilization: reading.percent, windowId: reading.windowId });
 			}
 		} else if (clearPlannedMark(attribution.account, captured.mode)) {
-			logRoutingEvent({ event: "planned_mark_cleared", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent });
+			logRoutingEvent({ event: "planned_mark_cleared", role: attribution.role, mode: captured.mode, session: captured.session, from: routingSeat, to: routingSeat, resetsAt: reading.resetsAt, utilization: reading.percent, windowId: reading.windowId });
 		}
 	} catch (error) {
 		reportOnce(`chains: cannot update the planned mark on ${attribution.account} in ${accountsPath()}: ${errorMessage(error)}`, captured.mode);
@@ -222,6 +228,8 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	};
 
 	if (mark.utilization !== undefined) {move.utilization = mark.utilization;}
+
+	if (mark.windowId !== undefined) {move.windowId = mark.windowId;}
 
 	return move;
 };
@@ -350,7 +358,7 @@ export const afterPlannedMoveSettled = async (prepared: PlannedMove | undefined)
 
 /**
  * When the run a new message starts begins, leave the planned move's note in the conversation
- * and write its one planned-move line to the shared routing log, naming the account, its 5-hour
+ * and write its one planned-move line to the shared routing log, naming the account, its watched-window
  * reading and the seat or entry the session continues on, marked as a notice and not a new task.
  * Runs the move was not prepared for — a custom-message run, or a session with no planned move —
  * are left alone.
@@ -388,7 +396,8 @@ export const beforeAgentStart = (
 
 	const move: PlannedMove = { ...fresh, compacted: prepared.compacted };
 
-	const reading = move.utilization !== undefined ? ` has reached ${Math.round(move.utilization)}% of its 5-hour window` : " is past its 5-hour move threshold";
+	const windowLabel = plannedWindowLabelOf(move.windowId);
+	const reading = move.utilization !== undefined ? ` has reached ${Math.round(move.utilization)}% of its ${windowLabel} window` : ` is past its ${windowLabel} move threshold`;
 
 	const compacted = move.compacted
 		? `The session compacted on ${move.from.account}/${move.from.model} and continues on ${move.to.account}/${move.to.model}.`
@@ -405,6 +414,8 @@ export const beforeAgentStart = (
 	};
 
 	if (move.utilization !== undefined) {details.utilization = move.utilization;}
+
+	if (move.windowId !== undefined) {details.windowId = move.windowId;}
 
 	logRoutingEvent(details);
 

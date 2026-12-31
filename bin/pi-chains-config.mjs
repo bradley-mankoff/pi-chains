@@ -9,8 +9,10 @@
  * get prints { schema: "bar-config/1", source: "pi-chains", title, fields }:
  * one "roles" entries field (group "Chains"), one "chain.<role>" entries field
  * per role (model choice, thinking choice, seats choices, fast toggle) and one
- * "moveAt.<account>" number field per signed-in account (group "Move to the next login at",
- * 1 to 100 percent). An entry's model is named "provider/model", as
+ * "moveAt.<account>" number field per signed-in account, plus one for each weekly-watched
+ * pi login the usage reader names for these folders even when no auth.json entry names it
+ * (group "Move to the next login at", 1 to 100 percent; a weekly login defaults to 98 and its
+ * field's unit reads "percent of the week"). An entry's model is named "provider/model", as
  * a plain Chains entry names it; its seats are empty for a plain entry (the
  * model's own provider serves it) and the ordered accounts for a seat group.
  *
@@ -73,8 +75,11 @@
  * folder's auth.json, or one its models.json configures with its own apiKey
  * — so a catalogue model of a provider nobody signed in for is not offered,
  * and every model the Chains file itself already names counts as a choice.
- * Seat choices and move-at fields are the accounts signed in across those
- * folders, read from auth.json by provider name only. A credential is never
+ * Seat choices are the accounts signed in across those
+ * folders, read from auth.json by provider name only; move-at fields add every
+ * weekly-watched pi login the usage reader names for those folders (a Token Harbor login
+ * whose key stands in models.json, or Gemini known from the registered-model list or an
+ * installed agy), even when no auth.json entry names it. A credential is never
  * copied into a field, printed or written: auth.json values and any apiKey in
  * models.json are ignored outright, and the registered-model list carries
  * none to ignore.
@@ -105,6 +110,7 @@ import {
 	setOwn,
 } from "../lib/chains-rules.mjs";
 import { isObject, readJsonObject, writeFileInOneMove } from "../lib/files.mjs";
+import { getUsage } from "../lib/usage/reader.mjs";
 
 const SCHEMA = "bar-config/1";
 const SOURCE = "pi-chains";
@@ -303,16 +309,45 @@ const chainsModels = (file) => {
 };
 
 /**
- * What every given pi folder offers together: the models every folder knows
- * (with an API), the accounts signed in across the folders, and each account's
- * default move-at percent from what its providers' models speak. A folder
- * knows its registered-model list where one stands, and its models files
- * where none stands yet, so the intersection runs over whichever each folder
- * has. Every model the Chains file names is a choice beside those — unless
- * every given folder has a list, in which case a chains-only model is no
- * longer a choice and only the intersection stands.
+ * The pi login names whose usage-reader login watches its weekly window, as each login's
+ * provider part declares it: asked of the reader's saved answer only, starting no check and
+ * running no provider program, so showing a move-at field never asks a provider anything.
+ * A reader that cannot answer names no weekly login here, and every field then reads as it
+ * did from its models' APIs and base URLs alone.
  */
-const discover = (agentDirs, file) => {
+const weeklyWatchedAccountsOf = async (agentDirs) => {
+	try {
+		const document = await getUsage({ agentDirs, wait: false, startChecks: false });
+		const accounts = new Set();
+
+		for (const login of document.logins) {
+			if (login.watchWindowId !== "weekly") {
+				continue;
+			}
+
+			for (const piLogin of login.piLogins) {
+				accounts.add(piLogin);
+			}
+		}
+
+		return accounts;
+	} catch {
+		return new Set();
+	}
+};
+
+/**
+ * What every given pi folder offers together: the models every folder knows
+ * (with an API), the accounts signed in across the folders, the accounts a move-at field
+ * is offered for (the signed-in ones plus every weekly-watched pi login the reader names,
+ * `weeklyAccounts`), and each account's default move-at percent from what its providers'
+ * models speak (98 of the week where `weeklyAccounts` names the account). A folder knows
+ * its registered-model list where one stands, and its models files where none stands yet, so the intersection runs over
+ * whichever each folder has. Every model the Chains file names is a choice beside those
+ * — unless every given folder has a list, in which case a chains-only model is no longer
+ * a choice and only the intersection stands.
+ */
+const discover = (agentDirs, file, weeklyAccounts = new Set()) => {
 	const folders = agentDirs.map(folderKnowledge);
 	const everyFolderHasList = folders.length > 0 && folders.every((folder) => folder.hasRegisteredModelList);
 	const modelApis = new Map();
@@ -337,16 +372,21 @@ const discover = (agentDirs, file) => {
 
 	const accountSet = new Set(folders.flatMap((folder) => folder.accounts));
 	const accounts = [...accountSet].sort((left, right) => left.localeCompare(right));
+	// A weekly-watched login the reader names gets a move-at field even when no auth.json
+	// entry names it (Token Harbor by its models.json key, Gemini by its registered
+	// provider or an installed agy): the extension will move it early at 98, so the person
+	// must be able to change that here. Seat choices stay the signed-in accounts above.
+	const moveAtAccounts = [...new Set([...accountSet, ...weeklyAccounts])].sort((left, right) => left.localeCompare(right));
 	const modelChoices = [...modelApis.keys()].sort((left, right) => left.localeCompare(right));
 
 	const defaultMoveAt = (account) => {
 		const apis = folders.flatMap((folder) => [...(folder.providerApis.get(account) ?? [])]);
 		const baseUrls = folders.flatMap((folder) => [...(folder.providerBaseUrls.get(account) ?? [])]);
 
-		return defaultMoveAtPercent(apis, baseUrls);
+		return defaultMoveAtPercent(apis, baseUrls, weeklyAccounts.has(account) ? "weekly" : undefined);
 	};
 
-	return { modelApis, modelChoices, accounts, defaultMoveAt };
+	return { modelApis, modelChoices, accounts, moveAtAccounts, defaultMoveAt, weeklyAccounts };
 };
 
 /** A role of the Chains file: any top-level key but the reserved one whose value is its Chain list. */
@@ -486,7 +526,7 @@ const getDocument = (file, discovery, projectScope = false) => {
 		});
 	}
 
-	for (const account of projectScope ? [] : discovery.accounts) {
+	for (const account of projectScope ? [] : discovery.moveAtAccounts) {
 		const stored = thresholds[account];
 		const value = isPercent(stored) ? stored : discovery.defaultMoveAt(account);
 
@@ -497,7 +537,7 @@ const getDocument = (file, discovery, projectScope = false) => {
 			group: "Move to the next login at",
 			min: 1,
 			max: 100,
-			unit: "percent",
+			unit: discovery.weeklyAccounts?.has(account) === true ? "percent of the week" : "percent",
 			value,
 		});
 	}
@@ -774,7 +814,7 @@ const applySet = (file, discovery, values, scope) => {
 	// Mac-only, so project scope offers no account one.
 	const projectScope = scope.scope === "project";
 	const macFile = projectScope ? scope.macFile : undefined;
-	const offeredMoveAtAccounts = projectScope ? [] : discovery.accounts;
+	const offeredMoveAtAccounts = projectScope ? [] : discovery.moveAtAccounts;
 	const currentRoles = managedRoles(file);
 	let finalRoles = currentRoles;
 
@@ -977,7 +1017,7 @@ const writeChainsFile = (path, file) => {
 	writeFileInOneMove(target, `${JSON.stringify(file, null, 2)}\n`);
 };
 
-const main = () => {
+const main = async () => {
 	const parsed = parseArgs(process.argv.slice(2));
 
 	if ("problem" in parsed) {
@@ -1025,7 +1065,9 @@ const main = () => {
 	}
 
 	const inProjectScope = projectPath !== undefined;
-	const discovery = discover(parsed.agentDirs, effectiveFile);
+	// Move-at fields are Mac-only, so a project-scope run never needs the reader's answer.
+	const weeklyAccounts = inProjectScope ? new Set() : await weeklyWatchedAccountsOf(parsed.agentDirs);
+	const discovery = discover(parsed.agentDirs, effectiveFile, weeklyAccounts);
 
 	if (parsed.command === "get") {
 		// Shown with skipped entries left out in both scopes: in project
@@ -1073,7 +1115,7 @@ const main = () => {
 			}
 
 			printedFile = effectiveChainsFile(read.file, minimal);
-			printedDiscovery = discover(parsed.agentDirs, printedFile);
+			printedDiscovery = discover(parsed.agentDirs, printedFile, weeklyAccounts);
 		}
 	} catch {
 		refuse(null, "The Chains file could not be written, so nothing was changed.");
@@ -1082,4 +1124,4 @@ const main = () => {
 	print(getDocument(withValidEntriesOnly(printedFile), printedDiscovery, inProjectScope));
 };
 
-main();
+await main();

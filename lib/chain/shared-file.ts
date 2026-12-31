@@ -3,8 +3,10 @@
  * every pi session on the Mac, whatever its agent folder. It is a JSON object whose "accounts"
  * holds each used-up provider, when it resets and when it was last tried,
  * { "accounts": { "codex-a": { "resetsAt": "...", "triedAt": "..." } } }, whose "planned" holds
- * each account past its 5-hour threshold, when that window resets and the reading that marked
- * it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } }, whose "unavailable"
+ * each account past its watched window's threshold, when that window resets and the reading
+ * that marked it, { "planned": { "codex-a": { "resetsAt": "...", "utilization": 95 } } } (a weekly
+ * mark also names its window, { "windowId": "weekly" }; a five-hour mark carries none and reads
+ * as the five-hour window it is), whose "unavailable"
  * holds each login and model its provider refused as does-not-exist or lack-access, with when
  * the seat was last tried, { "unavailable": { "test/alpha": { "triedAt": "..." } } }, and whose
  * "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt was
@@ -72,8 +74,8 @@ type StoredMark = { resetsAt: string; triedAt: string; resetSource?: ResetSource
 
 export type Marks = Record<string, Mark>;
 
-/** An account past its 5-hour move threshold: when the window resets, and the reading in percent that marked it. */
-export type PlannedMark = { resetsAt: number; utilization?: number };
+/** An account past its watched window's move threshold: when the window resets, the reading in percent that marked it, and "weekly" where the weekly window marked it (absent on a five-hour mark — including one written before the field existed — which reads as the five-hour window). */
+export type PlannedMark = { resetsAt: number; utilization?: number; windowId?: string };
 
 /** When a seat its provider refused was last tried, in epoch milliseconds. An unavailable mark carries no reset time, because the provider names none. */
 export type UnavailableMark = { triedAt?: number };
@@ -215,8 +217,14 @@ const readPlannedMark = (value: unknown): PlannedMark | undefined => {
 	if (!Number.isFinite(resetsAt)) {return undefined;}
 
 	const utilization = typeof value.utilization === "number" && Number.isFinite(value.utilization) ? value.utilization : undefined;
+	const windowId = value.windowId === "five_hour" || value.windowId === "weekly" ? value.windowId : undefined;
+	const mark: PlannedMark = { resetsAt };
 
-	return utilization === undefined ? { resetsAt } : { resetsAt, utilization };
+	if (utilization !== undefined) {mark.utilization = utilization;}
+
+	if (windowId !== undefined) {mark.windowId = windowId;}
+
+	return mark;
 };
 
 export const plannedMarksOf = (file: SharedFile) => {
@@ -256,7 +264,10 @@ export const unavailableMarksOf = (file: SharedFile) => {
 	return unavailable;
 };
 
-/** Whether an account carries a planned mark whose 5-hour window has not yet reset. */
+/** The watched window a planned mark came from, in the words a planned-move note and a held-back line use: "weekly" where the mark names the weekly window, otherwise the five-hour one (the absent field's meaning). The one place that choice is worded, so the note and the line cannot disagree. */
+export const plannedWindowLabelOf = (windowId: string | undefined): string => (windowId === "weekly" ? "weekly" : "five-hour");
+
+/** Whether an account carries a planned mark whose watched window has not yet reset. */
 export const isPlanned = (planned: PlannedMarks, account: string, now: number): boolean =>
 	planned[account] !== undefined && planned[account].resetsAt > now;
 
@@ -364,7 +375,7 @@ export const clearUnavailableMark = (key: string, mode?: ExtensionContext["mode"
  * planned marks whose reset time has passed. Returns whether the account had no live planned mark
  * already, so the caller logs a mark being set once, not on every reading past the threshold.
  */
-export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"]): boolean => {
+export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"], windowId?: string): boolean => {
 	const file = readAccountsFile(mode);
 	const planned = isObject(file.planned) ? { ...file.planned } : {};
 	const now = Date.now();
@@ -378,7 +389,12 @@ export const setPlannedMark = (account: string, resetsAt: number, utilization: n
 		if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
 	}
 
-	planned[account] = { resetsAt: new Date(resetsAt).toISOString(), utilization };
+	// Only a weekly mark names its window: the five-hour window is the default every reader of
+	// the file already assumes, so a five-hour mark keeps the shape it always had.
+	planned[account] =
+		windowId === "weekly"
+			? { resetsAt: new Date(resetsAt).toISOString(), utilization, windowId }
+			: { resetsAt: new Date(resetsAt).toISOString(), utilization };
 	writeSharedFile({ ...file, planned });
 
 	return !wasPlanned;

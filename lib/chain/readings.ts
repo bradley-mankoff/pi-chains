@@ -5,8 +5,9 @@
  * part of pi-chains that asks a provider for usage or runs a maker's own usage program,
  * and this part holds no usage service's address and reads no other program's saved file.
  *
- * An account can also carry a planned mark, which means its five-hour window is nearly spent
- * rather than spent. Every Claude answer reports that window through pi's
+ * An account can also carry a planned mark, which means its watched window (its five-hour
+ * window for most logins, its week for a weekly-watched one) is nearly spent rather than
+ * spent. Every Claude answer reports that window through pi's
  * after_provider_response event, and a Codex answer over HTTP does too: Claude through
  * pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a fraction,
  * 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
@@ -53,7 +54,7 @@
  * its settle, when shutdown would stop the check before it saved anything, and a held login
  * can be let back by the later good check that reads lower. When such a check lands, its
  * reading is applied and the footer status redrawn then, not at the next message. A
- * five-hour number at or above its threshold sets the
+ * watched-window number at or above its threshold sets the
  * account's planned mark however old it is, until its window resets (the mark's own reset
  * time) or a later good reading below the threshold clears it; an old low number — one
  * checked more than a minute ago, when the reader would check again — clears nothing and
@@ -61,11 +62,13 @@
  * time than its own, so an answer's fresh numbers are not overwritten by an earlier check
  * whose save landed after them.
  *
- * A five-hour reading is handed on, through the callback its caller passes in, to early
+ * A watched-window reading is handed on, through the callback its caller passes in, to early
  * moves (lib/chain/early-moves.ts), which sets or clears the account's planned mark from it
  * against its threshold; this part records the reading itself and publishes nothing, and
  * every caller of the callback path republishes the footer's usage status afterwards.
- * Weekly and monthly windows never write a planned mark in this part.
+ * The unwatched window never writes a planned mark in this part: a weekly number on a
+ * five-hour login and a five-hour number on a weekly login are footer numbers only, and a
+ * monthly one is never watched.
  */
 import { CLAUDE_APIS, CODEX_API, defaultMoveAtPercent } from "../chains-rules.mjs";
 import { isObject } from "../files.mjs";
@@ -108,19 +111,21 @@ export type LastRoutedHolder = { current: RoutedRequest | undefined };
 export type WindowReading = { percent: number; resetsAt: number; givenResetsAt: number | null; checkedAt: number };
 
 /**
- * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
- * against. Planned moves keep following the five-hour window alone.
+ * One watched-window reading: a window reading plus `threshold`, the planned-move percent it
+ * is judged against, and `windowId`, the window it came from (`five_hour` or `weekly`, as the
+ * login's provider part declares). Only the watched window's reading writes a planned mark.
  */
-export type FiveHourReading = WindowReading & { threshold: number };
+export type WatchedReading = WindowReading & { threshold: number; windowId: string };
 
 /**
- * One weekly (7-day) reading: a window reading with no move threshold. It never writes a
- * planned mark and is read only so the footer status can show whichever window is more used.
+ * One weekly (7-day) reading: a window reading read so the footer status can show whichever
+ * window is more used. It carries a move `threshold` only where the login's provider part
+ * declares the weekly window the watched one, and only then does it write a planned mark.
  */
-export type WeeklyReading = WindowReading;
+export type WeeklyReading = WindowReading & { threshold?: number };
 
 /** Both windows one provider answer (or usage check) reports, each read on its own so either can be absent without losing the other. */
-export type AnswerReadings = { fiveHour: FiveHourReading | undefined; weekly: WeeklyReading | undefined };
+export type AnswerReadings = { fiveHour: WatchedReading | undefined; weekly: WeeklyReading | undefined };
 
 /** ANSI escapes for the status text: a fg color by band, gray for unknown, and the reset that ends either. Orange has no standard ANSI code, so it takes the 256-color palette's. */
 export const ANSI_RESET = "\u001b[0m";
@@ -326,20 +331,20 @@ const readingsFromAnswerHeaders = (
 		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
 
 		return {
-			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-5h-reset"]) ?? null, checkedAt: now, threshold },
+			fiveHour: fiveHourUtilization === undefined ? undefined : { percent: claudePercentOf(fiveHourUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-5h-reset"], now), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-5h-reset"]) ?? null, checkedAt: now, threshold, windowId: "five_hour" },
 			weekly: weeklyUtilization === undefined ? undefined : { percent: claudePercentOf(weeklyUtilization), resetsAt: resetOf(headers["anthropic-ratelimit-unified-7d-reset"], now, WEEK_MS), givenResetsAt: resetNamedOf(headers["anthropic-ratelimit-unified-7d-reset"]) ?? null, checkedAt: now },
 		};
 	}
 
 	if (api === CODEX_API) {
-		let fiveHour: FiveHourReading | undefined;
+		let fiveHour: WatchedReading | undefined;
 		let weekly: WeeklyReading | undefined;
 
 		// An answer's reading carries a reset time even where the headers name none: one
 		// window out, as it always has. A refusal's windows take no such default (see
 		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
 		for (const window of codexWindowsOf(rawHeaders)) {
-			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, givenResetsAt: window.resetsAt ?? null, checkedAt: now, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
+			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, givenResetsAt: window.resetsAt ?? null, checkedAt: now, threshold: accountThreshold ?? defaultMoveAtPercent([api], []), windowId: "five_hour" };}
 
 			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS, givenResetsAt: window.resetsAt ?? null, checkedAt: now };}
 		}
@@ -356,7 +361,7 @@ const readingsFromAnswerHeaders = (
  * (fiveHourReadingOf). Beside each map stands the check time of the reading it holds, so a
  * reading from the reader never replaces a newer one already applied here.
  */
-const fiveHourReadings = new Map<string, FiveHourReading>();
+const fiveHourReadings = new Map<string, WatchedReading>();
 
 /** Each account's latest weekly reading in this pi process, keyed by account, from the same sources as the five-hour one (weeklyReadingOf). */
 const weeklyReadings = new Map<string, WeeklyReading>();
@@ -383,8 +388,8 @@ const recordAnswerReadings = (readings: AnswerReadings, account: string, now: nu
 	}
 };
 
-/** Applying one five-hour reading to its account's planned mark: early moves' set-or-clear, passed in by the caller so this part records readings without importing early moves (which imports this part's reading types). */
-export type ApplyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext) => void;
+/** Applying one watched-window reading to its account's planned mark: early moves' set-or-clear, passed in by the caller so this part records readings without importing early moves (which imports this part's reading types). */
+export type ApplyPlannedMark = (reading: WatchedReading, attribution: ReadingAttribution, captured: CapturedContext) => void;
 
 /** How old a saved reading may be and still clear a planned mark, in milliseconds: the reader's own minute, after which the next ask checks the login again. */
 const READER_FRESH_MS = 60_000;
@@ -397,7 +402,7 @@ const TOKEN_HARBOR_ALLOWANCE_WAIT_MS = 5000;
  * here, from its answers' headers or from the usage reader. A reading whose reset time has
  * passed is still returned; the caller reads it as unknown.
  */
-export const fiveHourReadingOf = (account: string): FiveHourReading | undefined => fiveHourReadings.get(account);
+export const fiveHourReadingOf = (account: string): WatchedReading | undefined => fiveHourReadings.get(account);
 
 /**
  * The weekly reading an account's footer status uses, from the same sources as the five-hour
@@ -409,8 +414,12 @@ export const weeklyReadingOf = (account: string): WeeklyReading | undefined => w
  * One account to ask the usage reader about: the account this extension knows it by (a pi
  * login name, as the reader's answer names the pi logins behind each of its logins), the
  * API its models speak (carried beside the account name so the reader can answer for a
- * login a folder names otherwise, where its provider part declares that API), its move
- * threshold, who its readings are attributed to when they write a planned mark, and
+ * login a folder names otherwise, where its provider part declares that API), the base URL
+ * its models use (carried so the default move percent is decided by the same
+ * defaultMoveAtPercent the settings program uses, OpenCode Go by base URL included), its own move
+ * threshold from the Chains file's "accounts" key (undefined when that file names none, so
+ * the default is decided from the reader login's watched window when its answer is applied),
+ * who its readings are attributed to when they write a planned mark, and
  * whether a caller that knows the login is held back by a standing planned mark asks for
  * a due check beside the work. Built by the callers that know the account's models (the
  * router, the footer prediction, an answer's own attribution); whether an ask starts a
@@ -420,7 +429,9 @@ export const weeklyReadingOf = (account: string): WeeklyReading | undefined => w
 export type ReaderLoginQuery = {
 	account: string;
 	api: string;
-	threshold: number;
+	baseUrl: string;
+	/** The account's own move threshold from "accounts", or undefined when the Chains file names none for it. */
+	threshold: number | undefined;
 	attribution: ReadingAttribution;
 	startCheck: boolean;
 };
@@ -444,9 +455,10 @@ export type ReaderLoginQuery = {
  * this ask applies holds back — are read off the reader's answer in
  * applySavedReaderReadings.
  */
-export const readerQueryForAccount = (account: string, api: string, threshold: number, attribution: ReadingAttribution): ReaderLoginQuery => ({
+export const readerQueryForAccount = (account: string, api: string, baseUrl: string, threshold: number | undefined, attribution: ReadingAttribution): ReaderLoginQuery => ({
 	account,
 	api,
+	baseUrl,
 	threshold,
 	attribution,
 	startCheck: false,
@@ -494,20 +506,26 @@ const readerWindowReadingOf = (window: DocumentLogin["windows"][number], windowM
 /**
  * Apply one reader login's saved numbers for one account: each window becomes the account's
  * latest reading of its window here unless a newer-checked reading was already applied, and
- * the five-hour one's planned mark applies through the caller's callback. A five-hour number
- * at or above the threshold sets the mark however old it is (its window's reset time ends
- * it), while a low number clears the mark only when it was checked within the reader's
- * minute: an old low number starts nothing and clears nothing, so a login held back by a
- * high number is not let back early by a stale low one while checks fail. A window already
- * reset writes no mark. The check state the reader reports changes none of this: a failed
- * check keeps its last good numbers with their own times, and those times decide, exactly
- * as a good check's do. Returns whether either window's reading changed from the one
- * already applied here — in its percent, its reset or the time it was checked, the last
- * because a good check that reads the same numbers again still ends the age the footer
- * shows for them — so a caller waiting on a check redraws the footer only then.
+ * the watched window's planned mark applies through the caller's callback. Which window is
+ * watched is the login's provider part declaration (`login.watchWindowId`), never read off
+ * this reply: a five-hour login's weekly number and a weekly login's five-hour number are
+ * recorded for the footer alone and write no mark, so a window briefly missing from one
+ * reply never turns a five-hour login into a weekly-only one. The threshold is the account's
+ * own from "accounts" when the query carries one, else the default for the watched window
+ * (98 for the week). A watched number at or above the threshold sets the mark however old it
+ * is (its window's reset time ends it), while a low number clears the mark only when it was
+ * checked within the reader's minute: an old low number starts nothing and clears nothing,
+ * so a login held back by a high number is not let back early by a stale low one while
+ * checks fail. A window already reset writes no mark. The check state the reader reports
+ * changes none of this: a failed check keeps its last good numbers with their own times, and
+ * those times decide, exactly as a good check's do. Returns whether either window's reading
+ * changed from the one already applied here — in its percent, its reset or the time it was
+ * checked, the last because a good check that reads the same numbers again still ends the
+ * age the footer shows for them — so a caller waiting on a check redraws the footer only then.
  */
 const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): boolean => {
 	let changed = false;
+	const threshold = query.threshold ?? defaultMoveAtPercent([query.api], [query.baseUrl], login.watchWindowId);
 	const fiveWindow = login.windows.find((window) => window.id === "five_hour");
 
 	if (fiveWindow !== undefined) {
@@ -518,13 +536,13 @@ const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, capture
 			const reading = readerWindowReadingOf(fiveWindow, FIVE_HOUR_MS);
 			const previous = fiveHourReadings.get(query.account);
 
-			fiveHourReadings.set(query.account, { ...reading, threshold: query.threshold });
+			fiveHourReadings.set(query.account, { ...reading, threshold, windowId: "five_hour" });
 			fiveHourSeenAt.set(query.account, checkedAt);
 
 			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt || previous.checkedAt !== reading.checkedAt) {changed = true;}
 
-			if (reading.resetsAt > now && (reading.percent >= query.threshold || now - checkedAt <= READER_FRESH_MS)) {
-				applyPlannedMark({ ...reading, threshold: query.threshold }, query.attribution, captured);
+			if (login.watchWindowId === "five_hour" && reading.resetsAt > now && (reading.percent >= threshold || now - checkedAt <= READER_FRESH_MS)) {
+				applyPlannedMark({ ...reading, threshold, windowId: "five_hour" }, query.attribution, captured);
 			}
 		}
 	}
@@ -539,10 +557,14 @@ const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, capture
 			const reading = readerWindowReadingOf(weeklyWindow, WEEK_MS);
 			const previous = weeklyReadings.get(query.account);
 
-			weeklyReadings.set(query.account, reading);
+			weeklyReadings.set(query.account, login.watchWindowId === "weekly" ? { ...reading, threshold } : reading);
 			weeklySeenAt.set(query.account, checkedAt);
 
 			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt || previous.checkedAt !== reading.checkedAt) {changed = true;}
+
+			if (login.watchWindowId === "weekly" && reading.resetsAt > now && (reading.percent >= threshold || now - checkedAt <= READER_FRESH_MS)) {
+				applyPlannedMark({ ...reading, threshold, windowId: "weekly" }, query.attribution, captured);
+			}
 		}
 	}
 
@@ -687,9 +709,12 @@ export const applySavedReaderReadings = async (
 	const flagged = queries.filter((query) => {
 		if (options.startDueChecks === true || query.startCheck || readerLoginOf(document, query)?.checkOnAsk === true) {return true;}
 
-		const held = fiveHourReadings.get(query.account);
+		// The login held back by the number this ask just applied: its watched window's
+		// reading, at or above the threshold that reading was judged against.
+		const held =
+			readerLoginOf(document, query)?.watchWindowId === "weekly" ? weeklyReadings.get(query.account) : fiveHourReadings.get(query.account);
 
-		return held !== undefined && held.resetsAt > Date.now() && held.percent >= query.threshold;
+		return held !== undefined && held.threshold !== undefined && held.resetsAt > Date.now() && held.percent >= held.threshold;
 	});
 
 	if (flagged.length === 0) {return;}
@@ -805,8 +830,9 @@ export const tokenHarborAllowanceFromReader = async (account: string): Promise<T
 
 /**
  * Apply one answer's own readings for the account the router sent the request to: each becomes
- * that account's latest reading of its window, the five-hour one's planned mark applies (a
- * weekly reading never writes one). `recordProviderResponse` redraws the footer status from
+ * that account's latest reading of its window, the five-hour one's planned mark applies (an
+ * answer's weekly reading never writes one here: the logins whose answers this part reads
+ * from headers watch their five-hour window). `recordProviderResponse` redraws the footer status from
  * both together, so its choice between the windows sees the same answer's two readings at once.
  */
 const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttribution, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): void => {
@@ -821,7 +847,7 @@ const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttri
  * time, and how to redraw the session's footer status. `publishStatus` is called where the
  * footer status would be published from this answer's own readings at once, and again when
  * a background reader ask settles with numbers of its own. `applyPlannedMark` is early
- * moves' set-or-clear for a five-hour reading (lib/chain/early-moves.ts).
+ * moves' set-or-clear for a watched-window reading (lib/chain/early-moves.ts).
  */
 export type ProviderResponseDetails = {
 	routed: RoutedAnswer;
@@ -834,9 +860,9 @@ export type ProviderResponseDetails = {
 	applyPlannedMark: ApplyPlannedMark;
 };
 
-/** The reader query for one routed account: its pi login name and spoken API, its threshold, and the answer's own attribution. */
+/** The reader query for one routed account: its pi login name and spoken API, its own threshold from "accounts" (undefined when that file names none, so the reader login's watched window decides the default), and the answer's own attribution. */
 const readerQueryOf = (routed: RoutedAnswer, moveThresholds: MoveThresholds): ReaderLoginQuery =>
-	readerQueryForAccount(routed.account, routed.api, moveThresholds[routed.account] ?? defaultMoveAtPercent([routed.api], [routed.baseUrl]), routed);
+	readerQueryForAccount(routed.account, routed.api, routed.baseUrl, moveThresholds[routed.account], routed);
 
 /**
  * Record an answer whose login's part carries no readable numbers: on a successful answer

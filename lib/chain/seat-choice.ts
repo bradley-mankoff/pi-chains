@@ -114,6 +114,7 @@ import {
 	marksOf,
 	peekSeatTurn,
 	plannedMarksOf,
+	plannedWindowLabelOf,
 	readAccountsFile,
 	readTurn,
 	sessionKeyOf,
@@ -872,7 +873,7 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 		return heldBackWording(limitKey, mark, "about");
 	}
 
-	if (isPlannedBlocked(planned, marks, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
+	if (isPlannedBlocked(planned, marks, limitKey, now)) {return `${account} is near its ${plannedWindowLabelOf(planned[limitKey].windowId)} limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
 	return `${account} is unavailable`;
 };

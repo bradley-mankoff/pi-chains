@@ -114,6 +114,7 @@ type RoutingLine = {
 	resetSource?: string;
 	rawReason?: string;
 	utilization?: number;
+	windowId?: string;
 	serviceTier?: string;
 };
 
@@ -350,6 +351,8 @@ type Options = {
 	readerUsage?: JsonValue;
 	/** The reply a stand-in `muse` program prints for `muse usage --json`, kept in a payload file the program re-reads each run, for a test that rewrites Muse Code's percent mid-session. */
 	museUsage?: JsonValue;
+	/** The reply a stand-in `agy` program prints for `agy usage --json`, kept in a payload file the program re-reads each run, for a test that gives Gemini its weekly percent. */
+	agyUsage?: JsonValue;
 	/** The payload the stand-in provider part's service answers with (its five-hour percent and reset), kept in a file the test provider re-reads each fetch. */
 	standinUsage?: { percentUsed: number; resetsAt: string };
 	/** The payload Token Harbor's allowance check returns, written for the test provider to answer with: plan_exhausted, exhausted, reset_at. */
@@ -424,6 +427,10 @@ type Workspace = {
 	museProgram?: string;
 	/** The payload file the stand-in `muse` re-reads on each run, when a test sets one. */
 	museUsageFile?: string;
+	/** The stand-in `agy` program the reader runs, when a test sets one. */
+	agyProgram?: string;
+	/** The payload file the stand-in `agy` re-reads on each run, when a test sets one. */
+	agyUsageFile?: string;
 	/** The payload file the stand-in provider part's service answers from, when a test sets one. */
 	standinUsageFile?: string;
 	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
@@ -450,7 +457,7 @@ const routingPath = (workspace: Workspace): string =>
 	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "routing.jsonl");
 
 /** One planned mark's time and reading, as the shared file holds them. */
-type PlannedMark = { resetsAt: string; utilization?: number };
+type PlannedMark = { resetsAt: string; utilization?: number; windowId?: string };
 
 /** One unavailable mark's last-tried time, as the shared file holds it. */
 type UnavailableMark = { triedAt?: string };
@@ -806,6 +813,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
 		museProgram: undefined,
 		museUsageFile: undefined,
+		agyProgram: undefined,
+		agyUsageFile: undefined,
 		standinUsageFile: undefined,
 		pickModel: options.pickModel,
 		pickThinking: options.pickThinking,
@@ -879,6 +888,14 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		chmodSync(workspace.museProgram, 0o755);
 	}
 
+	if (options.agyUsage !== undefined) {
+		workspace.agyUsageFile = join(dir, "agy-usage-payload.json");
+		writeFileSync(workspace.agyUsageFile, JSON.stringify(options.agyUsage));
+		workspace.agyProgram = join(dir, "agy-stand-in");
+		writeFileSync(workspace.agyProgram, `#!/bin/sh\ncat '${workspace.agyUsageFile}'\n`);
+		chmodSync(workspace.agyProgram, 0o755);
+	}
+
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
 
 	// Planted credentials no real service is ever asked with: the fixture provider answers
@@ -897,6 +914,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		options.openCodeGoUsageHangs ||
 		options.tokenHarborAllowance !== undefined ||
 		options.museUsage !== undefined ||
+		options.agyUsage !== undefined ||
 		options.standinUsage !== undefined
 	) {
 		const tokenExpires = Date.now() + 7 * 24 * 3_600_000;
@@ -1061,7 +1079,7 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	env.PI_CHAINS_CODEX_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/codex` : "http://127.0.0.1:0/codex";
 	env.PI_CHAINS_OPENROUTER_USAGE_URL = "http://127.0.0.1:0/openrouter";
 	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
-	env.PI_CHAINS_AGY_PROGRAM = join(workspace.dir, "no-agy-program");
+	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
 	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
 
 	// A stand-in provider part stands in the reader only where a test set one (pi-chains-okq.24.14):
@@ -1599,6 +1617,8 @@ const readPlannedMarks = (path: string): Record<string, PlannedMark> => {
 			const planned: PlannedMark = { resetsAt: mark.resetsAt };
 
 			if ("utilization" in mark && typeof mark.utilization === "number") {planned.utilization = mark.utilization;}
+
+			if ("windowId" in mark && typeof mark.windowId === "string") {planned.windowId = mark.windowId;}
 
 			return [[account, planned]];
 		}),
@@ -4644,6 +4664,37 @@ test("a spent Pass allowance holds back only Token Harbor's Pass models, and a :
 	assert.equal(run.accounts.tokenharbor, resetAt);
 });
 
+test("with the Token Harbor Pass at 98 percent, the Pass models are held back by a weekly planned mark but a :free model on the same login takes the next message (pi-chains-okq.24.8)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "tokenharbor/muse-ember-1.1", thinking: "high" },
+				{ model: "tokenharbor/subq-savant-1.4:free", thinking: "high" },
+				{ model: "test/beta", thinking: "max" },
+			],
+		}),
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 98, plan_exhausted: false, exhausted: false, reset_at: resetAt }),
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["tokenharbor", "subq-savant-1.4:free", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["tokenharbor"]);
+		assert.equal(run.plannedMarks.tokenharbor.utilization, 98);
+		assert.equal(run.plannedMarks.tokenharbor.windowId, "weekly");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a failed Token Harbor request while the allowance check says neither allowance is spent is an ordinary failure, marking nothing (pi-chains-okq.14.1)", () => {
 	const workspace = makeWorkspace({
 		chainsFile: JSON.stringify({
@@ -6882,6 +6933,28 @@ test("a signed-out seat whose Chain's other seats carry planned blocks fails onc
 	assert.match(line, /codex-a .*near its five-hour limit/);
 	assert.match(line, /codex-b .*near its five-hour limit/);
 	assert.match(line, /claude-bridge failed with: OAuth session expired/);
+});
+
+test("a seat held back by a weekly planned mark is named by its weekly limit in the line that ends the turn (pi-chains-okq.24.8)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "claude-bridge/opus", thinking: "high" },
+				{ model: "antigravity/gemini-helium-xhigh", thinking: "high" },
+			],
+		}),
+		plannedAccounts: { antigravity: { resetsAt: inAnHour(), utilization: 98, windowId: "weekly" } },
+		failures: { "claude-bridge/opus": "OAuth session expired" },
+		settings: { retry: { enabled: false } },
+		expectFailure: true,
+	});
+
+	assertReached(run, [["claude-bridge", "opus", "high"]]);
+	const lines = run.stderr.split("\n").filter((text) => text.includes("is unavailable right now"));
+
+	assert.equal(lines.length, 1, run.stderr);
+	assert.match(lines[0], /antigravity .*near its weekly limit/);
+	assert.doesNotMatch(lines[0], /antigravity .*five-hour/);
 });
 
 test("a second prompt whose only untried seat is cooling from the first makes one failed request and ends with the plain line, not a retry of the seat that failed", () => {
@@ -9145,6 +9218,25 @@ test("a Claude answer whose 7-day window is at 99 percent but its 5-hour window 
 	assert.deepEqual(run.plannedMarks, {});
 });
 
+test("a Claude answer at 99 percent of its week with its five-hour window missing from the reply writes no planned mark, and the person's next message stays on that account (pi-chains-okq.24.8)", () => {
+	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
+
+	const run = runPi(["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], {
+		chainsFile: claudeChain,
+		headers: {
+			// Only the weekly window arrives: no five-hour header at all, as a reply that leaves it out does.
+			"claude-bridge/opus": claudeWeekly(0.99, weeklyResetSeconds),
+		},
+	});
+
+	assertReached(run, [
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+		["claude-bridge", "opus", "high"],
+	]);
+	assert.deepEqual(run.plannedMarks, {});
+});
+
 test("a Claude answer at 95 percent of its 5-hour window writes a planned mark, the same turn stays on that account, and the person's next message goes to the next entry", () => {
 	const resetSeconds = plannedResetSeconds();
 
@@ -9518,6 +9610,152 @@ test("a print-mode session on Muse Code learns its usage and the next print run 
 
 		assertReached(second, [["claude-bridge", "opus", "high"]]);
 		assert.deepEqual(Object.keys(second.plannedMarks), ["meta-muse"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+/** One stand-in `agy usage --json` reply: its weekly bucket at the percent given, resetting then, as the captured fixture in tests/usage.test.ts shapes it. */
+const agyPayload = (percentUsed: number, resetsAtMs: number) => ({
+	status: "SUCCESS",
+	command: {
+		name: "usage",
+		data: {
+			groups: [
+				{
+					name: "Gemini Models",
+					buckets: [{ id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 - percentUsed / 100, reset_time: new Date(resetsAtMs).toISOString() }],
+				},
+			],
+		},
+	},
+});
+
+const geminiChain = (accounts?: Record<string, number>): string => {
+	const work = [
+		{ model: "antigravity/gemini-helium-xhigh", thinking: "high" },
+		{ model: "claude-bridge/opus", thinking: "high" },
+	];
+
+	return accounts === undefined ? JSON.stringify({ work }) : JSON.stringify({ work, accounts });
+};
+
+test("a session on Gemini at 98 percent of its week asks pi-cached-compaction and moves to the next seat, its planned mark naming the weekly window (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		agyUsage: agyPayload(98, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"], { beforeModelChange: "record" });
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		const events = eventsHeardIn(workspace);
+
+		assert.equal(events.length, 1, JSON.stringify(events));
+		assert.deepEqual(events[0].from, { provider: "antigravity", id: "gemini-helium-xhigh" });
+		assert.deepEqual(events[0].to, { provider: "claude-bridge", id: "opus" });
+		assert.deepEqual(Object.keys(run.plannedMarks), ["antigravity"]);
+		assert.equal(run.plannedMarks.antigravity.utilization, 98);
+		assert.equal(run.plannedMarks.antigravity.windowId, "weekly");
+		const notes = run.session.filter((entry) => entry.type === "custom_message");
+
+		assert.equal(notes.length, 1, JSON.stringify(run.session.map((entry) => entry.type)));
+		assert.match(notes[0].content ?? "", /antigravity/);
+		assert.match(notes[0].content ?? "", /98% of its weekly window/);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a session on Gemini at 97 percent of its week stays on that login and writes no planned mark (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		agyUsage: agyPayload(97, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+
+		// The check really landed with its 97 percent, so staying is the threshold at work, not a number never read.
+		const saved: unknown = JSON.parse(readFileSync(readerStatePathOf(workspace), "utf8"));
+
+		assert.ok(isJsonObject(saved) && "logins" in saved && isJsonObject(saved.logins) && "gemini" in saved.logins);
+
+		const geminiLogin: unknown = saved.logins.gemini;
+
+		assert.ok(isJsonObject(geminiLogin) && "windows" in geminiLogin && Array.isArray(geminiLogin.windows));
+
+		const weekly = geminiLogin.windows.find((window) => isJsonObject(window) && "id" in window && window.id === "weekly");
+
+		assert.ok(isJsonObject(weekly) && "percentUsed" in weekly);
+		assert.equal(weekly.percentUsed, 97);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("with 90 set for the Gemini login in the Chains file, a session at 90 percent of its week moves to the next seat (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain({ antigravity: 90 }),
+		agyUsage: agyPayload(90, resetsAtMs),
+		silentLogins: ["antigravity"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
+
+		assertReached(run, [
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["antigravity", "gemini-helium-xhigh", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["antigravity"]);
+		assert.equal(run.plannedMarks.antigravity.utilization, 90);
+		assert.equal(run.plannedMarks.antigravity.windowId, "weekly");
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a Gemini login held back by a weekly planned mark is used again when a later good reader check reads lower (pi-chains-okq.24.8)", () => {
+	const resetsAtMs = Date.now() + 3 * 24 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: geminiChain(),
+		plannedAccounts: { antigravity: { resetsAt: new Date(resetsAtMs).toISOString(), utilization: 98, windowId: "weekly" } },
+		readerUsage: readerUsageFile({
+			gemini: readerSavedLogin("gemini", ["antigravity"], [readerWindow("weekly", 10, resetsAtMs)]),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [["antigravity", "gemini-helium-xhigh", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

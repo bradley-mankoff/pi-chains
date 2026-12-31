@@ -14,8 +14,9 @@
  * readings change. Weekly readings come from the same sources as five-hour ones, all of
  * them the usage reader's numbers: the 7-day headers of a Claude answer, the 10,080-minute
  * window of a Codex answer, or a reader check's weekly window. Planned
- * moves keep following the five-hour window alone; a weekly reading never writes a planned
- * mark. The account follows the model in use. On a Chain role the two footer texts change
+ * moves follow each login's watched window alone, so a weekly reading on a five-hour login
+ * never writes a planned mark while a weekly-watched login's weekly reading does. The
+ * account follows the model in use. On a Chain role the two footer texts change
  * together at the moment the router sends a request to a seat: where the router chooses the
  * seat, before the request goes out, it records the session's serving seat — role, login,
  * model and thinking level, keyed by session id so sessions sharing a process never show each
@@ -45,10 +46,10 @@
  * their maker's own program covers them. An answer on such a hand-picked model records
  * its reading exactly as a routed answer does — Claude or Codex headers, or the usage
  * reader's check — into the same per-account readings, so it shows its percent after it
- * answers and its five-hour reading feeds the planned marks. A model with no login
+ * answers and its watched window's reading feeds the planned marks. A model with no login
  * watching a five-hour or weekly window, no model, and a Chain with no account that may
  * take the next request clear the status rather than leave a stale account showing. The
- * planned move reads the account's five-hour reading,
+ * planned move reads the account's watched-window reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
  * Publishing the status adds no provider request of its own: asking the reader is the
  * readings part's work beside an answer, never this publishing's, and never waits. A pane
@@ -571,7 +572,7 @@ export const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: Thinki
  * publisher. The readings themselves are recordProviderResponse's in
  * lib/chain/readings.ts, which also owns the reader asks beside an answer, the
  * timing rules inside the reader, and the reader's open checks stopped at
- * session shutdown; `applyPlannedMark` is early moves' set-or-clear for a five-hour
+ * session shutdown; `applyPlannedMark` is early moves' set-or-clear for a watched-window
  * reading, passed through to it.
  */
 const recordRoutedAnswer = (
@@ -606,7 +607,7 @@ const recordRoutedAnswer = (
  * for a model picked by hand, to the account that model maps to
  * (handPickedAccountOf): a hand-picked model's answer records its readings exactly as
  * a routed answer does, into the same per-account readings, so they feed both the
- * footer status and — the five-hour one alone — the planned marks. A hand-picked
+ * footer status and — the watched one alone — the planned marks. A hand-picked
  * model that maps to no account records nothing, as its status shows nothing. A Codex
  * answer over HTTP also holds its refusal headers for this request's settle (seat
  * choice reads them there); a later refusal event for the same request merges into
