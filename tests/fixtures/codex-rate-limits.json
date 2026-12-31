@@ -1,0 +1,13 @@
+{
+	"source": "Shape from OpenAI's published client (openai/codex, codex-rs/codex-api/src/rate_limits.rs, parse_rate_limit_event with its RateLimitEvent and RateLimitEventWindow structs, the codex.rate_limits event added for answers over websockets where no response headers arrive): an event naming primary and secondary windows in rate_limits, each with used_percent, window_minutes and reset_at (epoch seconds), and naming the limit they meter in metered_limit_name or limit_name (the client's default when both are absent is codex; a separate limit such as codex_bengalfox meters one model only). The numbers here are the test's to set; the field names and nesting are the published ones.",
+	"event": {
+		"type": "codex.rate_limits",
+		"plan_type": "plus",
+		"metered_limit_name": "codex",
+		"rate_limits": {
+			"primary": { "used_percent": 42, "window_minutes": 300, "reset_at": 1790003600 },
+			"secondary": { "used_percent": 53, "window_minutes": 10080, "reset_at": 1790604800 }
+		},
+		"credits": { "has_credits": true, "unlimited": false, "balance": "123" }
+	}
+}

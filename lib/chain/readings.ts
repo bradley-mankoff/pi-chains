@@ -3,13 +3,21 @@
  * the sources pi-chains itself reads in this pi process.
  *
  * An account can also carry a planned mark, which means its 5-hour window is nearly spent rather
- * than spent. Every Claude and Codex answer reports that window through pi's after_provider_response
- * event: Claude through pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a
+ * than spent. Every Claude answer reports that window through pi's after_provider_response
+ * event, and a Codex answer over HTTP does too: Claude through pi-claude-bridge's
+ * anthropic-ratelimit-unified headers (5h-utilization as a
  * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
- * window is the one whose length is 300 minutes, never the one in a named position. OpenCode Go
- * reports no usage in its response headers, and the opencode.allowance field each of its responses
- * carries is only that one request's share of the monthly allowance in dollars, with no cumulative
- * rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
+ * window is the one whose length is 300 minutes, never the one in a named position. A Codex
+ * refusal event carries those same headers beside its error instead of in a response;
+ * codexWindowsOf reads either set, so a refusal's full windows are read the same way. A Codex
+ * answer over pi's normal connection reports no HTTP response at all; beside the answer it
+ * sends a codex.rate_limits stream event (the shape OpenAI's published client reads in
+ * codex-rs/codex-api), and codexRateLimitsHeadersOf turns its windows into those same
+ * headers, so its readings go through the one path below exactly as an HTTP answer's do:
+ * usage-bar's file still wins while it is current, and a window is known by its length.
+ * OpenCode Go reports no usage in its response headers, and the opencode.allowance field each
+ * of its responses carries is only that one request's share of the monthly allowance in
+ * dollars, with no cumulative rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
  * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
  * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
  * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
@@ -51,7 +59,7 @@ import type { CapturedContext } from "./shared-file.js";
 import { logRoutingEvent } from "./routing-log.js";
 import type { RoutingSeat } from "./routing-log.js";
 import { reportOnce } from "./reporting.js";
-import { TOKEN_HARBOR_BASE_URL_PREFIX } from "./usage-limits.js";
+import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
 
 /** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
 export type MoveThresholds = Record<string, number>;
@@ -185,15 +193,16 @@ const headerNumber = (headers: Record<string, string>, name: string): number | u
 };
 
 /**
- * When a window resets, from the value a provider sends for it — a header, for Claude and
- * Codex, or a usage meter, for OpenCode Go: epoch seconds (or epoch milliseconds, or a date
- * string), else one window from the reading (`windowMs`, the five-hour window by default, a
- * week for a weekly reading).
+ * The reset time a value names, where it names a readable one: epoch seconds (or epoch
+ * milliseconds, or a date string). Undefined where it names none, so a caller that must
+ * not invent a reset — a refusal's full windows — can tell the two apart.
  */
-const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => {
+const resetNamedOf = (value: unknown): number | undefined => {
 	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
 
-	if (Number.isFinite(number) && number > 0) {return number > 10_000_000_000 ? Math.round(number) : Math.round(number * 1000);}
+	const epoch = epochMsOf(number);
+
+	if (epoch !== undefined) {return epoch;}
 
 	if (typeof value === "string") {
 		const parsed = Date.parse(value);
@@ -201,11 +210,116 @@ const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): 
 		if (Number.isFinite(parsed)) {return parsed;}
 	}
 
-	return now + windowMs;
+	return undefined;
 };
+
+/**
+ * When a window resets, from the value a provider sends for it — a header, for Claude and
+ * Codex, or a usage meter, for OpenCode Go: the time it names, else one window from the
+ * reading (`windowMs`, the five-hour window by default, a week for a weekly reading).
+ */
+const resetOf = (value: unknown, now: number, windowMs: number = FIVE_HOUR_MS): number => resetNamedOf(value) ?? now + windowMs;
 
 /** A Claude unified utilization as a percent spent: a fraction, or already a percent past 1. */
 const claudePercentOf = (utilization: number): number => (utilization > 1 ? utilization : utilization * 100);
+
+/** One Codex window a header set reports, whichever slot carries it: how much of it is spent, in percent, when it resets where it names a reset time, and its length in minutes where it names one. */
+export type CodexWindow = { percent: number; resetsAt: number | undefined; windowMinutes: number | undefined };
+
+/**
+ * The Codex windows a header set reports, in its primary and secondary slots, each read on
+ * its own: the percent spent, the length and the reset the headers name. A window with no
+ * readable percent is absent, as in an answer's readings. This is the one reading of
+ * Codex's windows: an answer's headers over HTTP and a refusal event's headers (which the
+ * event carries beside its error, in place of response headers) both turn into these
+ * windows here, and a window is known by its length, never by its slot. A window naming no
+ * readable reset carries no reset time: an answer's reading then puts the reset one window
+ * out, as it always has, but a refusal's full windows are read only where the refusal
+ * really names a reset, never at an invented one.
+ */
+export const codexWindowsOf = (rawHeaders: Record<string, string>): Array<CodexWindow> => {
+	const headers = headersByLowerCaseName(rawHeaders);
+	const windows: Array<CodexWindow> = [];
+
+	for (const slot of ["primary", "secondary"]) {
+		const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
+
+		if (percent === undefined) {continue;}
+
+		windows.push({ percent, resetsAt: resetNamedOf(headers[`x-codex-${slot}-reset-at`]), windowMinutes: headerNumber(headers, `x-codex-${slot}-window-minutes`) });
+	}
+
+	return windows;
+};
+
+/**
+ * The metered limit a rate_limits event names, normalised as the published client
+ * normalises a limit id (trimmed, lower-cased, hyphens as underscores): its
+ * metered_limit_name where it names one, else its limit_name, else the default "codex".
+ * Undefined where the first named value is not a string, so an event whose limit cannot
+ * be read is not taken for the default one's.
+ */
+const meteredLimitOf = (data: JsonObject): string | undefined => {
+	for (const field of ["metered_limit_name", "limit_name"]) {
+		const value = data[field];
+
+		if (value === undefined || value === null) {continue;}
+
+		return typeof value === "string" ? value.trim().toLowerCase().replaceAll("-", "_") : undefined;
+	}
+
+	return "codex";
+};
+
+/**
+ * The headers a Codex rate_limits stream event reports, turned into the x-codex primary and
+ * secondary headers above so the event's windows are read exactly as an HTTP answer's are:
+ * by length through codexWindowsOf, under usage-bar's file precedence, into the planned
+ * marks and the footer status. The event's shape is the published client's
+ * (openai/codex, codex-rs/codex-api/src/rate_limits.rs: a codex.rate_limits event whose
+ * rate_limits names primary and secondary windows, each with used_percent, window_minutes
+ * and reset_at in epoch seconds, and whose metered_limit_name or limit_name names the
+ * limit the windows meter; tests/fixtures/codex-rate-limits.json says so). Only the
+ * default `codex` limit's windows are the login's own usage, exactly as over HTTP only
+ * the x-codex-* headers are: an event metering a separate limit (a codex_bengalfox
+ * event, for one model) names no headers here, so it changes nothing. Each window
+ * is read on its own: a window that is missing, or whose used_percent is not a finite
+ * number, names no header, and a window_minutes or reset_at that is not a finite number
+ * names none either, so codexWindowsOf leaves that window unclassified or unread as it does
+ * for a header set that omits them. Undefined when the event is no rate_limits event or
+ * carries no usable window, so an event beside an answer that pi-chains cannot read changes
+ * nothing and breaks no answer. Nothing else of the event is kept: its plan type and
+ * credits are no reading pi-chains uses.
+ */
+export const codexRateLimitsHeadersOf = (data: unknown): Record<string, string> | undefined => {
+	if (!isObject(data) || data.type !== "codex.rate_limits") {return undefined;}
+
+	if (meteredLimitOf(data) !== "codex") {return undefined;}
+
+	const details = data.rate_limits;
+
+	if (!isObject(details)) {return undefined;}
+
+	const headers: Record<string, string> = {};
+
+	for (const slot of ["primary", "secondary"]) {
+		const window = details[slot];
+
+		if (!isObject(window)) {continue;}
+
+		const { used_percent: usedPercent, window_minutes: windowMinutes, reset_at: resetAt } = window;
+
+		if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent)) {continue;}
+
+		headers[`x-codex-${slot}-used-percent`] = String(usedPercent);
+
+		if (typeof windowMinutes === "number" && Number.isFinite(windowMinutes)) {headers[`x-codex-${slot}-window-minutes`] = String(windowMinutes);}
+
+		if (typeof resetAt === "number" && Number.isFinite(resetAt)) {headers[`x-codex-${slot}-reset-at`] = String(resetAt);}
+	}
+
+	return Object.keys(headers).length > 0 ? headers : undefined;
+};
 
 /**
  * Both window readings in one provider answer, each read on its own so either can be absent
@@ -227,15 +341,11 @@ const readingsFromAnswerHeaders = (
 	rawHeaders: Record<string, string>,
 	now: number,
 ): AnswerReadings => {
-	// Header names arrive in any case, so they are read here by lower-case name.
-	const headers: Record<string, string> = {};
-
-	for (const [name, value] of Object.entries(rawHeaders)) {headers[name.toLowerCase()] = value;}
-
 	// The account's own threshold when "accounts" names it; each branch below falls back to its provider's default.
 	const accountThreshold = moveThresholds[account];
 
 	if (CLAUDE_APIS.has(api)) {
+		const headers = headersByLowerCaseName(rawHeaders);
 		const threshold = accountThreshold ?? defaultMoveAtPercent([api], []);
 		const fiveHourUtilization = headerNumber(headers, "anthropic-ratelimit-unified-5h-utilization");
 		const weeklyUtilization = headerNumber(headers, "anthropic-ratelimit-unified-7d-utilization");
@@ -250,17 +360,13 @@ const readingsFromAnswerHeaders = (
 		let fiveHour: FiveHourReading | undefined;
 		let weekly: WeeklyReading | undefined;
 
-		for (const slot of ["primary", "secondary"]) {
-			const percent = headerNumber(headers, `x-codex-${slot}-used-percent`);
+		// An answer's reading carries a reset time even where the headers name none: one
+		// window out, as it always has. A refusal's windows take no such default (see
+		// codexWindowsOf), so only a reset the refusal really names can hold a login back.
+		for (const window of codexWindowsOf(rawHeaders)) {
+			if (window.windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent: window.percent, resetsAt: window.resetsAt ?? now + FIVE_HOUR_MS, threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
 
-			if (percent === undefined) {continue;}
-
-			const windowMinutes = headerNumber(headers, `x-codex-${slot}-window-minutes`);
-			const resetValue = headers[`x-codex-${slot}-reset-at`];
-
-			if (windowMinutes === FIVE_HOUR_WINDOW_MINUTES) {fiveHour = { percent, resetsAt: resetOf(resetValue, now), threshold: accountThreshold ?? defaultMoveAtPercent([api], []) };}
-
-			if (windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent, resetsAt: resetOf(resetValue, now, WEEK_MS) };}
+			if (window.windowMinutes === WEEKLY_WINDOW_MINUTES) {weekly = { percent: window.percent, resetsAt: window.resetsAt ?? now + WEEK_MS };}
 		}
 
 		return { fiveHour, weekly };

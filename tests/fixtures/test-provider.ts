@@ -13,6 +13,8 @@
  * makes every request to that model fail with that message; {message, times} makes only the
  * first `times` requests fail, for a transient error pi retries; {message, after} lets the
  * first `after` requests answer, for an account that runs out mid-session.
+ * The file is re-read for each request, so a test can rewrite it between prompts of one
+ * session running in this process.
  *
  * CHAINS_TEST_SILENT_LOGINS names a JSON list of logins (provider names) whose providers never
  * report a response: no onResponse call, so pi's after_provider_response event never fires for
@@ -104,6 +106,21 @@
  * so a test can read the service_tier the request actually carried.
  * CHAINS_TEST_PAYLOAD_MODEL replaces the model the payload names, so a test can give a
  * request a payload that is not the routed model.
+ *
+ * CHAINS_TEST_STREAM_EVENTS names a JSON object from "provider/model" to a raw provider
+ * stream event (one event for every request to that model, or a list whose nth entry is
+ * the nth request's event): the provider hands it to pi's onProviderStreamEvent before it
+ * answers or fails, as pi's Codex adapter hands extensions each parsed stream event before
+ * it reduces the event to an answer or an error sentence, so pi's provider_stream_event
+ * handlers see the shape a provider sent. CHAINS_TEST_STREAM_EVENT_SIGNAL names a file
+ * each emitted stream event appends its "provider/model" to, and
+ * CHAINS_TEST_STREAM_EVENT_DELAY_BY_MODEL names a JSON object from "provider/model" to
+ * milliseconds the provider waits after emitting that model's stream event, before it
+ * answers or fails: together they let a test hold one request in flight in one pi
+ * process while another runs beside it. CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL
+ * names the same kind of object for milliseconds the provider waits before emitting
+ * that model's stream event at all, so a test can hold one request in flight while
+ * another starts and only then let the first request's event arrive.
  */
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -121,7 +138,8 @@ const accountsFile = process.env.CHAINS_TEST_ACCOUNTS;
 
 type Failure = string | { message: string; times?: number; after?: number };
 
-const failures: Record<string, Failure> = (() => {
+/** The failures file as it stands now, re-read per request so a test can rewrite it between prompts of one session running in this process. */
+const failuresNow = (): Record<string, Failure> => {
 	const path = process.env.CHAINS_TEST_FAILURES;
 	if (!path) return {};
 	try {
@@ -129,7 +147,7 @@ const failures: Record<string, Failure> = (() => {
 	} catch {
 		return {};
 	}
-})();
+};
 
 /** One response's headers, as a JSON file names them. */
 type HeaderSet = { headers: Record<string, string> };
@@ -341,7 +359,7 @@ const message = (requested: Model<Api>, rest: Partial<AssistantMessage>): Assist
 /** The message a model fails with on this attempt, if any. */
 const failureFor = (requested: Model<Api>, attempt: number): string | undefined => {
 	const key = `${requested.provider}/${requested.id}`;
-	const failure = failures[key];
+	const failure = failuresNow()[key];
 	if (typeof failure === "string") return failure;
 	if (!failure) return undefined;
 	const first = (failure.after ?? 0) + 1;
@@ -367,6 +385,47 @@ const headersFor = (requested: Model<Api>, attempt: number): Record<string, stri
 	const set = Array.isArray(spec) ? spec[attempt - 1] : spec;
 	return set?.headers ?? {};
 };
+
+/** The raw provider stream events this provider emits, by "provider/model": one event always, or a list per request. */
+type StreamEventSpec = unknown | Array<unknown>;
+
+const streamEvents: Record<string, StreamEventSpec> = (() => {
+	const path = process.env.CHAINS_TEST_STREAM_EVENTS;
+	if (!path) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Record<string, StreamEventSpec>;
+	} catch {
+		return {};
+	}
+})();
+
+/** The raw stream event this attempt at a model emits, if the test file names one for it. */
+const streamEventFor = (requested: Model<Api>, attempt: number): unknown => {
+	const spec = streamEvents[`${requested.provider}/${requested.id}`];
+	return Array.isArray(spec) ? spec[attempt - 1] : spec;
+};
+
+/** How long this provider waits after emitting a model's stream event, in milliseconds, by "provider/model". */
+const streamEventDelays: Record<string, number> = (() => {
+	const path = process.env.CHAINS_TEST_STREAM_EVENT_DELAY_BY_MODEL;
+	if (!path) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Record<string, number>;
+	} catch {
+		return {};
+	}
+})();
+
+/** How long this provider waits before emitting a model's stream event, in milliseconds, by "provider/model". */
+const streamEventBeforeDelays: Record<string, number> = (() => {
+	const path = process.env.CHAINS_TEST_STREAM_EVENT_BEFORE_DELAY_BY_MODEL;
+	if (!path) return {};
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Record<string, number>;
+	} catch {
+		return {};
+	}
+})();
 
 export default function testProvider(pi: ExtensionAPI): void {
 	// Wait at the settle boundary while a turn ends on the Chains route's used-up error, when a
@@ -452,6 +511,18 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// no header reading. A login named silent never reports, as the Muse Code and
 			// Antigravity bridges do not, so no response event fires for its answers at all.
 			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: 200, headers }, requested);}
+			// A raw provider stream event the test file names for this model, handed to pi before
+			// the answer or the failure below, as pi's adapters hand each parsed event on.
+			const streamEvent = streamEventFor(requested, attempt);
+			if (streamEvent !== undefined) {
+				const beforeDelayMs = streamEventBeforeDelays[key] ?? 0;
+				if (beforeDelayMs > 0) {await new Promise((resolve) => setTimeout(resolve, beforeDelayMs));}
+				await options?.onProviderStreamEvent?.(streamEvent, requested);
+				const signalPath = process.env.CHAINS_TEST_STREAM_EVENT_SIGNAL;
+				if (signalPath) {appendFileSync(signalPath, `${requested.provider}/${requested.id}\n`);}
+				const delayMs = streamEventDelays[key] ?? 0;
+				if (delayMs > 0) {await new Promise((resolve) => setTimeout(resolve, delayMs));}
+			}
 			// A summary request carries pi's summarization prompt as its leading system message.
 			// Hanging one waits for its own abort signal and then takes a short while to unwind,
 			// as a stalled service's summary request does when it is stopped: pi counts the

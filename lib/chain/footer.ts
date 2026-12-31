@@ -190,6 +190,13 @@ const shownWindowOf = (account: string, now: number): ShownWindow | undefined =>
 	return fiveHourLive !== undefined ? { label: "5h", reading: fiveHourLive } : undefined;
 };
 
+/** A reset time in local time, as "HH:MM": the footer status and the held-back wording for a guessed time both show it so. */
+export const localTimeOf = (at: number): string => {
+	const date = new Date(at);
+
+	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+};
+
 /** The weekday names a reset more than a day away shows before its time, by the day's number. */
 const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -198,10 +205,9 @@ const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
  * ("Thu 19:30") when the reset is more than a day away, else its time alone ("19:30").
  */
 const resetLabelOf = (resetsAt: number, now: number): string => {
-	const reset = new Date(resetsAt);
-	const time = `${String(reset.getHours()).padStart(2, "0")}:${String(reset.getMinutes()).padStart(2, "0")}`;
+	const time = localTimeOf(resetsAt);
 
-	return resetsAt - now > ONE_DAY_MS ? `${WEEKDAY_NAMES[reset.getDay()]} ${time}` : time;
+	return resetsAt - now > ONE_DAY_MS ? `${WEEKDAY_NAMES[new Date(resetsAt).getDay()]} ${time}` : time;
 };
 
 /**

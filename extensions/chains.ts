@@ -65,7 +65,23 @@
  *
  * When a request fails because the account has run out, this extension continues the session
  * from agent_before_settle, so the next request goes to the next
- * seat or the next entry of the Chain. An expired mark is ignored.
+ * seat or the next entry of the Chain. When Codex refuses, pi hands this extension the raw
+ * provider stream event before it reduces the refusal to one sentence, and over HTTP the
+ * response headers carry the same windows and reason: the refusal is described once
+ * (lib/chain/usage-limits.ts) from the most exact source it offers — its own reset time,
+ * else the reset of a window it reports as full, else a time in the error text — and only
+ * a refusal naming no time takes the twenty-minute guess, which every line about that
+ * login then calls a guess. The refusal event's own login and model, never the last routed
+ * seat, say which login it belongs to and which session's settle may use it. Once that
+ * time has passed the login is tried again, even when the same refusal or a later reading
+ * also left a planned mark whose window resets later: while the used-up mark still stands
+ * in the file, the planned mark does not hold the login back, and the answer that clears
+ * the used-up mark lets the planned move apply as before (pi-chains-okq.28.5). On pi's
+ * normal Codex connection no HTTP response is reported at all: beside a successful
+ * answer, a codex.rate_limits stream event carries the same windows, and they are read
+ * through recordProviderResponse exactly as an HTTP answer's headers are
+ * (lib/chain/readings.ts), so the footer shows a Codex login's usage and a nearly spent
+ * five-hour window moves the next message early, with no usage-bar file.
  * When no entry is left, the request fails with a message naming each account and its reset
  * time. When a run ends that way — the route threw that used-up error and the turn then
  * settled without the person aborting it — that error message stays on the session's branch
@@ -144,7 +160,9 @@
  * (a continuation after a tool result, a retry, or a direct request) stays on the seat that
  * answered last even when that account carries a planned mark. The turn finishes on the account
  * that answered last. An account with nowhere else to go keeps working. A planned mark gets no
- * retry probe, and a used-up mark on the same account takes precedence over it.
+ * retry probe, and a used-up mark on the same account takes precedence over it while it
+ * stands in the file — a live mark for its retry probe, and a mark whose time has passed
+ * until a request answers on that account and clears it.
  *
  * Once that turn has ended and the session is idle (agent_settled, with ctx.isIdle()), pi-chains
  * asks pi-cached-compaction alone whether the conversation is compacted before the move, while
@@ -172,6 +190,26 @@
  * naming the account, its 5-hour reading and the seat or entry it continues on, saying whether the
  * conversation was compacted as the add-on answered, and writes one planned-move line to the shared
  * routing log.
+ *
+ * A conversation summary that gets through proves its login works, as an ordinary answer does,
+ * so it clears the used-up and unavailable marks of the login and model that served it, each
+ * clearing writing its usual routing line, and the person's next message goes through on that
+ * login. For a summary pi makes itself — a compaction or a branch summary — that is the seat the
+ * Chain chose for the summary request, remembered for this session when the router routes that
+ * direct request, or the hand-picked model selected when pi announced the summary when no Chain
+ * was involved, which pi sends its summary to itself. For one an extension makes, the request
+ * goes outside the router to the physical model that answered last in the conversation being
+ * summarized, as pi-cached-compaction sends its summary there, so that seat is remembered for
+ * this session when pi announces the compaction or the tree navigation. Which maker a summary
+ * had decides which of those seats is cleared, so a login that served nothing is never cleared
+ * in its place. Which selection counts for a compaction and for a branch summary is stated
+ * once, at SummaryCandidates below. A summary that fails or is cancelled
+ * clears nothing, and a tree navigation with no summary entry clears nothing. The remembered seat is
+ * keyed by session, so sessions sharing one process never clear each other's logins, and the
+ * clearing works from the remembered login and model themselves, so switching model before or
+ * during a summary —
+ * to a hand-picked model, or to a role that does not list the seat that served it — never
+ * leaves that login marked.
  *
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present, is
@@ -273,6 +311,7 @@ import { basename, dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
 	ACCOUNTS_KEY,
+	CODEX_API,
 	TIER_APIS,
 	isPercent,
 	isPathSegment,
@@ -306,24 +345,28 @@ import {
 	takeTurn,
 	unavailableMarksOf,
 } from "../lib/chain/shared-file.js";
-import type { CapturedContext, Claim, Marks, PlannedMarks, UnavailableMarks } from "../lib/chain/shared-file.js";
+import type { CapturedContext, Claim, Mark, Marks, PlannedMarks, UnavailableMarks } from "../lib/chain/shared-file.js";
 import {
-	DEFAULT_RESET,
 	TOKEN_HARBOR_BASE_URL_PREFIX,
 	TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE,
+	codexRefusalOf,
 	fetchTokenHarborAllowance,
 	isFreeLimitKey,
 	isUnavailableRefusal,
 	isUsageLimit,
 	limitKeyOf,
 	limitLabel,
-	resetAfter,
+	rawReasonOfHeaders,
 	tokenHarborErrorCode,
+	usageLimitDescription,
+	usageLimitReasonOf,
 } from "../lib/chain/usage-limits.js";
-import type { ModelLookup } from "../lib/chain/usage-limits.js";
+import type { ModelLookup, RefusalWindow, UsageLimitDescription, UsageLimitReason } from "../lib/chain/usage-limits.js";
 import {
 	abortPendingOpenCodeGoUsageFetches,
 	applyUsageBarFile,
+	codexRateLimitsHeadersOf,
+	codexWindowsOf,
 	handPickedAccountOf,
 	recordProviderResponse,
 } from "../lib/chain/readings.js";
@@ -333,6 +376,7 @@ import {
 	USAGE_STATUS_KEY,
 	clearServingSeat,
 	clearUsageStatus,
+	localTimeOf,
 	modelStatusText,
 	publishUsageStatus,
 	registerUsageStatusPublisher,
@@ -356,7 +400,12 @@ import type {
 	InputEventResult,
 	ModelSelectEvent,
 	ModelRouteReason,
+	ProviderStreamEvent,
+	SessionBeforeCompactEvent,
+	SessionBeforeTreeEvent,
+	SessionCompactEvent,
 	SessionStartEvent,
+	SessionTreeEvent,
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -466,6 +515,151 @@ const FAILED_SEAT_COOLDOWN = 5 * 60 * 1000;
 
 /** Until when each seat that failed with a non-usage error is skipped, keyed by seatKey. */
 const failedUntil = new Map<string, number>();
+
+/**
+ * What one request's refusal carried beyond its error text, held from the response or the
+ * stream event that reported it until the settle that marks its login: the reset time the
+ * refusal itself named, the windows it reported, and its raw reason name and reason.
+ * Undefined fields name nothing. The event it came from is never kept.
+ */
+type PendingRefusal = {
+	resetsAt: number | undefined;
+	windows: Array<RefusalWindow>;
+	rawReason: string | undefined;
+	reason: UsageLimitReason | undefined;
+};
+
+/**
+ * One held pending refusal, and whether a stream event has merged into it: a
+ * response's headers open a request's holding unmerged, and the stream event that
+ * follows on the same request merges into it once. Anything later for that seat is a new
+ * request's refusal and replaces it, so a refusal from an earlier request — a
+ * hand-picked one no settle consumed, an aborted one — never describes a later
+ * request's failure.
+ */
+type HeldRefusal = { refusal: PendingRefusal; eventMerged: boolean };
+
+/**
+ * The refusals in flight in this pi process, keyed by session, login and model: the session
+ * a stream event belongs to is the one whose handler received it, and its login and model
+ * are the event's own, never the last routed seat, so two sessions sharing one process
+ * never use each other's refusal. A response starts its seat's holding afresh and the
+ * stream event that follows it merges in; an answered turn drops the seat's holding
+ * (on whatever model answered), a new turn drops the session's, and the settle that marks
+ * the login takes it — so only the failing request's own refusal can describe its mark.
+ */
+const pendingRefusals = new Map<string, HeldRefusal>();
+
+const pendingRefusalKey = (session: string, provider: string, model: string): string => `${session}\u0000${provider}/${model}`;
+
+/** Hold a response's refusal for one seat of one session, replacing whatever an earlier request left held. */
+const storeResponseRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	pendingRefusals.set(pendingRefusalKey(session, provider, model), { refusal, eventMerged: false });
+};
+
+/**
+ * Hold a stream refusal event's refusal for one seat of one session: merged into the
+ * holding its own request's response opened, where the event names what the headers
+ * did not (a reset time, windows, a reason name kept from the headers where the event
+ * carries none of its own); replacing any other holding, which belongs to an earlier
+ * request.
+ */
+const storeStreamRefusal = (session: string, provider: string, model: string, refusal: PendingRefusal): void => {
+	const key = pendingRefusalKey(session, provider, model);
+	const held = pendingRefusals.get(key);
+
+	if (held !== undefined && !held.eventMerged) {
+		pendingRefusals.set(key, {
+			refusal: {
+				resetsAt: refusal.resetsAt ?? held.refusal.resetsAt,
+				windows: refusal.windows.length > 0 ? refusal.windows : held.refusal.windows,
+				rawReason: refusal.rawReason ?? held.refusal.rawReason,
+				reason: refusal.reason ?? held.refusal.reason,
+			},
+			eventMerged: true,
+		});
+
+		return;
+	}
+
+	pendingRefusals.set(key, { refusal, eventMerged: true });
+};
+
+/**
+ * One seat a conversation summary in flight may be served by, as plain values (role, login
+ * and model). Which candidate serves a summary depends on who made it, which the successful
+ * summary's event names: for one an extension made, it is the seat that answered last in
+ * the conversation being summarized, where an extension sends its summary outside the
+ * router; for one pi made, it is the seat the Chain chose for the summary's direct request,
+ * or, when no Chain was involved, the hand-picked model selected when pi announced the
+ * summary, which pi sends its summary to itself. The successful summary's handler clears
+ * from the chosen candidate's values themselves, whatever model is selected by then, so
+ * only that session's serving seat is cleared, and a failed or cancelled summary drops all
+ * candidates without clearing anything.
+ */
+type SummarySeat = { role: string; login: string; model: string };
+
+/**
+ * The seats one summary in flight may be served by, by maker: answered last, hand-picked at
+ * announcement, and routed by the Chain. Which maker a summary had is named by its successful
+ * summary's event, and only the matching candidate is cleared, from its own login and model,
+ * whatever is selected by then; a failed or cancelled summary drops all candidates.
+ *
+ * Which selection counts differs, because pi reads its summary model at different times. For
+ * a compaction pi settles the model before it announces the compaction, so the role selected
+ * at the announcement is the one a routed request is matched against (`announcedRole`), and
+ * a hand-picked model selected then is the `selected` candidate. That selection is not always
+ * the branch's last `model_change` entry: pi writes no entry for `--model` on a resumed
+ * session, a tree move can leave the latest entry on the branch left behind, and pi never
+ * repairs a physical-to-physical change. The live selection therefore stands in, unless a
+ * switch during the announcement appended a `model_change` beyond the announcement event's
+ * branch entries — then the selection before the first such switch is used, recorded from
+ * that switch's `model_select` previousModel, with the event's last `model_change` entry as
+ * a fallback when no switch was recorded. For a branch summary pi reads its model only after
+ * the tree handlers have answered, so there the live selection at routing time is the one
+ * matched, `announcedRole` stays unused, and the `selected` candidate is the hand-picked
+ * model selected when pi-chains' handler runs. `announcement` names which pi announcement
+ * is in flight.
+ */
+type SummaryCandidates = {
+	answered?: SummarySeat;
+	selected?: SummarySeat;
+	routed?: SummarySeat;
+	announcement?: "compaction" | "tree";
+	announcedRole?: string;
+};
+
+const summarySeats = new Map<string, SummaryCandidates>();
+
+/**
+ * Per session, what was selected before each switch, keyed by how many `model_change`
+ * entries the session's branch held just after that switch: pi appends the switch's entry
+ * before it emits `model_select`, whose previousModel is the selection before it. A
+ * compaction announcement compares its snapshot's count against the live branch's, so the
+ * first switch during the announcement is the first recording past the snapshot's count.
+ */
+const selectionBeforeSwitch = new Map<string, Map<number, { provider: string; id: string }>>();
+
+/** Drop one seat's held refusal for one session, leaving none behind for the next request. */
+const dropPendingRefusal = (session: string, provider: string, model: string): void => {
+	pendingRefusals.delete(pendingRefusalKey(session, provider, model));
+};
+
+/** Drop every held refusal of one session: at a new turn, and when the session ends. */
+const dropSessionPendingRefusals = (session: string): void => {
+	for (const key of pendingRefusals.keys()) {
+		if (key.startsWith(`${session}\u0000`)) {pendingRefusals.delete(key);}
+	}
+};
+
+/** Take one seat's pending refusal for one session, leaving none behind for the next request. */
+const takePendingRefusal = (session: string, provider: string, model: string): PendingRefusal | undefined => {
+	const held = pendingRefusals.get(pendingRefusalKey(session, provider, model));
+
+	dropPendingRefusal(session, provider, model);
+
+	return held?.refusal;
+};
 
 /**
  * The seats whose model their Token Harbor login's plan does not include, keyed by seatKey
@@ -744,9 +938,9 @@ const isUnavailableDue = (unavailable: UnavailableMarks, entries: Chain, at: Sea
 	return mark !== undefined && isTriedLongAgo(mark.triedAt, now);
 };
 
-/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark takes precedence for its retry probe. */
+/** Whether an account is held back by a live planned mark: skipped while another seat may take the request, unless a used-up mark still stands for it in the file — a live mark, so its retry probe is not held back, or a mark whose time has passed, so the login gets its try at the time its refusal gave and the planned mark that outlasts that time does not hold it back. The answer clears the mark, and the planned mark then applies as before (pi-chains-okq.28.5). This is the one place that rule lives. */
 const isPlannedBlocked = (planned: PlannedMarks, marks: Marks, account: string, now: number): boolean =>
-	isPlanned(planned, account, now) && !isUsedUp(marks, account, now);
+	isPlanned(planned, account, now) && marks[account] === undefined;
 
 /**
  * Whether an account may take a request without leaning on a planned mark: it has usage and carries no
@@ -1221,9 +1415,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 					const limitKey = limitAt(registry, entries, at);
 					const mark = marks[limitKey];
 
-					return mark === undefined
-						? `${limitLabel(limitKey)} is unavailable`
-						: `${limitLabel(limitKey)} resets at ${new Date(mark.resetsAt).toISOString()}`;
+					// The held-back words, guessed or given, come from the one wording place;
+					// the line still begins "chain/<role> is used up", which the timed resume
+					// recognises a stop by.
+					return mark === undefined ? `${limitLabel(limitKey)} is unavailable` : heldBackWording(limitKey, mark, "resets");
 				}),
 			),
 		];
@@ -1323,9 +1518,10 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 
 			// An account with a live planned mark is skipped while any other seat or entry can take the
 			// request, by staying on a new message, by falling and by climbing back alike; a used-up
-			// mark on the same account takes precedence, so its retry probe is not held back by the
-			// planned one. When nothing else can take the request the planned account is used below,
-			// rather than failing. Staying inside a running turn is the one exception, below.
+			// mark still standing on the same account takes precedence, so neither its retry probe
+			// nor the try its time has come due is held back by the planned one. When nothing else
+			// can take the request the planned account is used below, rather than failing. Staying
+			// inside a running turn is the one exception, below.
 			const plannedBlocked = (at: SeatRef): boolean => isPlannedBlocked(planned, marks, limitAt(ctx.modelRegistry, entries, at), now);
 
 			// The seat a planned move would continue this person's message on, when the seat that answered
@@ -1453,6 +1649,33 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 			// The account this request goes to, so its answer's 5-hour reading can be attributed to it,
 			// and its models' base URL, which is how an OpenCode Go account is known.
 			live.lastRouted.current = { role, account, model: entry.model, api: model.api, provider: model.provider, baseUrl: model.baseUrl ?? "", serviceTier };
+
+			// Pi sends a summary it makes itself as a direct request for the role this session
+			// is on: remember this session's chosen seat as the routed candidate, so a pi-made
+			// summary's success clears this seat's marks and no other session's — never the
+			// process-wide last routed seat above. The first routed seat stands: pi resolves a
+			// summary's model once, and a later direct request in this session while the summary
+			// is in flight must not replace it. A direct request for a role this session is not
+			// on is never a summary candidate, whenever it is made — inside another extension's
+			// announcement handler, or while a summary is in flight. A direct request for this
+			// session's own role that is no summary leaves the same memory behind, which the
+			// next summary's announcement overwrites before anything clears from it.
+			//
+			// Which role counts as this session's own is stated at SummaryCandidates: the
+			// announced role for a compaction in flight, the live selection otherwise.
+			if (request.reason === "direct") {
+				const key = sessionKeyOf(ctx);
+				const held = summarySeats.get(key);
+				const selected = selectedModelOf(ctx);
+
+				const onSummaryRole = held?.announcement === "compaction"
+					? role === held.announcedRole
+					: selected?.provider === "chain" && selected.id === role;
+
+				if (onSummaryRole && !held?.routed) {
+					summarySeats.set(key, { ...held, routed: { role, login: account, model: entry.model } });
+				}
+			}
 
 			// The one place a routed serving seat is written, replacing any prediction: the router
 			// has chosen the seat and the request has not gone out, so both footer texts change
@@ -1585,6 +1808,61 @@ const register = (live: LiveChains, role: string, holder: ChainHolder): void => 
 /** The "until about HH:MM UTC" phrase for a reset time. */
 const untilAbout = (at: number): string => `until about ${new Date(at).toISOString().slice(11, 16)} UTC`;
 
+/** The given-time wording a held-back login takes in each line that names it: at the move, when every login is held back, and as a seat's unavailable reason. */
+type HeldBackForm = "until" | "resets" | "about";
+
+/**
+ * The one place words a held-back login, given its limit key and its mark or refusal
+ * description, in the form the line naming it has always used: the line at the move and
+ * the notice on standard error (heldBackMoveLines), the line when every login is held
+ * back, and the reason a seat cannot take a request. A given time keeps today's wording
+ * in each form. A guessed time says the provider gave no reset time and shows local
+ * time in every form, and a workspace out of credits or at its spending cap is named as
+ * that instead. A mark carrying neither field — written before they existed — reads as
+ * a given time, as it did when written. It reads the same from the mark another pane
+ * wrote, so every pane words it alike.
+ */
+const heldBackWording = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, form: HeldBackForm): string => {
+	if (held.resetSource === "guessed") {
+		const account = isFreeLimitKey(limitKey) ? limitLabel(limitKey) : limitKey;
+		const tryingAgain = `Trying it again at about ${localTimeOf(held.resetsAt)}`;
+
+		if (held.reason === "credits") {return `${account}: the workspace is out of credits. ${tryingAgain}`;}
+
+		if (held.reason === "spending_cap") {return `${account}: the workspace is at its spending cap. ${tryingAgain}`;}
+
+		return `${account} refused the request and gave no reset time. ${tryingAgain}`;
+	}
+
+	if (form === "resets") {return `${limitLabel(limitKey)} resets at ${new Date(held.resetsAt).toISOString()}`;}
+
+	if (form === "about") {return `${limitLabel(limitKey)} is used up ${untilAbout(held.resetsAt)}`;}
+
+	return `${limitLabel(limitKey)} is used up until ${new Date(held.resetsAt).toISOString()}`;
+};
+
+/**
+ * The two lines a move to the next seat or entry shows for a held-back login — standard
+ * error's, and the session's notice carrying today's words on what the session does next
+ * after them — worded by heldBackWording inside this one place.
+ */
+const heldBackMoveLines = (limitKey: string, held: Pick<Mark, "resetsAt" | "resetSource" | "reason">, role: string) => {
+	const wording = heldBackWording(limitKey, held, "until");
+	const carryOn = "Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.";
+
+	if (held.resetSource === "guessed") {
+		return {
+			stderr: `chains: ${wording}. Continuing on chain/${role}, on the next seat or the next entry`,
+			session: `chain/${role}: ${wording}. ${carryOn}`,
+		};
+	}
+
+	return {
+		stderr: `chains: ${wording}; continuing on chain/${role}, on the next seat or the next entry`,
+		session: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${wording}. ${carryOn}`,
+	};
+};
+
 /**
  * Why a seat that did not fail this turn cannot take the next request, in plain words, as of one
  * clock reading. OpenCode Go's free models are marked under their free limit's key, so the reason
@@ -1599,9 +1877,13 @@ const unavailableReason = (registry: ModelLookup, marks: Marks, planned: Planned
 
 	const limitKey = limitAt(registry, entries, at);
 
-	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {return `${limitLabel(limitKey)} is used up ${untilAbout(marks[limitKey].resetsAt)}`;}
+	if (isUsedUp(marks, limitKey, now) && !isAvailable(marks, limitKey, now)) {
+		const mark = marks[limitKey];
 
-	if (isPlanned(planned, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
+		return heldBackWording(limitKey, mark, "about");
+	}
+
+	if (isPlannedBlocked(planned, marks, limitKey, now)) {return `${account} is near its five-hour limit ${untilAbout(planned[limitKey].resetsAt)}`;}
 
 	return `${account} is unavailable`;
 };
@@ -1955,22 +2237,54 @@ const onProviderResponse = (
 	const captured: CapturedContext = capturedOf(ctx);
 	const sessionKey = captured.session ?? "";
 
-	// This answer came from this account, so its reading is credited to routed.account below.
-	// The login shown is the serving seat's, routed or predicted, when the record holds one for
-	// this role: a late reading for an earlier login (an OpenCode Go fetch arriving after a
-	// fall, say) never changes the login the footer names, and sessions sharing a process never
-	// show each other's seat. The publisher is captured while the ctx is live and publishes only
-	// in TUI mode: a session with no interface (print or RPC) publishes no status, and an
-	// OpenCode Go reading applied after the handler returns publishes through the same captured
-	// publisher.
-	const shownAccount = servingSeatOf(sessionKey, model)?.login ?? routed.account;
+	// A Codex answer over HTTP carries its windows and reason name in its response headers:
+	// hold them for this request's settle, where they describe its mark if it was refused.
+	// A later refusal event for the same request merges into them.
+	if (routed.api === CODEX_API) {
+		const rawReason = rawReasonOfHeaders(event.headers);
+
+		storeResponseRefusal(sessionKey, routed.provider, routed.model, {
+			resetsAt: undefined,
+			windows: codexWindowsOf(event.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason,
+			reason: usageLimitReasonOf(rawReason),
+		});
+	}
+
+	recordAnswer(routed, event.headers, event.status, ctx, moveThresholds, now, captured, sessionKey);
+};
+
+/**
+ * Record one answer's readings for the request it came from, publishing the session's
+ * footer status from them. This answer came from this account, so its reading is credited
+ * to routed.account. The login shown is the serving seat's, routed or predicted, when the
+ * record holds one for this role: a late reading for an earlier login (an OpenCode Go
+ * fetch arriving after a fall, say) never changes the login the footer names, and sessions
+ * sharing a process never show each other's seat. The publisher is captured while the ctx
+ * is live and publishes only in TUI mode: a session with no interface (print or RPC)
+ * publishes no status, and an OpenCode Go reading applied after the handler returns
+ * publishes through the same captured publisher. Used for an answer's HTTP headers, for a
+ * Codex refusal event's headers and for a Codex rate_limits event's headers alike, through
+ * recordProviderResponse.
+ */
+const recordAnswer = (
+	routed: RoutedRequest,
+	headers: Record<string, string>,
+	status: number,
+	ctx: ExtensionContext,
+	moveThresholds: MoveThresholds,
+	now: number,
+	captured: CapturedContext,
+	sessionKey: string,
+): void => {
+	const shownAccount = (ctx.model ? servingSeatOf(sessionKey, ctx.model)?.login : undefined) ?? routed.account;
 
 	registerUsageStatusPublisher(sessionKey, shownAccount, usageStatusPublisherOf(ctx, captured));
 
 	recordProviderResponse({
 		routed,
-		headers: event.headers,
-		status: event.status,
+		headers,
+		status,
 		// The account's key lookup, started by readings only when its fetch is due, while this
 		// ctx is still live; awaiting the promise it returns never touches the ctx again.
 		apiKeyLookup: () => apiKeyLookupOf(ctx, routed.provider),
@@ -1979,6 +2293,66 @@ const onProviderResponse = (
 		now,
 		publishStatus: () => publishUsageStatus(sessionKey),
 	});
+};
+
+/**
+ * One raw provider stream event, before pi reduces it to an answer or an error sentence.
+ * A Codex refusal event is read here, while pi still carries its reset time, its windows
+ * and its reason: its windows go through recordProviderResponse exactly as an HTTP
+ * answer's headers do, and the refusal itself is held by the event's own provider and
+ * model until this session's settle describes the mark from it. Beside a successful
+ * answer, a Codex rate_limits event carries the answer's windows instead of response
+ * headers (the connection reports no HTTP response at all): its headers go through that
+ * same recordProviderResponse, so usage-bar's file still wins while it is current, a
+ * window is known by its length, and its five-hour reading sets the planned mark and the
+ * footer status exactly as an HTTP answer's does. It is a reading only — nothing is held
+ * for a settle, since no refusal rode on it. The login is each event's own, never the last
+ * routed seat, so two sessions sharing one process never use each other's refusal or
+ * reading. Any other event is not this handler's: pi-chains opens no request of its own
+ * and changes nothing in pi to hear it. It holds no ctx past this call, and a reading it
+ * records may still publish after the session was disposed, through the publisher captured
+ * while the ctx was live.
+ */
+const onProviderStreamEvent = (event: ProviderStreamEvent, ctx: ExtensionContext, live: LiveChains): void => {
+	if (event.api !== CODEX_API) {return;}
+
+	const now = Date.now();
+	const refusal = codexRefusalOf(event.data, now);
+	const rateLimitHeaders = refusal === undefined ? codexRateLimitsHeadersOf(event.data) : undefined;
+
+	if (refusal === undefined && rateLimitHeaders === undefined) {return;}
+
+	const captured = capturedOf(ctx);
+	const sessionKey = captured.session ?? "";
+
+	if (refusal !== undefined) {
+		storeStreamRefusal(sessionKey, event.provider, event.model, {
+			resetsAt: refusal.resetsAt,
+			windows: codexWindowsOf(refusal.headers).map((window) => ({ percent: window.percent, resetsAt: window.resetsAt })),
+			rawReason: refusal.rawReason,
+			reason: refusal.reason,
+		});
+	}
+
+	const model = ctx.model;
+
+	if (!model) {return;}
+
+	const registryModel = ctx.modelRegistry.find(event.provider, event.model);
+
+	const routed: RoutedRequest = {
+		role: model.provider === "chain" ? model.id : "hand-picked",
+		account: event.provider,
+		model: event.model,
+		api: event.api,
+		provider: event.provider,
+		baseUrl: registryModel?.baseUrl ?? "",
+		serviceTier: undefined,
+	};
+
+	// A rate_limits event beside an answer carries no refusal status: 200 names the answer
+	// it arrived beside, as an HTTP answer's status would.
+	recordAnswer(routed, refusal?.headers ?? rateLimitHeaders ?? {}, refusal?.status ?? 200, ctx, live.moveThresholds, now, captured, sessionKey);
 };
 
 /**
@@ -2016,6 +2390,29 @@ const onBeforeProviderRequest = (
 };
 
 /**
+ * Clear one seat's used-up and unavailable marks, each clearing writing its usual routing
+ * line: a request that got through on that seat proves its login has usage and its model is
+ * usable again, visible to every session at its next request. Used at a turn's end for the
+ * seat that answered and at a summary's end for the seat that served it. A write that fails
+ * is reported once and never stops the session.
+ */
+const clearMarksOfSeat = (ctx: ExtensionContext, role: string, login: string, model: string): void => {
+	try {
+		const servedSeat: RoutingSeat = { account: login, model };
+
+		if (clearMark(limitKeyOf(ctx.modelRegistry, login, model), ctx.mode)) {
+			logRoutingEvent({ event: "mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+
+		if (clearUnavailableMark(`${login}/${model}`, ctx.mode)) {
+			logRoutingEvent({ event: "unavailable_mark_cleared", role, ...capturedOf(ctx), from: servedSeat, to: servedSeat });
+		}
+	} catch (error) {
+		reportOnce(`chains: cannot clear the mark on ${limitKeyOf(ctx.modelRegistry, login, model)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
+	}
+};
+
+/**
  * At the end of a turn: a pending timed resume ends when an assistant message answered, and a mark on the
  * account that answered goes. An assistant message that finished without an error proves its account has
  * usage, so a mark on the account that answered is out of date: it was the retry that just answered, and
@@ -2040,8 +2437,13 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 	// A turn that answered ends any pending timed resume, on whatever model it answered: the
 	// pane is no longer stopped for usage. A custom-message turn (a Notice) can answer while
 	// a timer waits, without ever passing an input handler that would have cancelled it, and
-	// leaving that timer would fire an unrequested resume turn at the reset time.
-	if (answered) {clearResumeTimerFor(resumes, ctx);}
+	// leaving that timer would fire an unrequested resume turn at the reset time. It also
+	// drops the answering seat's held refusal, on whatever model answered — a refusal a
+	// hand-picked or summary request left held must not describe a later request's failure.
+	if (answered) {
+		clearResumeTimerFor(resumes, ctx);
+		dropPendingRefusal(sessionKeyOf(ctx), message.provider, message.model);
+	}
 
 	const model = ctx.model;
 
@@ -2057,22 +2459,7 @@ const onTurnEnd = (event: TurnEndEvent, ctx: ExtensionContext, holders: ChainsHo
 
 	if (!seat) {return;}
 
-	try {
-		const answeredSeat = routingSeatOf(entries, seat);
-		const cleared = clearMark(limitAt(ctx.modelRegistry, entries, seat), ctx.mode);
-
-		if (cleared) {
-			logRoutingEvent({ event: "mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-
-		// A successful probe answer removes the seat's unavailable mark the same way, visible to every
-		// session at its next request: the refusal was intermittent, or the model is reachable again.
-		if (clearUnavailableMark(seatKey(entries, seat), ctx.mode)) {
-			logRoutingEvent({ event: "unavailable_mark_cleared", role: model.id, ...capturedOf(ctx), from: answeredSeat, to: answeredSeat });
-		}
-	} catch (error) {
-		reportOnce(`chains: cannot clear the mark on ${limitAt(ctx.modelRegistry, entries, seat)} in ${accountsPath()}: ${errorMessage(error)}`, ctx.mode);
-	}
+	clearMarksOfSeat(ctx, model.id, accountAt(entries, seat), entries[seat.entry].model);
 };
 
 /** This session's branch, when pi can hand it over. */
@@ -2102,6 +2489,198 @@ const latestSuccessfulAnswerOf = (branch: ReturnType<ExtensionContext["sessionMa
 	}
 
 	return undefined;
+};
+
+/**
+ * The selection a branch's last model_change entry names, which a resume with `--model` or
+ * a tree move can leave stale (see SummaryCandidates for when it is used). Undefined when
+ * the branch names no selection.
+ */
+const latestSelectionOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>) => {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+
+		if (entry.type !== "model_change") {continue;}
+
+		return { provider: entry.provider, id: entry.modelId };
+	}
+
+	return undefined;
+};
+
+/** How many model_change entries a branch holds. */
+const modelChangeCountOf = (branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>): number => {
+	let count = 0;
+
+	for (const entry of branch) {
+		if (entry.type === "model_change") {count++;}
+	}
+
+	return count;
+};
+
+/**
+ * When a switch during a compaction announcement settled a different selection than the
+ * live one, that settled selection (see SummaryCandidates for which selection counts);
+ * undefined while nothing was switched, so the caller keeps the live selection.
+ * Recordings at or before the event's count are dropped: their switches predate this
+ * announcement.
+ */
+const announcedSelectionOf = (
+	ctx: ExtensionContext,
+	branchEntries: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>,
+): { provider: string; id: string } | undefined => {
+	const key = sessionKeyOf(ctx);
+	const snapshotCount = modelChangeCountOf(branchEntries);
+	const recorded = selectionBeforeSwitch.get(key);
+
+	if (recorded) {
+		for (const count of recorded.keys()) {
+			if (count <= snapshotCount) {recorded.delete(count);}
+		}
+
+		if (recorded.size === 0) {selectionBeforeSwitch.delete(key);}
+	}
+
+	const branch = branchOf(ctx);
+
+	if (!branch || modelChangeCountOf(branch) <= snapshotCount) {return undefined;}
+
+	for (const previous of recorded?.values() ?? []) {
+		return previous;
+	}
+
+	return latestSelectionOf(branchEntries);
+};
+
+/**
+ * The role a summary seat is named under: the selected role when it lists that seat, else
+ * the first role that does, else the selected role or "hand-picked". The clearing itself
+ * needs only the login and model.
+ */
+const roleOfSummarySeat = (
+	holders: ChainsHolders,
+	selected: { provider: string; id: string } | undefined,
+	login: string,
+	model: string,
+): string => {
+	const seat = { provider: login, model };
+	const selectedHolder = selected?.provider === "chain" ? holders[selected.id] : undefined;
+
+	if (selected?.provider === "chain" && selectedHolder && seatRefOf(selectedHolder.entries, seat)) {return selected.id;}
+
+	const containing = Object.entries(holders).find(([, holder]) => seatRefOf(holder.entries, seat) !== undefined)?.[0];
+
+	if (containing !== undefined) {return containing;}
+
+	return selected?.provider === "chain" ? selected.id : "hand-picked";
+};
+
+/**
+ * Remember this session's candidate summary seats when pi announces a compaction or a tree
+ * navigation. The answered candidate is the last answer in the conversation being
+ * summarized, by its own login and model, whatever model is selected now — a hand-picked
+ * physical model, or another role that does not list the seat that answered last, remembers
+ * it the same way. The selected candidate is a hand-picked physical model itself, which pi
+ * sends its own summary to when no Chain is involved. A summary pi makes on a Chain role
+ * adds the routed candidate at the router (see the direct request there). Neither candidate
+ * alone decides anything: the successful summary's event names its maker, and only the
+ * matching candidate is cleared. For a compaction, `announced` stands in for the live
+ * selection when a switch during the announcement settled it (see SummaryCandidates); a
+ * tree navigation passes no `announced` and keeps the live selection.
+ */
+const rememberSummarySeat = (
+	ctx: ExtensionContext,
+	holders: ChainsHolders,
+	answered: ReturnType<typeof latestSuccessfulAnswerOf>,
+	announcement: "compaction" | "tree",
+	announced?: { provider: string; id: string },
+): void => {
+	const key = sessionKeyOf(ctx);
+	const liveSelection = selectedModelOf(ctx);
+
+	const selected = announcement === "compaction" && announced ? announced : liveSelection;
+	const candidates: SummaryCandidates = { announcement };
+
+	if (answered) {
+		candidates.answered = { role: roleOfSummarySeat(holders, selected, answered.provider, answered.model), login: answered.provider, model: answered.model };
+	}
+
+	if (selected && selected.provider !== "chain") {
+		candidates.selected = { role: roleOfSummarySeat(holders, selected, selected.provider, selected.id), login: selected.provider, model: selected.id };
+	}
+
+	if (announcement === "compaction" && selected?.provider === "chain") {
+		candidates.announcedRole = selected.id;
+	}
+
+	if (candidates.answered || candidates.selected || candidates.announcedRole) {
+		summarySeats.set(key, candidates);
+	} else {
+		summarySeats.delete(key);
+	}
+};
+
+/**
+ * A summary got through: clear its serving seat's marks, as an ordinary answer does, and
+ * forget every candidate. An extension's summary was served by the seat that answered last,
+ * whatever else was routed since; a summary pi made was served by the seat the Chain chose,
+ * or by the hand-picked model selected at its announcement when no Chain was involved. The
+ * clearing works from the candidate's login and model themselves, not from whatever model
+ * is selected by then, so switching model before or during the summary leaves nothing held
+ * back. The memory is this session's own, so sessions sharing one process clear only their
+ * own login.
+ */
+const clearSummarySeatMarks = (ctx: ExtensionContext, fromExtension: boolean): void => {
+	const key = sessionKeyOf(ctx);
+	const held = summarySeats.get(key);
+
+	summarySeats.delete(key);
+
+	if (!held) {return;}
+
+	const seat = fromExtension ? held.answered : (held.routed ?? held.selected);
+
+	if (seat) {clearMarksOfSeat(ctx, seat.role, seat.login, seat.model);}
+};
+
+/** After a compaction: a summary that got through clears its serving seat's marks. */
+const onSessionCompact = (event: SessionCompactEvent, ctx: ExtensionContext): void => {
+	clearSummarySeatMarks(ctx, event.fromExtension);
+};
+
+/** Before a compaction: remember the candidate seats, and the announced selection when a switch during the announcement settled it (see announcedSelectionOf). */
+const onSessionBeforeCompact = (event: SessionBeforeCompactEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	rememberSummarySeat(ctx, holders, latestSuccessfulAnswerOf(event.branchEntries), "compaction", announcedSelectionOf(ctx, event.branchEntries));
+};
+
+/**
+ * Before tree navigation: remember the seat an extension's branch summary would go to, for
+ * the navigation's end to clear. The branch being left behind is the conversation summarized;
+ * when it holds no successful answer, the answer last in the whole branch stands in.
+ */
+const onSessionBeforeTree = (event: SessionBeforeTreeEvent, ctx: ExtensionContext, holders: ChainsHolders): void => {
+	const branch = branchOf(ctx);
+	const answered = latestSuccessfulAnswerOf(event.preparation.entriesToSummarize) ?? (branch ? latestSuccessfulAnswerOf(branch) : undefined);
+
+	rememberSummarySeat(ctx, holders, answered, "tree");
+};
+
+/**
+ * After a tree navigation: a branch summary that landed clears its seat's marks; a
+ * navigation with no summary clears nothing. Recorded switch selections are dropped too:
+ * their model_change counts belonged to the branch left behind.
+ */
+const onSessionTree = (event: SessionTreeEvent, ctx: ExtensionContext): void => {
+	selectionBeforeSwitch.delete(sessionKeyOf(ctx));
+
+	if (!event.summaryEntry) {
+		summarySeats.delete(sessionKeyOf(ctx));
+
+		return;
+	}
+
+	clearSummarySeatMarks(ctx, event.fromExtension === true);
 };
 
 /** This session's seat turn, when the router state pi keeps on its branch holds one. */
@@ -2325,12 +2904,13 @@ type PlannedMove = {
 type PendingPlannedMoves = Map<string, PlannedMove>;
 
 /**
- * The planned move this session owes on the person's next message, when the seat that answered
- * last carries a live planned mark (and no used-up mark, which takes precedence) and another
- * seat or entry may take the request. The last successful answer on the branch names that seat,
- * so a session idle on the account when another session's reading set the mark is found the same
- * way as one whose own last turn set it. Undefined when the session has no such seat, or nowhere
- * else to go.
+ * The planned move this session owes on the person's next message, when the seat that
+ * answered last is held back by a live planned mark (a used-up mark still standing
+ * takes precedence, as isPlannedBlocked says) and another seat or entry may take the
+ * request. The last successful answer on the branch names that seat, so a session idle
+ * on the account when another session's reading set the mark is found the same way as
+ * one whose own last turn set it. Undefined when the session has no such seat, or
+ * nowhere else to go.
  */
 const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMove, "compacted"> | undefined => {
 	const model = ctx.model;
@@ -2358,13 +2938,11 @@ const plannedMoveFor = (ctx: ExtensionContext, live: LiveChains): Omit<PlannedMo
 	const file = readAccountsFile(ctx.mode);
 	const planned = plannedMarksOf(file);
 	const account = limitAt(ctx.modelRegistry, entries, seat);
-	const mark = planned[account];
-
-	if (!mark || mark.resetsAt <= now) {return undefined;}
-
 	const marks = marksOf(file);
 
-	if (isUsedUp(marks, account, now)) {return undefined;}
+	if (!isPlannedBlocked(planned, marks, account, now)) {return undefined;}
+
+	const mark = planned[account];
 
 	// The turn this session's next route would start from: the one it took, or the shared count
 	// its route would take now, so the seat named here is the seat the request actually goes to.
@@ -2660,15 +3238,21 @@ const armResumeTimer = (pi: ExtensionAPI, live: LiveChains, timers: ResumeTimers
  * with no mark counts as due now and wins over a marked account's later reset time: at the
  * stop every account carried a mark, so a missing one means another pane answered on that
  * account and cleared it, and waiting for the remaining marks — or, when every mark was
- * cleared, for nothing at all — would leave the pane stopped while usage is back. A seat
- * marked unavailable is the exception: it never carried a used-up mark to be cleared, so
- * its missing mark says nothing about usage coming back, and it never counts as due now;
- * and a used-up reset time that has already passed contributes nothing from it either,
- * because usage being back does not unmark the seat — arming a timer for a past time
- * would fire at once, re-stop on the same mark, and fire again without end. An
- * unavailable mark carries no reset time and sets no timer of its own; a used-up mark
- * on another seat of the role still sets the timer at its reset time, as at the settle,
- * and so does a used-up mark with a reset time still ahead on the marked seat itself.
+ * cleared, for nothing at all — would leave the pane stopped while usage is back.
+ * A seat the route cannot use is the exception: one marked unavailable, one outside
+ * its Token Harbor plan, or one whose model this folder does not have. Such a seat
+ * never counts as due now — for a marked seat its missing mark says nothing about usage
+ * coming back, and a seat outside the plan or without its model can take no request
+ * whatever its usage — and a used-up reset time that has already passed contributes
+ * nothing from it either, because that time coming does not make the seat usable:
+ * arming a timer for a past time would fire at once, re-stop on the same marks, and
+ * fire again without end. An expired mark now stays in the shared file until a request
+ * answers on its login (pi-chains-okq.28.5), so this guard is what keeps such a mark
+ * from arming that loop; a plan refusal does not clear it either, because it is not
+ * an answer. An unavailable mark carries no reset time and sets no timer of its own;
+ * a used-up mark on another seat of the role still sets the timer at its reset time,
+ * as at the settle, and so does a used-up mark with a reset time still ahead on such
+ * a seat itself.
  */
 const scheduleResumeTimer = (
 	pi: ExtensionAPI,
@@ -2694,13 +3278,13 @@ const scheduleResumeTimer = (
 		for (const [seat, seatAccount] of item.seats.entries()) {
 			const account = limitKeyOf(ctx.modelRegistry, seatAccount, item.model);
 			const at = { entry, seat };
-			const markedUnavailable = isUnavailableSeat(unavailable, entries, at);
+			const unusableSeat = isExcludedSeat(unavailable, entries, at) || !hasModel(ctx.modelRegistry, entries, at);
 			const markedReset = marks[account]?.resetsAt;
 			let resetsAt: number | undefined;
 
 			if (markedReset !== undefined) {
-				if (!(markedUnavailable && markedReset <= now)) {resetsAt = markedReset;}
-			} else if (missingMark === "due now" && !markedUnavailable) {
+				if (!(unusableSeat && markedReset <= now)) {resetsAt = markedReset;}
+			} else if (missingMark === "due now" && !unusableSeat) {
 				resetsAt = now;
 			}
 
@@ -2847,6 +3431,25 @@ const onModelSelect = (
 ): void => {
 	const sessionKey = sessionKeyOf(ctx);
 
+	// Remember what was selected before this switch, keyed by the branch's model_change
+	// count just after it: pi appends the switch's entry before emitting this event, so
+	// the count names this switch among the branch's. A compaction announcement reads the
+	// first recording past its snapshot's count (see announcedSelectionOf).
+	if (event.previousModel) {
+		const branch = branchOf(ctx);
+
+		if (branch) {
+			let recorded = selectionBeforeSwitch.get(sessionKey);
+
+			if (!recorded) {
+				recorded = new Map();
+				selectionBeforeSwitch.set(sessionKey, recorded);
+			}
+
+			recorded.set(modelChangeCountOf(branch), { provider: event.previousModel.provider, id: event.previousModel.id });
+		}
+	}
+
 	// The displays follow the selection at once: a hand-picked model, or another role.
 	// The usage text switches to the new model's account before any request goes out on
 	// it, and clears when the new model maps to no account; on a Chain role both texts
@@ -2969,15 +3572,20 @@ const onBeforeAgentStart = (
 };
 
 /**
- * Mark one seat's usage limit used up until `resetsAt`, log the mark, and ask pi for one more
- * request so the next seat or entry answers. Undefined when the mark cannot be written:
- * without it the next request would reach the same used-up account again, so the turn stops.
+ * Mark one seat's usage limit used up, as one refusal description says: when the login is
+ * tried again, whether that time was given or guessed, and why. Log the mark — its line
+ * carries the reason, whether the time was given or guessed, and the provider's raw
+ * reason name where there is one, never the whole refusal event — and ask pi for one more
+ * request so the next seat or entry answers. The words on screen and on standard error
+ * are the held-back wording for that description, with today's words on what the session
+ * does next after them. Undefined when the mark cannot be written: without it the next
+ * request would reach the same used-up account again, so the turn stops.
  */
-const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, resetsAt: number): AgentBeforeSettleEventResult | undefined => {
+const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, seat: SeatRef, refusal: UsageLimitDescription): AgentBeforeSettleEventResult | undefined => {
 	const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 
 	try {
-		markUsedUp(limitKey, resetsAt, ctx.mode);
+		markUsedUp(limitKey, refusal, ctx.mode);
 	} catch (error) {
 		// Without the mark the next request would reach the same used-up account again.
 		if (ctx.mode !== "tui") {
@@ -2987,20 +3595,32 @@ const markSeatUsedUp = (ctx: ExtensionContext, role: string, entries: Chain, sea
 		return undefined;
 	}
 
-	logRoutingEvent({ event: "mark_set", role, ...capturedOf(ctx), from: routingSeatOf(entries, seat), to: null, resetsAt });
+	const details: RoutingEventDetails = {
+		event: "mark_set",
+		role,
+		...capturedOf(ctx),
+		from: routingSeatOf(entries, seat),
+		to: null,
+		resetsAt: refusal.resetsAt,
+		resetSource: refusal.resetSource,
+	};
 
-	const resetsAtText = new Date(resetsAt).toISOString();
+	if (refusal.reason !== undefined) {details.reason = refusal.reason;}
 
-	if (ctx.mode !== "tui") {
-		console.error(`chains: ${limitLabel(limitKey)} is used up until ${resetsAtText}; continuing on chain/${role}, on the next seat or the next entry`);
-	}
+	if (refusal.rawReason !== undefined) {details.rawReason = refusal.rawReason;}
+
+	logRoutingEvent(details);
+
+	const lines = heldBackMoveLines(limitKey, refusal, role);
+
+	if (ctx.mode !== "tui") {console.error(lines.stderr);}
 
 	return {
 		entries: [
 			{
 				type: "custom_message",
 				customType: "chains",
-				content: `chain/${role}: ${isFreeLimitKey(limitKey) ? "" : "the account "}${limitLabel(limitKey)} is used up until ${resetsAtText}. Carry on with the work; the session continues on the same model on the next seat, and moves down the Chain only when every seat is used up.`,
+				content: lines.session,
 				display: true,
 			},
 		],
@@ -3078,12 +3698,33 @@ const onBeforeSettle = async (
 			return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		return markSeatUsedUp(ctx, model.id, entries, seat, allowance?.resetAt ?? Date.now() + DEFAULT_RESET);
+		// Through the one refusal description, as for every provider: the allowance
+		// check's reset time counts only where it lies ahead, and a reset already past
+		// (this Mac's clock ahead of Token Harbor's) falls through to the guess instead
+		// of expiring the mark as written and hammering the login without end.
+		const refusal = usageLimitDescription({ message: last.errorMessage, now: Date.now(), resetsAt: allowance?.resetAt });
+
+		return markSeatUsedUp(ctx, model.id, entries, seat, refusal);
 	}
 
-	if (!isUsageLimit(last.errorMessage)) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+	// This seat's own pending refusal, from its stream event or its response headers:
+	// taken now, so no later request can use it. A workspace out of credits or at its
+	// spending cap is a usage limit even when pi's reduced sentence does not say so; any
+	// other refusal is one only when the error text says the login ran out.
+	const pending = takePendingRefusal(sessionKeyOf(ctx), accountAt(entries, seat), entries[seat.entry].model);
+	const namedCreditsOrCap = pending?.reason === "credits" || pending?.reason === "spending_cap";
 
-	return markSeatUsedUp(ctx, model.id, entries, seat, resetAfter(last.errorMessage, Date.now()));
+	if (!isUsageLimit(last.errorMessage) && !namedCreditsOrCap) {return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);}
+
+	const description = usageLimitDescription({
+		message: last.errorMessage,
+		now: Date.now(),
+		resetsAt: pending?.resetsAt,
+		windows: pending?.windows,
+		rawReason: pending?.rawReason,
+	});
+
+	return markSeatUsedUp(ctx, model.id, entries, seat, description);
 };
 
 export default function chains(pi: ExtensionAPI): void {
@@ -3146,8 +3787,24 @@ export default function chains(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (event, ctx) => onSessionStart(event, ctx, pi, live, resumes));
 	pi.on("turn_end", (event, ctx) => onTurnEnd(event, ctx, holders, resumes));
+	// A summary that gets through proves its login works: the seat expected to serve it is
+	// remembered before it is made and cleared when it lands, for a compaction and a branch
+	// summary alike. A failed or cancelled compaction drops the remembered seat and clears
+	// nothing, so its login stays marked until a request answers on it.
+	pi.on("session_before_compact", (event, ctx) => onSessionBeforeCompact(event, ctx, holders));
+	pi.on("session_compact", (event, ctx) => onSessionCompact(event, ctx));
+	pi.on("session_compact_failed", (_event, ctx) => {
+		summarySeats.delete(sessionKeyOf(ctx));
+	});
+	pi.on("session_before_tree", (event, ctx) => onSessionBeforeTree(event, ctx, holders));
+	pi.on("session_tree", (event, ctx) => onSessionTree(event, ctx));
+	// A new turn drops every refusal this session still holds: one held at a turn's start
+	// belongs to an earlier request (a hand-picked or aborted one no settle consumed),
+	// and a later failure must be described by its own request alone.
+	pi.on("turn_start", (_event, ctx) => dropSessionPendingRefusals(sessionKeyOf(ctx)));
 	pi.on("agent_before_settle", (event, ctx) => onBeforeSettle(event, ctx, holders, resumes));
 	pi.on("after_provider_response", (event, ctx) => onProviderResponse(event, ctx, lastRouted, live.moveThresholds));
+	pi.on("provider_stream_event", (event, ctx) => onProviderStreamEvent(event, ctx, live));
 	pi.on("before_provider_request", (event, ctx) => onBeforeProviderRequest(event, ctx, lastRouted));
 	pi.on("input", (event, ctx) => onInput(event, ctx, pi, live, pendingMoves, resumes));
 	// The person typing a command pi never shows as input cancels a pending resume timer
@@ -3165,7 +3822,12 @@ export default function chains(pi: ExtensionAPI): void {
 		const sessionKey = sessionIdOf(ctx) ?? "";
 
 		pendingMoves.delete(sessionKey);
+
+		dropSessionPendingRefusals(sessionKey);
+
 		clearServingSeat(sessionKey);
+		summarySeats.delete(sessionKey);
+		selectionBeforeSwitch.delete(sessionKey);
 		clearUsageStatus(sessionKey);
 		resumes.stops.delete(sessionKey);
 		clearResumeTimer(resumes.timers, sessionKey);

@@ -1,6 +1,11 @@
 /**
  * Reading usage limits from failures: whether a provider's refusal means a login is used up,
  * when its usage comes back, which limit a model draws on, and Token Harbor's spent allowance.
+ * One description of a refusal (usageLimitDescription) says when the login is tried again,
+ * whether that time was given by the provider or guessed here, and why it was refused, from
+ * the error text and, for a Codex refusal event, the reset time, windows and raw reason the
+ * event itself carries (codexRefusalOf): every place that marks, logs or words a refusal
+ * uses that one description, for every provider.
  *
  * A seat whose provider refuses its model with the exact wording model '<id>' does not exist or
  * you lack access, case-insensitively and naming that seat's own model where an id is present,
@@ -222,8 +227,29 @@ const resetLengthOf = (message: string): number | undefined => {
 	return total;
 };
 
-/** When usage comes back: the time or length the provider's message names, else DEFAULT_RESET from now. */
-export const resetAfter = (message: string, now: number): number => {
+/**
+ * The length pi's own Codex wording names, "Try again in ~29 min.", "try again in 12s": one
+ * number and one unit (m/min/minutes, s/sec/seconds, h/hour/hours), in milliseconds.
+ * Undefined when it names none.
+ */
+const tryAgainLengthOf = (message: string): number | undefined => {
+	const match = /try again in\s*~?\s*(\d+(?:\.\d+)?)\s*(minutes?|mins?|m|seconds?|secs?|s|hours?|h)\b/i.exec(message);
+
+	if (!match) {return undefined;}
+
+	const value = Number(match[1]);
+	const unit = match[2].toLowerCase();
+
+	return unit.startsWith("h") ? value * 3_600_000 : unit.startsWith("s") ? value * 1000 : value * 60_000;
+};
+
+/**
+ * When usage comes back, when the provider's message names a time: an ISO time, a length
+ * usage resets in, pi's "Try again in ~N min." length, or a clock time in the zone the
+ * message names. Undefined when it names none, so the caller can tell a given time from
+ * the DEFAULT_RESET guess.
+ */
+const resetNamedIn = (message: string, now: number): number | undefined => {
 	// An ISO time in the text is exact, so it wins: Muse Code's refusal names its reset this way
 	// ("Your usage window resets at 2026-12-20T19:36:00.000Z."), since its structured reset field
 	// never reaches pi through the bridge.
@@ -239,9 +265,13 @@ export const resetAfter = (message: string, now: number): number => {
 
 	if (length !== undefined) {return now + length;}
 
+	const tryAgain = tryAgainLengthOf(message);
+
+	if (tryAgain !== undefined) {return now + tryAgain;}
+
 	const clock = /resets?(?:\s+at)?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]m)/i.exec(message);
 
-	if (!clock) {return now + DEFAULT_RESET;}
+	if (!clock) {return undefined;}
 
 	const timeZone = zoneOf(message);
 	const today = zoneParts(new Date(now), timeZone);
@@ -252,6 +282,164 @@ export const resetAfter = (message: string, now: number): number => {
 	if (at.getTime() <= now) {at = zonedTime(today.year, today.month, today.day + 1, hour, minute, timeZone);}
 
 	return at.getTime();
+};
+
+/** Why a provider refused a request, as pi-chains names it: a spent window, a workspace out of credits, or a workspace at its spending cap. */
+export type UsageLimitReason = "window" | "credits" | "spending_cap";
+
+/** Whether a mark's reset time was given by the provider or guessed by pi-chains (DEFAULT_RESET). */
+export type ResetSource = "given" | "guessed";
+
+/** One description of a refusal: when the login is tried again, whether that time was given or guessed, why it was refused, and the provider's raw reason name where it gave one. */
+export type UsageLimitDescription = {
+	resetsAt: number;
+	resetSource: ResetSource;
+	reason: UsageLimitReason | undefined;
+	rawReason: string | undefined;
+};
+
+/** One usage window a refusal reports: how much of it is spent, in percent, and when it resets, where it names a reset time. */
+export type RefusalWindow = { percent: number; resetsAt: number | undefined };
+
+/**
+ * The reason pi-chains makes of a provider's raw reason name: Codex's rate-limit-reached
+ * types name a spent window (rate_limit_reached), a workspace out of credits
+ * (workspace_owner_credits_depleted, workspace_member_credits_depleted) or a workspace at
+ * its spending cap (workspace_owner_usage_limit_reached,
+ * workspace_member_usage_limit_reached); its spend-limit and credit error codes name the
+ * same two. A name pi-chains does not know is a spent window, so a new word from a
+ * provider never stops a Chain. Undefined when the provider gave no raw name.
+ */
+export const usageLimitReasonOf = (rawReason: string | undefined): UsageLimitReason | undefined => {
+	if (rawReason === undefined) {return undefined;}
+
+	if (rawReason === "workspace_owner_credits_depleted" || rawReason === "workspace_member_credits_depleted" || rawReason === "credit_balance_exhausted" || rawReason === "insufficient_quota") {return "credits";}
+
+	if (rawReason === "workspace_owner_usage_limit_reached" || rawReason === "workspace_member_usage_limit_reached" || rawReason === "spend_limit_reached") {return "spending_cap";}
+
+	return "window";
+};
+
+/**
+ * One refusal described: when the login is tried again, whether the time was given or
+ * guessed, and why. The time is chosen from the most exact source to the least: the reset
+ * time in the refusal itself; else the reset of a window the same refusal reports as
+ * full (100 percent or more) and names a reset for, the latest when several full windows
+ * name one; else a time the error text names; else DEFAULT_RESET from now, a guess. A
+ * time that is not ahead of now — pi's own "Try again in ~0 min." when a reset is seconds
+ * away, or a resets_at this Mac's clock has passed — is no hold at all: the mark would be
+ * expired as written and the same login refused again and again, so such a time falls
+ * through to the next source like a time never named. A workspace out of credits or at its
+ * spending cap is not held back by a window, so it always takes the guess, even when the
+ * refusal also names a window's reset.
+ */
+export const usageLimitDescription = (input: {
+	message: string;
+	now: number;
+	resetsAt?: number;
+	windows?: ReadonlyArray<RefusalWindow>;
+	rawReason?: string;
+}): UsageLimitDescription => {
+	const rawReason = input.rawReason?.trim() || undefined;
+	const reason = usageLimitReasonOf(rawReason);
+
+	if (reason === "credits" || reason === "spending_cap") {
+		return { resetsAt: input.now + DEFAULT_RESET, resetSource: "guessed", reason, rawReason };
+	}
+
+	if (input.resetsAt !== undefined && Number.isFinite(input.resetsAt) && input.resetsAt > input.now) {
+		return { resetsAt: input.resetsAt, resetSource: "given", reason, rawReason };
+	}
+
+	const fullResetsAt = (input.windows ?? [])
+		.filter((window): window is RefusalWindow & { resetsAt: number } => window.percent >= 100 && window.resetsAt !== undefined && window.resetsAt > input.now)
+		.reduce<number | undefined>((latest, window) => (latest === undefined || window.resetsAt > latest ? window.resetsAt : latest), undefined);
+
+	if (fullResetsAt !== undefined) {return { resetsAt: fullResetsAt, resetSource: "given", reason, rawReason };}
+
+	const named = resetNamedIn(input.message, input.now);
+
+	if (named !== undefined && named > input.now) {return { resetsAt: named, resetSource: "given", reason, rawReason };}
+
+	return { resetsAt: input.now + DEFAULT_RESET, resetSource: "guessed", reason, rawReason };
+};
+
+/** A header set by lower-case name, because header names arrive in any case. */
+export const headersByLowerCaseName = (headers: Record<string, string>): Record<string, string> =>
+	Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
+
+/** The raw reason name a header or an error body carries, where it carries a readable one: an empty value is no name. */
+const rawReasonNameOf = (value: unknown): string | undefined => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined);
+
+/** The provider's raw reason name a header set carries: Codex's x-codex-rate-limit-reached-type, where it sends one. */
+export const rawReasonOfHeaders = (headers: Record<string, string>): string | undefined =>
+	rawReasonNameOf(headersByLowerCaseName(headers)["x-codex-rate-limit-reached-type"]);
+
+/** What a Codex refusal event carries that a refusal description needs: its reset time, its headers, and its raw reason name and reason. */
+export type CodexRefusal = {
+	resetsAt: number | undefined;
+	status: number;
+	headers: Record<string, string>;
+	rawReason: string | undefined;
+	reason: UsageLimitReason | undefined;
+};
+
+/** An epoch time in milliseconds, from the epoch seconds (or milliseconds already) a provider names. Undefined for anything but a positive number. */
+export const epochMsOf = (value: unknown): number | undefined =>
+	typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value > 10_000_000_000 ? value : value * 1000) : undefined;
+
+/**
+ * A Codex refusal event as the published client reads it (tests/fixtures/codex-refusal.json
+ * says where the shape came from): a wrapped error event, { type: "error", status,
+ * error: { type, code, message, resets_at, ... }, headers }, or a failed response,
+ * { type: "response.failed", response: { error, ... } }, with the rate-limit headers
+ * beside the error or inside it. Undefined for any other event, and for an error event
+ * with no nested error object, which carries nothing pi-chains cannot read in the error
+ * text. Header values are the strings a header carries, as the published client converts
+ * JSON header values. The event itself is never kept: only these fields leave this reader.
+ */
+export const codexRefusalOf = (data: unknown, now: number): CodexRefusal | undefined => {
+	if (!isObject(data) || typeof data.type !== "string") {return undefined;}
+
+	let error: unknown;
+	let besideHeaders: unknown;
+
+	if (data.type === "error") {
+		error = data.error;
+		besideHeaders = data.headers;
+	} else if (data.type === "response.failed" && isObject(data.response)) {
+		error = data.response.error;
+		besideHeaders = data.response.headers;
+	} else {
+		return undefined;
+	}
+
+	if (!isObject(error)) {return undefined;}
+
+	const headers: Record<string, string> = {};
+
+	for (const source of [error.headers, besideHeaders]) {
+		if (!isObject(source)) {continue;}
+
+		for (const [name, value] of Object.entries(source)) {
+			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {headers[name] = String(value);}
+		}
+	}
+
+	let resetsAt = epochMsOf(error.resets_at);
+
+	if (resetsAt === undefined && typeof error.resets_in_seconds === "number" && Number.isFinite(error.resets_in_seconds) && error.resets_in_seconds >= 0) {
+		resetsAt = now + Math.round(error.resets_in_seconds * 1000);
+	}
+
+	// The raw reason name, most specific first: the rate-limit-reached-type header, else
+	// the error body's code, else its type (the plain published shape names only
+	// type: "usage_limit_reached"). A name pi-chains does not know is kept as the raw
+	// name and read as a full window, so the next odd refusal can be explained from the log.
+	const rawReason = rawReasonOfHeaders(headers) ?? rawReasonNameOf(error.code) ?? rawReasonNameOf(error.type);
+	const status = typeof data.status === "number" && Number.isFinite(data.status) ? data.status : 429;
+
+	return { resetsAt, status, headers, rawReason, reason: usageLimitReasonOf(rawReason) };
 };
 
 export const isUsageLimit = (message: string): boolean => USAGE_LIMIT_MESSAGES.some((pattern) => pattern.test(message));
