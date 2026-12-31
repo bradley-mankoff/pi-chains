@@ -9906,9 +9906,9 @@ test("a stand-in provider part added to the reader gives its hand-picked login a
 });
 
 test("a hand-picked OpenCode Go model with no auth.json entry shows usage unknown in gray, as before (pi-chains-okq.24.14)", async () => {
-	// No auth.json stands in this workspace: pi knows the login only by its models' base
-	// URL (its key may stand in models.json or the OPENCODE_API_KEY environment variable),
-	// which named its footer account before the reader decided hand-picked accounts.
+	// No auth.json stands in this workspace, and the reader finds the login's key in
+	// neither models.json nor the OPENCODE_API_KEY environment variable either: with
+	// its key found nowhere it stays account-only, under the name its base URL gave it.
 	const workspace = makeWorkspace({ recordStatus: true });
 
 	try {
