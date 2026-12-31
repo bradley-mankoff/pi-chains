@@ -99,7 +99,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	accountsPath,
-	apiKeyLookupOf,
 	capturedOf,
 	claimRetry,
 	claimUnavailableRetry,
@@ -125,7 +124,6 @@ import type { Claim, Mark, Marks, PlannedMarks, UnavailableMarks } from "./share
 import {
 	TOKEN_HARBOR_BASE_URL_PREFIX,
 	TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE,
-	fetchTokenHarborAllowance,
 	isFreeLimitKey,
 	isUnavailableRefusal,
 	isUsageLimit,
@@ -137,7 +135,7 @@ import {
 	usageLimitDescription,
 } from "./usage-limits.js";
 import type { CodexRefusal, ModelLookup, RefusalWindow, UsageLimitDescription, UsageLimitReason } from "./usage-limits.js";
-import { codexWindowsOf } from "./readings.js";
+import { codexWindowsOf, tokenHarborAllowanceFromReader } from "./readings.js";
 import type { LastRoutedHolder } from "./readings.js";
 import { logRoutingEvent } from "./routing-log.js";
 import type { RoutingEventDetails, RoutingSeat, ServiceTier } from "./routing-log.js";
@@ -1530,11 +1528,12 @@ export const beforeProviderRequest = (
  * the next seat or the next entry answers. When the final error is the route's own used-up
  * error, every entry was used up, so the handler only records the stop for the timed resume
  * its settle arms. A Token Harbor login is known by its models' base URL, and its refusal
- * wording is not documented: for it, the free allowance check decides whether an allowance is
- * spent, whatever the error said, and a check with room (or one that cannot be read) leaves the
+ * wording is not documented: for it, a check-now ask of the usage reader decides whether an
+ * allowance is spent, whatever the error said, and a check with room (or one that cannot be
+ * read) leaves the
  * failure ordinary unless its wording is the observed does-not-exist refusal for that seat's
  * model, which marks the seat unavailable instead. The models are already registered; this handler only reads ctx, files
- * and, for a Token Harbor login, the allowance check, never pi.*. Its notice reaches a TUI
+ * and, for a Token Harbor login, the usage reader, never pi.*. Its notice reaches a TUI
  * session as the display:true chat message below, so it stays off stderr there: in the
  * alternate screen a mid-session stderr write lands where the cursor is, over the input box,
  * until the next render wipes it. Other modes keep stderr, their only channel. The
@@ -1574,8 +1573,9 @@ export const beforeSettle = async (
 
 	if (!seat) {return undefined;}
 
-	// Token Harbor's refusal wording is not documented, so its allowance check decides, not the
-	// message: the check is read only here, after a failed request, never for the footer or a timer.
+	// Token Harbor's refusal wording is not documented, so the usage reader's check decides,
+	// not the message: the check-now ask is made only here, after a failed request, never
+	// for the footer or on a timer, and waits at most five seconds for the reader.
 	if (baseUrlAt(ctx.modelRegistry, entries, seat).startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {
 		// Its two refusals share HTTP 402, so the code decides between them: a model outside
 		// the plan marks nothing and is skipped, while any other refusal is settled by the check.
@@ -1583,20 +1583,20 @@ export const beforeSettle = async (
 			return skipNotInPlanSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		const allowance = await fetchTokenHarborAllowance(apiKeyLookupOf(ctx, accountAt(entries, seat)));
+		const allowance = await tokenHarborAllowanceFromReader(accountAt(entries, seat));
 		const limitKey = limitAt(ctx.modelRegistry, entries, seat);
 		const spent = allowance !== undefined && (isFreeLimitKey(limitKey) ? allowance.freeExhausted : allowance.planExhausted);
 
 		if (!spent) {
-			// After the not-in-plan code check above and the allowance check here, a refusal in
+			// After the not-in-plan code check above and the reader's check here, a refusal in
 			// the observed does-not-exist wording marks the seat unavailable instead of falling
 			// as an ordinary failure. The not-in-plan and spent-allowance classifications keep
 			// their precedence on a Token Harbor seat.
 			return fallOrSkipUnavailableSeat(event, ctx, model.id, entries, seat, last.errorMessage);
 		}
 
-		// Through the one refusal description, as for every provider: the allowance
-		// check's reset time counts only where it lies ahead, and a reset already past
+		// Through the one refusal description, as for every provider: the reader's reset
+		// time counts only where it lies ahead, and a reset already past
 		// (this Mac's clock ahead of Token Harbor's) falls through to the guess instead
 		// of expiring the mark as written and hammering the login without end.
 		const refusal = usageLimitDescription({ message: last.errorMessage, now: Date.now(), resetsAt: allowance?.resetAt });

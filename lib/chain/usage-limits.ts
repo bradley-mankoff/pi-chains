@@ -18,16 +18,17 @@
  * A Token Harbor login is known by its models' base URL starting with
  * https://tokenharbor.ai/, never by its name. Token Harbor does not document the wording of
  * its refusal when a Pass's allowance is spent, so when a request on one of its logins fails
- * pi-chains reads Token Harbor's free allowance check (GET
- * https://tokenharbor.ai/api/cli/free-tier with the login's key): plan_exhausted says the Pass
- * allowance is spent, exhausted the separate free allowance for models whose id ends in
- * ":free", and reset_at when both come back. If the allowance the failed model draws on is
- * spent, that allowance alone is the spent one, used up until reset_at; otherwise, or when the
- * check cannot be read, a refusal in the observed does-not-exist or lack-access wording is the
- * unavailable classification above, and any other failure stays an ordinary one — seat choice
- * (lib/chain/seat-choice.ts) marks and falls from each classification. The check is made only
- * after a failed request, never for the footer or on a timer: the footer reads Token Harbor's
- * weekly use from usage-bar's file, as it does for every login usage-bar covers. A refusal whose
+ * seat choice asks the usage reader for a check of that login now (lib/chain/readings.ts,
+ * tokenHarborAllowanceFromReader — the one place the extension waits for a check, five
+ * seconds at most): the reader's Token Harbor check answers with the Pass allowance's
+ * percent used and the separate free allowance's spent flag for models whose id ends in
+ * ":free", and when both come back. If the allowance the failed model draws on is spent,
+ * that allowance alone is the spent one, used up until that reset time; otherwise, or when
+ * the check cannot be read, a refusal in the observed does-not-exist or lack-access wording
+ * is the unavailable classification above, and any other failure stays an ordinary one —
+ * seat choice marks and falls from each classification. The check-now ask is made only
+ * after a failed request: the footer reads Token Harbor's weekly use from the usage
+ * reader's saved numbers like every login's. A refusal whose
  * code is model_not_in_plan is no spent allowance at all, because the Pass is fine; seat choice
  * then skips that model on that login instead. Token Harbor's two 402 refusals are told apart
  * by their code, never by their shared status.
@@ -47,12 +48,6 @@ export const DEFAULT_RESET = 20 * 60 * 1000;
 
 /** Token Harbor's base URL prefix: a Token Harbor login is known by its models' base URL, never by its name. */
 export const TOKEN_HARBOR_BASE_URL_PREFIX = "https://tokenharbor.ai/";
-
-/** Token Harbor's free allowance check: read-only and free, called only after a failed request on one of its logins. */
-const TOKEN_HARBOR_ALLOWANCE_URL = "https://tokenharbor.ai/api/cli/free-tier";
-
-/** How long Token Harbor's allowance check may take before it is dropped: a slow check never holds a turn past this. */
-const TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS = 5000;
 
 /** Token Harbor's refusal code for a model the person's Pass does not include. Its other 402 refusal, a spent Pass, is told apart by its own code, never by the shared status. */
 export const TOKEN_HARBOR_MODEL_NOT_IN_PLAN_CODE = "model_not_in_plan";
@@ -442,56 +437,5 @@ export const codexRefusalOf = (data: unknown, now: number): CodexRefusal | undef
 
 export const isUsageLimit = (message: string): boolean => USAGE_LIMIT_MESSAGES.some((pattern) => pattern.test(message));
 
-/** Token Harbor's allowance check as read: whether the Pass allowance and the free allowance are spent, and when both reset. */
+/** Which of a Token Harbor login's allowances is spent, and when it comes back, as the usage reader's check answers it (lib/chain/readings.ts): the Pass allowance, the separate free allowance for models whose id ends in ":free", and their shared reset time. */
 export type TokenHarborAllowance = { planExhausted: boolean; freeExhausted: boolean; resetAt: number | undefined };
-
-/**
- * One answer of Token Harbor's allowance check: its two spent flags and reset time, each read only
- * when it has the documented shape (a true flag is spent, an unreadable reset time is undefined).
- * Undefined when the answer is not a JSON object at all.
- */
-const readTokenHarborAllowance = (payload: unknown): TokenHarborAllowance | undefined => {
-	if (!isObject(payload)) {return undefined;}
-
-	const resetAt = typeof payload.reset_at === "string" ? Date.parse(payload.reset_at) : Number.NaN;
-
-	return {
-		planExhausted: payload.plan_exhausted === true,
-		freeExhausted: payload.exhausted === true,
-		resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
-	};
-};
-
-/**
- * Token Harbor's free allowance check, fetched with the login's own key: GET
- * https://tokenharbor.ai/api/cli/free-tier answers with plan_exhausted (the Pass allowance is
- * spent), exhausted (the free allowance, for models whose id ends in ":free", is spent) and
- * reset_at, when both come back. Undefined when the key cannot be had, the fetch fails or times
- * out, or the answer cannot be read: the caller then treats the failure as an ordinary one,
- * exactly as it does when both allowances have room. It bounds itself with
- * TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS, so a caller just awaits it. It reads no ctx: the key lookup
- * is the caller's, started while its ctx is live.
- */
-export const fetchTokenHarborAllowance = async (apiKeyLookup: Promise<string | undefined>): Promise<TokenHarborAllowance | undefined> => {
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), TOKEN_HARBOR_ALLOWANCE_TIMEOUT_MS);
-
-	try {
-		const apiKey = await apiKeyLookup;
-
-		if (!apiKey) {return undefined;}
-
-		const response = await fetch(TOKEN_HARBOR_ALLOWANCE_URL, {
-			headers: { Authorization: `Bearer ${apiKey}` },
-			signal: controller.signal,
-		});
-
-		if (!response.ok) {return undefined;}
-
-		return readTokenHarborAllowance(await response.json());
-	} catch {
-		return undefined;
-	} finally {
-		clearTimeout(timeout);
-	}
-};

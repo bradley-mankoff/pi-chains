@@ -11,9 +11,9 @@
  * so a tie and an unknown weekly reading each keep the five-hour text. A reset more than a day
  * away also names its weekday ("resets Thu 19:30"); one within a day shows only the time. The
  * choice is made again each time the text is published, so the shown window changes as the
- * readings change. Weekly readings come from the same sources as five-hour ones: usage-bar's
- * file (its weekly item) while the file is current, otherwise the 7-day headers of a Claude
- * answer, the 10,080-minute window of a Codex answer, or OpenCode Go's weekly meter. Planned
+ * readings change. Weekly readings come from the same sources as five-hour ones, all of
+ * them the usage reader's numbers: the 7-day headers of a Claude answer, the 10,080-minute
+ * window of a Codex answer, or a reader check's weekly window. Planned
  * moves keep following the five-hour window alone; a weekly reading never writes a planned
  * mark. The account follows the model in use. On a Chain role the two footer texts change
  * together at the moment the router sends a request to a seat: where the router chooses the
@@ -38,18 +38,18 @@
  * Before the first routed request both texts are published from that predicted record — the
  * model text's form below decides when its arrow shows. For a model picked by hand the
  * account is the model's provider, when pi-chains can map the model to an account: a Claude or
- * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. A Muse Code login has no
- * usage pi-chains can read (Meta offers no usage endpoint), so its footer reads usage unknown
- * in gray; Antigravity shows usage unknown until a later reading covers it. An answer on such a
+ * Codex API, a Muse Code API, an OpenCode Go base URL, or Antigravity. Muse Code and
+ * Antigravity show usage unknown in gray until the usage reader's check of their maker's
+ * own program covers them. An answer on such a
  * hand-picked model records its reading exactly as a routed answer does — Claude or Codex
- * headers, or the OpenCode Go usage check — into the same per-account readings, so it shows its
+ * headers, or the usage reader's check — into the same per-account readings, so it shows its
  * percent after it answers and its five-hour reading feeds the planned marks. A model
  * pi-chains cannot map to an account, no model, and a Chain with no account that may take the
  * next request clear the status rather than leave a stale account showing. The planned move
  * reads the account's five-hour reading,
  * recorded before either it or the status uses it, so they never disagree on that window.
- * Publishing the status adds no provider request of its own. The numbers are the ones an
- * answer already carried (OpenCode Go's are the usage check pi-chains already makes).
+ * Publishing the status adds no provider request of its own: asking the reader is the
+ * readings part's work beside an answer, never this publishing's, and never waits.
  * When the reset time of the window a status shows passes, that window turns unknown until a
  * new reading arrives, and the text falls back to the other window's reading when it has one,
  * else to unknown. Only a TUI session publishes — a
@@ -87,7 +87,7 @@ import type { ThinkingLevel } from "../chains-rules.mjs";
 import type { ExtensionContext, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
 import { ANSI_GRAY, ANSI_GREEN, ANSI_ORANGE, ANSI_RED, ANSI_RESET, codexRateLimitsHeadersOf, fiveHourReadingOf, handPickedAccountOf, recordProviderResponse, weeklyReadingOf } from "./readings.js";
 import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds, RoutedRequest, WindowReading } from "./readings.js";
-import { apiKeyLookupOf, capturedOf, modeOf, selectedModelOf, sessionKeyOf } from "./shared-file.js";
+import { capturedOf, modeOf, selectedModelOf, sessionKeyOf } from "./shared-file.js";
 import { codexRefusalOf } from "./usage-limits.js";
 import type { CapturedContext } from "./shared-file.js";
 import { branchOf, holdResponseRefusal, holdStreamRefusal, latestSuccessfulAnswerOf, localTimeOf } from "./seat-choice.js";
@@ -154,7 +154,7 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * How to publish one session's footer status, captured from its handler ctx while that ctx is
- * live: setStatus may still be called after the handler returns (a late OpenCode Go reading,
+ * live: setStatus may still be called after the handler returns (a late usage-reader reading,
  * or the timer a shown reset time sets), when the ctx itself may be stale. Calling through
  * the captured ctx throws that stale-ctx error instead, which the publisher catches.
  */
@@ -171,10 +171,9 @@ type UsageStatus = { account: string | undefined; publisher: UsageStatusPublishe
 const usageStatuses = new Map<string, UsageStatus>();
 
 /**
- * The ANSI color of a percent spent, by the bands usage-bar colors its windows with: its
- * `severity` in ~/Developer/projects/usage-bar/Sources/UsageBar/ContentView.swift (lines
- * 229-233), the canonical source, is green below 60 percent, orange from 60, red from 85,
- * and gray for unknown (handled where a reading is missing, not here).
+ * The ANSI color of a percent spent: green below 60 percent, orange from 60, red from 85,
+ * and gray for unknown (handled where a reading is missing, not here). These are the bands
+ * the menu-bar app colors its windows with, kept here so a pane and the menu bar agree.
  */
 const usageColorOf = (percent: number): string => (percent >= 85 ? ANSI_RED : percent >= 60 ? ANSI_ORANGE : ANSI_GREEN);
 
@@ -190,8 +189,8 @@ type ShownWindow = { label: "5h" | "wk"; reading: WindowReading };
  * The choice is made again on every call, so the shown window changes as the readings change.
  */
 const shownWindowOf = (account: string, now: number): ShownWindow | undefined => {
-	const fiveHour = fiveHourReadingOf(account, now);
-	const weekly = weeklyReadingOf(account, now);
+	const fiveHour = fiveHourReadingOf(account);
+	const weekly = weeklyReadingOf(account);
 	const fiveHourLive = fiveHour !== undefined && fiveHour.resetsAt > now ? fiveHour : undefined;
 	const weeklyLive = weekly !== undefined && weekly.resetsAt > now ? weekly : undefined;
 
@@ -216,8 +215,7 @@ const resetLabelOf = (resetsAt: number, now: number): string => {
 /**
  * The footer status text for one account: "<account> 5h <percent>% · resets <HH:MM>", or with
  * "wk" for the weekly window when it is the more used one (shownWindowOf), its reset naming
- * the weekday when it is more than a day away, in the shown window's band color — or the color
- * its reading names, as usage-bar's file does. Else "<account> 5h usage unknown" in gray when
+ * the weekday when it is more than a day away, in the band color of how full that window is. Else "<account> 5h usage unknown" in gray when
  * neither window has a reading still ahead of its reset time. A reading whose reset time has
  * passed counts as unknown until a new one arrives, so the text never shows a reset time in
  * the past as if it were still ahead.
@@ -228,7 +226,7 @@ const usageStatusText = (account: string, shown: ShownWindow | undefined, now: n
 	const { label, reading } = shown;
 	const percent = Math.round(reading.percent);
 
-	return `${reading.color ?? usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
+	return `${usageColorOf(percent)}${account} ${label} ${percent}% \u00b7 resets ${resetLabelOf(reading.resetsAt, now)}${ANSI_RESET}`;
 };
 
 /**
@@ -381,16 +379,16 @@ export const publishModelStatus = (ctx: ExtensionContext, thinkingLevel?: Thinki
  * usage status from them. This answer came from this account, so its reading is
  * credited to routed.account. The login shown is the serving seat's, routed or
  * predicted, when the record holds one for this role: a late reading for an earlier
- * login (an OpenCode Go fetch arriving after a fall, say) never changes the login the
+ * login (a late usage-reader reading arriving after a fall, say) never changes the login the
  * footer names, and sessions sharing a process never show each other's seat. The
  * publisher is captured while the ctx is live and publishes only in TUI mode: a
- * session with no interface (print or RPC) publishes no status, and an OpenCode Go
+ * session with no interface (print or RPC) publishes no status, and a usage-reader
  * reading applied after the handler returns publishes through the same captured
  * publisher. The readings themselves are recordProviderResponse's in
- * lib/chain/readings.ts, which also owns when usage-bar's file wins, the
- * once-a-minute throttle, the fetch timeout and its abort on session shutdown;
- * `applyPlannedMark` is early moves' set-or-clear for a five-hour reading, passed
- * through to it.
+ * lib/chain/readings.ts, which also owns the reader asks beside an answer, the
+ * once-a-minute throttle inside the reader, and the reader's open checks stopped at
+ * session shutdown; `applyPlannedMark` is early moves' set-or-clear for a five-hour
+ * reading, passed through to it.
  */
 const recordRoutedAnswer = (
 	ctx: ExtensionContext,
@@ -411,9 +409,6 @@ const recordRoutedAnswer = (
 		routed,
 		headers,
 		status,
-		// The account's key lookup, started by readings only when its fetch is due, while this
-		// ctx is still live; awaiting the promise it returns never touches the ctx again.
-		apiKeyLookup: () => apiKeyLookupOf(ctx, routed.provider),
 		captured,
 		moveThresholds,
 		now,
@@ -483,8 +478,8 @@ export const recordAnswer = (
  * provider and model until this session's settle describes the mark from it. Beside a
  * successful answer, a Codex rate_limits event carries the answer's windows instead
  * of response headers (the connection reports no HTTP response at all): its headers
- * go through that same recording, so usage-bar's file still wins while it is current,
- * a window is known by its length, and its five-hour reading sets the planned mark
+ * go through that same recording, so a window is known by its length, and its
+ * five-hour reading is saved to the usage reader and sets the planned mark
  * and the footer status exactly as an HTTP answer's does. It is a reading only —
  * nothing is held for a settle, since no refusal rode on it. The login is each
  * event's own, never the last routed seat, so two sessions sharing one process never

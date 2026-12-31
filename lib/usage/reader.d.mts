@@ -17,6 +17,8 @@ export type CheckOutcome =
 			accountName?: string;
 			windows?: Array<WindowReading>;
 			balance?: BalanceReading;
+			/** Token Harbor's Pass spent flag where its reply gave one, beside the weekly Pass window. */
+			planExhausted?: boolean | null;
 			freeAllowance?: FreeAllowanceReading;
 	  }
 	| { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
@@ -24,8 +26,8 @@ export type CheckOutcome =
 /** The shared HTTP half's outcome: a parsed body, or a signed-out or failed check in the reader's words. */
 export type FetchOutcome = { body: unknown } | { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
 
-/** One GET, with a time limit, answered in the reader's words; a response body never reaches a reason. */
-export type FetchJson = (url: string, headers: Record<string, string>) => Promise<FetchOutcome>;
+/** One GET, with a time limit, answered in the reader's words; a response body never reaches a reason. The optional signal is the check's stop signal, where the core gives one. */
+export type FetchJson = (url: string, headers: Record<string, string>, signal?: AbortSignal) => Promise<FetchOutcome>;
 
 /** What a provider part is given: the time, environment, pi's logins and model base URLs, the model-list providers pi's models.json configures, the providers the folders' registered-model lists name, the shared HTTP half and program runner. */
 export type ProviderContext = {
@@ -40,8 +42,10 @@ export type ProviderContext = {
 	runProgram: (
 		command: string,
 		args: Array<string>,
-		options?: { timeoutMs?: number; env?: Record<string, string>; cwd?: string },
-	) => Promise<{ status: number | null; stdout: string; stderr: string; timedOut?: boolean; problem?: string }>;
+		options?: { timeoutMs?: number; env?: Record<string, string>; cwd?: string; signal?: AbortSignal },
+	) => Promise<{ status: number | null; stdout: string; stderr: string; timedOut?: boolean; problem?: string; aborted?: boolean }>;
+	/** Stops the check this context belongs to when aborted: fetches and program runs made for the check end, and the check saves nothing. */
+	signal?: AbortSignal;
 	/** The caller's time limit in milliseconds where one was given (a test's pinned limit), replacing a provider part's own limit for a program run or a fetch. */
 	timeoutMs?: number;
 };
@@ -79,6 +83,8 @@ export type DocumentLogin = {
 	watchWindowId: string;
 	windows: Array<DocumentWindow>;
 	balance: DocumentBalance | null;
+	/** Token Harbor's Pass spent flag where its reply gave one (true even below 100 percent used), else null. */
+	planExhausted: boolean | null;
 	freeAllowance: DocumentFreeAllowance | null;
 	check: DocumentCheck;
 };
@@ -89,6 +95,8 @@ export type UsageDocument = { schema: string; checkedAt: string; logins: Array<D
 /** What a caller of getUsage may choose: which logins, whether to wait, whether to check now regardless of age, and where pi's folders and the saved state live. */
 export type GetUsageOptions = {
 	logins?: Array<string>;
+	/** Exact reader login ids to answer for, beside any names in `logins`: for a caller that must check one login of a provider whose own name is also that provider's name. */
+	loginIds?: Array<string>;
 	wait?: boolean;
 	refresh?: boolean;
 	startChecks?: boolean;
@@ -103,11 +111,22 @@ export type GetUsageOptions = {
 /**
  * Answer for the asked-for logins (all by default) from the saved numbers, checking each
  * whose numbers are more than a minute old (or every one with refresh). Waits for those
- * checks unless wait is false; startChecks false only reads the saved answer.
+ * checks unless wait is false; startChecks false only reads the saved answer. Rejects with
+ * the plain reason when a pi login file (auth.json) is not one JSON object, as the command
+ * refuses it by name, instead of answering with an empty list of logins.
  */
 export declare function getUsage(options?: GetUsageOptions): Promise<UsageDocument>;
 
-/** Every login the reader can find, without checking anything: for refusing a name none of them answers to. */
+/**
+ * Stop every usage check still open in this process, at once: their fetches and program
+ * runs end, their callers settle with the saved numbers they already had, and nothing is
+ * saved for a stopped check. For a caller that stays alive for many unrelated checks (the
+ * Chain extension) to call when its session shuts down, so a stalled provider cannot hold
+ * a finished session's process open. Checks asked for afterwards start afresh.
+ */
+export declare function abortOpenUsageChecks(): void;
+
+/** Every login the reader can find, without checking anything: for refusing a name none of them answers to. Rejects with the plain reason when a pi login file is not one JSON object, as getUsage does. */
 export declare function findKnownLogins(options?: { agentDirs?: Array<string>; env?: Record<string, string | undefined>; now?: number }): Promise<Array<{ id: string; provider: string; piLogins: Array<string> }>>;
 
 /** What saveAnswerReadings is given: one login (its reader id, or any pi login name sharing its usage), the windows an answer carried for it, and where pi's folders and the saved state live. */

@@ -13,10 +13,10 @@
  * threshold writes, in the shared marks file, with the reset time the reading gives. A later
  * reading below the threshold clears it; a mark whose reset time has passed is cleared by
  * the route when it first finds it expired (lib/chain/chains.ts). Weekly and monthly
- * windows never write a planned mark. Usage-bar's snapshot file takes precedence while it is
- * current and covers the account (lib/chain/readings.ts reads it); its five-hour reading
- * applies its planned mark exactly as one of pi-chains' own readings does, through the
- * applyPlannedMark this part exports and the readings part is handed by its caller. Which
+ * windows never write a planned mark. Every five-hour reading comes through the usage
+ * reader (lib/chain/readings.ts applies it and confirms answer readings from the reader's
+ * saved answer); an old low reader reading clears nothing, and a reading at or above the
+ * threshold holds until its window resets or a later good reading reads lower. Which
  * seat a planned move continues on, and how the router then treats the marked account, is
  * seat choice's (lib/chain/seat-choice.ts).
  *
@@ -130,21 +130,21 @@ export type PendingPlannedMoves = Map<string, PlannedMove>;
  * its `to` seat when clearing). A failed write is reported once and never thrown into the
  * response being read.
  *
- * Recording the reading as the account's latest is each caller's work before it calls here,
- * and the two callers differ. `applyAnswerReadings` records an answer's five-hour reading in
- * `fiveHourReadings` for `attribution.account` — the account the router sent that request to,
- * carried by the attribution it passes — and `recordProviderResponse` then has the caller
- * republish that session's footer status from the same account's readings. `applyUsageBarFile` instead passes
- * `{ role: "usage-bar", account, model: "" }` for each account usage-bar's current file covers,
- * with the account's move threshold substituted into the reading; it records nothing in
- * `fiveHourReadings`, because `fiveHourReadingOf` reads the current file version itself. This
- * function therefore only writes or clears the planned mark and its routing line: it records
- * no reading and publishes no status.
+ * Recording the reading as the account's latest is each caller's work before it calls here:
+ * `applyAnswerReadings` records an answer's five-hour reading in `fiveHourReadings` for
+ * `attribution.account` — the account the router sent that request to, carried by the
+ * attribution it passes — and the usage reader's readings are recorded the same way in
+ * lib/chain/readings.ts, which hands this function the reading with the account's move
+ * threshold substituted in. `recordProviderResponse` then has the caller republish that
+ * session's footer status from the same account's readings. This function therefore only
+ * writes or clears the planned mark and its routing line: it records no reading and
+ * publishes no status.
  *
  * It reads nothing from a handler ctx: `captured` holds the mode and session id taken while
- * that ctx was live, because an OpenCode Go reading is applied when its fetch arrives, which
- * may be after the session was disposed and its ctx went stale. The catch reports through the
- * same captured mode, so it cannot throw a second, stale-ctx error of its own.
+ * that ctx was live, because a usage-reader reading is applied when its background ask
+ * settles, which may be after the session was disposed and its ctx went stale. The catch
+ * reports through the same captured mode, so it cannot throw a second, stale-ctx error of
+ * its own.
  */
 export const applyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext): void => {
 	const routingSeat: RoutingSeat = { account: attribution.account, model: attribution.model };

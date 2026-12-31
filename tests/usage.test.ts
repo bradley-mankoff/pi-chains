@@ -23,6 +23,7 @@ import { dirname, join, normalize } from "node:path";
 import { afterEach, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { JsonObject } from "../lib/files.mjs";
+import { abortOpenUsageChecks, findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
 
 const root = join(import.meta.dirname, "..");
 const program = join(root, "bin", "pi-chains-usage.mjs");
@@ -90,6 +91,7 @@ type UsageDocument = {
 		windows: Array<{ id: string; percentUsed: number; resetsAt: string | null; checkedAt: string }>;
 		balance: { remaining?: number; totalCredits?: number; totalUsage?: number; checkedAt?: string } | null;
 		freeAllowance: { spent: boolean | null; percentUsed: number | null; resetsAt: string | null; checkedAt?: string } | null;
+		planExhausted: boolean | null;
 		check: { state: string; checkedAt?: string; reason?: string };
 	}>;
 };
@@ -1205,6 +1207,65 @@ test("a login file that is not valid JSON is refused by name", async () => {
 	assert.notEqual(run.status, 0);
 	assert.match(run.stderr, /auth\.json/);
 	assert.match(run.stderr, /not valid JSON/);
+});
+
+test("a damaged pi login file is told to a caller of the reader module, not read as an empty list of logins (pi-chains-okq.24.6)", async () => {
+	const workspace = makeWorkspace();
+
+	writeFileSync(join(workspace.agentDir, "auth.json"), "{not json");
+
+	const env = { ...process.env, HOME: workspace.home };
+
+	await assert.rejects(
+		getUsage({ agentDirs: [workspace.agentDir], stateDir: workspace.stateDir, env }),
+		/auth\.json.*not valid JSON/,
+	);
+	await assert.rejects(findKnownLogins({ agentDirs: [workspace.agentDir], env }), /auth\.json.*not valid JSON/);
+});
+
+test("abortOpenUsageChecks stops a check that never answers at once and saves nothing for it (pi-chains-okq.24.6)", async () => {
+	const workspace = makeWorkspace();
+
+	// A stand-in service that never answers: it settles only when the fetch's own signal
+	// fires, as a stalled real fetch does when aborted.
+	let markStarted: (() => void) | undefined;
+
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+
+	const hangingFetch: typeof fetch = (_input, init) =>
+		new Promise<Response>((_resolve, reject) => {
+			markStarted?.();
+			init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+		});
+
+	const pending = getUsage({
+		logins: ["opencode-go"],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env: { ...process.env, HOME: workspace.home, PI_CHAINS_SECURITY_PROGRAM: workspace.securityProgram },
+		fetchImpl: hangingFetch,
+		timeoutMs: 60_000,
+	});
+
+	await started;
+
+	const stoppedAt = Date.now();
+	abortOpenUsageChecks();
+	const document = await pending;
+
+	assert.ok(Date.now() - stoppedAt < 2000, "the stopped check did not settle at once");
+	assert.equal(document.logins.length, 1);
+	assert.equal(document.logins[0].windows.length, 0);
+	assert.equal(document.logins[0].check.state, "failed");
+
+	// Nothing was saved for the stopped check: a later caller still sees no numbers for the
+	// login, rather than a failure written over them at stop time.
+	const saved: unknown = existsSync(workspace.savedFile) ? JSON.parse(readFileSync(workspace.savedFile, "utf8")) : {};
+
+	assert.ok(isRecord(saved));
+	assert.ok(!isRecord(saved.logins) || !("opencode-go" in saved.logins), "the stopped check saved a reading");
 });
 
 test("an OpenCode Go key given as an environment reference is resolved, never sent as the reference", async () => {
@@ -2620,6 +2681,7 @@ test("Token Harbor's captured reply shows the Pass percent apart from whether th
 	);
 	assert.equal(login.freeAllowance?.spent, false);
 	assert.equal(login.freeAllowance?.percentUsed, 4);
+	assert.equal(login.planExhausted, false);
 	assert.equal(login.freeAllowance?.resetsAt, "2026-12-27T01:52:31.044Z");
 	assert.ok(login.freeAllowance?.checkedAt !== undefined && nearTime(login.freeAllowance.checkedAt, T0));
 	assert.equal(login.balance, null);

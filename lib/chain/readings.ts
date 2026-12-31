@@ -1,12 +1,15 @@
 /**
- * Usage readings: how much of one login's windows is spent, and when each window resets, from
- * the sources pi-chains itself reads in this pi process.
+ * Usage readings: how much of one login's windows is spent, and when each window resets,
+ * taken from the usage reader (lib/usage/reader.mjs), which this extension calls as a
+ * module in its own process. The reader is the one source of usage numbers: it is the only
+ * part of pi-chains that asks a provider for usage or runs a maker's own usage program,
+ * and this part holds no usage service's address and reads no other program's saved file.
  *
- * An account can also carry a planned mark, which means its 5-hour window is nearly spent rather
- * than spent. Every Claude answer reports that window through pi's after_provider_response
- * event, and a Codex answer over HTTP does too: Claude through pi-claude-bridge's
- * anthropic-ratelimit-unified headers (5h-utilization as a
- * fraction, 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
+ * An account can also carry a planned mark, which means its five-hour window is nearly spent
+ * rather than spent. Every Claude answer reports that window through pi's
+ * after_provider_response event, and a Codex answer over HTTP does too: Claude through
+ * pi-claude-bridge's anthropic-ratelimit-unified headers (5h-utilization as a fraction,
+ * 5h-reset), Codex through its x-codex primary and secondary headers, where the 5-hour
  * window is the one whose length is 300 minutes, never the one in a named position. A Codex
  * refusal event carries those same headers beside its error instead of in a response;
  * codexWindowsOf reads either set, so a refusal's full windows are read the same way. A Codex
@@ -14,56 +17,63 @@
  * sends a codex.rate_limits stream event (the shape OpenAI's published client reads in
  * codex-rs/codex-api), and codexRateLimitsHeadersOf turns its windows into those same
  * headers, so its readings go through the one path below exactly as an HTTP answer's do:
- * usage-bar's file still wins while it is current, and a window is known by its length.
- * OpenCode Go reports no usage in its response headers, and the opencode.allowance field each
- * of its responses carries is only that one request's share of the monthly allowance in
- * dollars, with no cumulative rolling percent and no reset time. It cannot say how much of the 5-hour window is spent across
- * every session on every Mac. Its usage service (GET https://opencode.ai/inference/go/v1/usage)
- * publishes exactly that — a rolling meter of percent spent and resetsAt beside the weekly and
- * monthly ones. An OpenCode Go answer starts one fetch of that service, with the account's own
- * key, and its rolling and weekly meters are read (the monthly one never is): the rolling
- * reading writes the planned mark below, and the weekly one is read only so the footer status
- * can show whichever window is more used. The fetch never blocks the answer: pi awaits this
- * event before the answer streams. The fetch runs beside it with a 5-second timeout, at most
- * once a minute per account. The rolling reading writes the planned mark whenever it arrives,
- * taking effect on the session's next request. A slow or hung service delays nothing, and Escape is
- * never held up by it. Everything the reading needs is captured from the handler's ctx while it
- * is live, session shutdown aborts the fetch, and the chain that applies it cannot throw. A
- * reading that arrives after its session was disposed never crashes the process. The fetch is
- * still the one extra request this reading costs. The service is the only source that gives
- * the rolling percent. An account is an OpenCode Go account by its models' base URL, which
- * starts with https://opencode.ai/inference/go/ (the models on this Mac use /openai/v1,
- * /anthropic, /google/v1beta and /systemone/v1 under it), never by its name or its API, since its
- * models speak several APIs. Such an account is read only through the usage service, never
- * through the Claude or Codex header path. An answer with no reading — no key, a
- * failed fetch, no rolling or weekly meter — changes nothing
- * and reports nothing, as an answer with no usage headers does for Claude and Codex. The one
- * exception is the footer status (lib/chain/footer.ts), which says the account's usage is unknown.
+ * they are handed to the usage reader and saved there, a window is known by its length,
+ * and the five-hour reading is applied to the planned mark as the reader's saved reading
+ * for the account then confirms it.
+ *
+ * An answer that carries no usage of its own — OpenCode Go (known by its models' base URL,
+ * never its name), Muse Code, Gemini, Token Harbor — starts one background ask of the
+ * reader for that account, on a successful answer only. The ask runs beside the answer:
+ * pi awaits this event before the answer streams, and awaiting a check would delay every
+ * answer by a provider round trip, hang the turn outright if the provider stalled, and
+ * hold Escape up. So the handler returns at once, the reader checks in this process under
+ * its own once-a-minute rule and locks, and the reading is applied and the footer status
+ * redrawn when the ask settles. Session shutdown stops the reader's open checks
+ * (abortOpenUsageChecks, re-exported below), so a finished session is never held open by
+ * one, and a reading that arrives after its session was disposed never crashes the process:
+ * only plain captured values (mode, session id, the publisher) are held past the handler.
+ *
+ * Before choosing where a request goes, this part also reads the reader's saved answer
+ * (applySavedReaderReadings, called at session start, on a model switch, at a new message,
+ * at a settle and in the router): that ask never waits for a check — it applies the numbers
+ * the reader has already saved, from an earlier check or an earlier answer in any session,
+ * and beside the work it starts a due check for an account whose answers never reach this
+ * part (Muse Code, Antigravity) and for a login already held back by a planned mark, so a
+ * session with no screen learns Muse Code's usage during its first answer instead of at
+ * its settle, when shutdown would stop the check before it saved anything, and a held login
+ * can be let back by the later good check that reads lower. When such a check lands, its
+ * reading is applied and the footer status redrawn then, not at the next message. A
+ * five-hour number at or above its threshold sets the
+ * account's planned mark however old it is, until its window resets (the mark's own reset
+ * time) or a later good reading below the threshold clears it; an old low number — one
+ * checked more than a minute ago, when the reader would check again — clears nothing and
+ * starts nothing. A reading never replaces one already applied here with a newer check
+ * time than its own, so an answer's fresh numbers are not overwritten by an earlier check
+ * whose save landed after them.
  *
  * A five-hour reading is handed on, through the callback its caller passes in, to early
  * moves (lib/chain/early-moves.ts), which sets or clears the account's planned mark from it
  * against its threshold; this part records the reading itself and publishes nothing, and
  * every caller of the callback path republishes the footer's usage status afterwards.
- * Weekly and monthly windows never write a planned mark, and accounts on other APIs keep
- * today's behaviour. usage-bar's snapshot file takes precedence while it is current and
- * covers the account; otherwise the readings recorded here stand. Its five-hour reading is
- * applied the same way, through that callback.
+ * Weekly and monthly windows never write a planned mark in this part.
  */
-import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { ANTHROPIC_API, CLAUDE_APIS, CLAUDE_BRIDGE_API, CODEX_API, MUSE_CODE_API, OPENCODE_GO_BASE_URL_PREFIX, defaultMoveAtPercent } from "../chains-rules.mjs";
-import { isObject, readJsonObject } from "../files.mjs";
-import { saveAnswerReadings } from "../usage/reader.mjs";
+import { isObject } from "../files.mjs";
+import { getUsage, saveAnswerReadings } from "../usage/reader.mjs";
+import type { DocumentLogin, UsageDocument } from "../usage/reader.mjs";
 import type { JsonObject } from "../files.mjs";
 import type { CapturedContext } from "./shared-file.js";
 import { TOKEN_HARBOR_BASE_URL_PREFIX, epochMsOf, headersByLowerCaseName } from "./usage-limits.js";
+import type { TokenHarborAllowance } from "./usage-limits.js";
 import type { ServiceTier } from "./routing-log.js";
+
+/** Stop the usage reader's open checks in this process: re-exported so the extension's shutdown wiring names the readings part, as it did for its own fetches before the reader. */
+export { abortOpenUsageChecks } from "../usage/reader.mjs";
 
 /** Each account's move threshold in percent, from the Chains file's reserved "accounts" key: accounts it does not name keep their provider's default. */
 export type MoveThresholds = Record<string, number>;
 
-/** Who one reading is attributed to: the role it was routed for (or "usage-bar" or "hand-picked"), its account and its model. */
+/** Who one reading is attributed to: the role it was routed for (or "hand-picked"), its account and its model. */
 export type ReadingAttribution = { role: string; account: string; model: string };
 
 /** The routed request one provider answer came from, as far as its readings need: the attribution, plus the API, provider and base URL that decide where its readings come from. */
@@ -77,14 +87,12 @@ export type LastRoutedHolder = { current: RoutedRequest | undefined };
 
 /**
  * One usage window's reading: how much of the window is spent, in percent, and when it resets.
- * `color` is the ANSI color the footer draws it in when the reading names one, as usage-bar's
- * file does; undefined draws the band the percent falls in. `givenResetsAt` is the reset time
- * the provider actually gave (null where it gave none), for saving the reading beside a
- * check's: `resetsAt` alone cannot say so, because where the provider gives none it stands
- * one window out for the footer and the planned move, an invented time that must never be
- * saved as the provider's own.
+ * `givenResetsAt` is the reset time the provider actually gave (null where it gave none), for
+ * saving the reading beside a check's: `resetsAt` alone cannot say so, because where the
+ * provider gives none it stands one window out for the footer and the planned move, an
+ * invented time that must never be saved as the provider's own.
  */
-export type WindowReading = { percent: number; resetsAt: number; color?: string; givenResetsAt?: number | null };
+export type WindowReading = { percent: number; resetsAt: number; givenResetsAt?: number | null };
 
 /**
  * One 5-hour reading: a window reading plus `threshold`, the planned-move percent it is judged
@@ -108,75 +116,6 @@ export const ANSI_ORANGE = "\u001b[38;5;208m";
 export const ANSI_RED = "\u001b[31m";
 export const ANSI_GRAY = "\u001b[90m";
 
-/** How long an OpenCode Go usage fetch may run before it is aborted and its reading dropped: a slow service never delays a session. */
-const OPENCODE_GO_USAGE_TIMEOUT_MS = 5000;
-
-/** How often at most one account's usage service is fetched, in this pi process: answers in a tool loop do not each spend a fetch. */
-const OPENCODE_GO_USAGE_INTERVAL_MS = 60_000;
-
-/** When each account's usage service was last fetched, in this pi process, keyed by account. */
-const openCodeGoUsageFetchedAt = new Map<string, number>();
-
-/**
- * The usage fetches in flight, by the session that started each. Aborted on session shutdown,
- * so a print-mode run whose last answer started a slow fetch exits at once instead of being
- * held open by the fetch's socket (or its stand-in) until the fetch's own timeout, and a
- * reading from a finished session is dropped rather than applied through its stale ctx.
- */
-const pendingOpenCodeGoUsageFetches = new Map<string, Set<AbortController>>();
-
-/** Abort one session's usage fetches still in flight: that session is gone, so its fetches are dropped and hold nothing open. */
-export const abortPendingOpenCodeGoUsageFetches = (sessionKey: string): void => {
-	const pending = pendingOpenCodeGoUsageFetches.get(sessionKey);
-
-	pendingOpenCodeGoUsageFetches.delete(sessionKey);
-
-	if (pending === undefined) {return;}
-
-	for (const controller of pending) {controller.abort();}
-};
-
-/**
- * Claim one OpenCode Go usage fetch for an account: true when its last fetch in this pi process
- * was at least OPENCODE_GO_USAGE_INTERVAL_MS ago (or never), recording this fetch as the latest.
- * False says the caller publishes the footer status from the readings it already has instead of
- * fetching again.
- */
-const claimOpenCodeGoFetch = (account: string, now: number): boolean => {
-	const fetchedAt = openCodeGoUsageFetchedAt.get(account);
-
-	if (fetchedAt !== undefined && now - fetchedAt < OPENCODE_GO_USAGE_INTERVAL_MS) {return false;}
-
-	openCodeGoUsageFetchedAt.set(account, now);
-
-	return true;
-};
-
-/**
- * Put one usage fetch in flight under its session and return the cleanup that takes it out: only
- * this fetch's own set, because shutdown may have cleared the map and a newer fetch (a reloaded
- * session) registered a fresh set under the same key.
- */
-const trackOpenCodeGoFetch = (sessionKey: string, controller: AbortController): (() => void) => {
-	const pending = pendingOpenCodeGoUsageFetches.get(sessionKey) ?? new Set<AbortController>();
-
-	pending.add(controller);
-	pendingOpenCodeGoUsageFetches.set(sessionKey, pending);
-
-	return () => {
-		pending.delete(controller);
-
-		if (pending.size === 0 && pendingOpenCodeGoUsageFetches.get(sessionKey) === pending) {
-			pendingOpenCodeGoUsageFetches.delete(sessionKey);
-		}
-	};
-};
-
-/**
- * OpenCode Go's usage service: the only source that publishes its rolling 5-hour percent spent
- * and reset time across every session on every Mac, beside the weekly and monthly meters.
- */
-const OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
 
 /** The reported length of the 5-hour window, in minutes, by which Codex names it. */
 const FIVE_HOUR_WINDOW_MINUTES = 300;
@@ -288,8 +227,8 @@ const meteredLimitOf = (data: JsonObject): string | undefined => {
 /**
  * The headers a Codex rate_limits stream event reports, turned into the x-codex primary and
  * secondary headers above so the event's windows are read exactly as an HTTP answer's are:
- * by length through codexWindowsOf, under usage-bar's file precedence, into the planned
- * marks and the footer status. The event's shape is the published client's
+ * by length through codexWindowsOf, into the planned marks and the footer status. The
+ * event's shape is the published client's
  * (openai/codex, codex-rs/codex-api/src/rate_limits.rs: a codex.rate_limits event whose
  * rate_limits names primary and secondary windows, each with used_percent, window_minutes
  * and reset_at in epoch seconds, and whose metered_limit_name or limit_name names the
@@ -390,268 +329,394 @@ const readingsFromAnswerHeaders = (
 };
 
 /**
- * Each account's latest 5-hour reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
- * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (fiveHourReadingOf).
+ * Each account's latest five-hour reading in this pi process, keyed by account: its answers'
+ * headers and the usage reader's saved and checked numbers, whichever was checked latest
+ * (fiveHourReadingOf). Beside each map stands the check time of the reading it holds, so a
+ * reading from the reader never replaces a newer one already applied here.
  */
 const fiveHourReadings = new Map<string, FiveHourReading>();
 
-/**
- * Each account's latest weekly reading from pi-chains' own sources in this pi process, keyed by account: the answers' headers and
- * OpenCode Go's usage check. usage-bar's file takes precedence while it is current and covers the account (weeklyReadingOf).
- */
+/** Each account's latest weekly reading in this pi process, keyed by account, from the same sources as the five-hour one (weeklyReadingOf). */
 const weeklyReadings = new Map<string, WeeklyReading>();
+
+/** When each account's recorded five-hour reading was checked, in epoch milliseconds, keyed by account. */
+const fiveHourSeenAt = new Map<string, number>();
+
+/** When each account's recorded weekly reading was checked, in epoch milliseconds, keyed by account. */
+const weeklySeenAt = new Map<string, number>();
 
 /**
  * Record one answer's readings as its account's latest in this pi process, each window on its
- * own, so either can be absent without losing the other.
+ * own, so either can be absent without losing the other, checked at the answer's time.
  */
-const recordAnswerReadings = (readings: AnswerReadings, account: string): void => {
-	if (readings.fiveHour !== undefined) {fiveHourReadings.set(account, readings.fiveHour);}
-
-	if (readings.weekly !== undefined) {weeklyReadings.set(account, readings.weekly);}
-};
-
-/** A path's stats, or undefined when nothing is there to stat. */
-const statOrUndefined = (path: string) => {
-	try {
-		return statSync(path);
-	} catch {
-		return undefined;
-	}
-};
-
-/**
- * usage-bar's snapshot file, the one reader of account usage on a Mac where usage-bar runs (the bars standard):
- * $XDG_STATE_HOME/bars/usage-bar.json, or ~/.local/state/bars/usage-bar.json when XDG_STATE_HOME is unset.
- */
-const usageBarPath = (): string => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "bars", "usage-bar.json");
-
-/**
- * One read of usage-bar's file, identified by its path, modification time and size, so a file that has changed is read again and an
- * unchanged one is not. `madeAt` is when the snapshot was made (its generatedAt, or the file's modification time when it names none),
- * `refreshMs` how often usage-bar refreshes it (undefined when the file names no valid refreshSeconds), `fiveHourByAccount` each
- * account its meters sections cover with that account's five-hour reading, and `weeklyByAccount` the same for its weekly reading.
- */
-type UsageBarVersion = { key: string; madeAt: number; refreshMs: number | undefined; fiveHourByAccount: Map<string, FiveHourReading>; weeklyByAccount: Map<string, WeeklyReading> };
-
-/** The file version this process last read, and the key of the version whose readings it last applied to the planned marks. */
-type UsageBarState = { version?: UsageBarVersion; appliedKey?: string };
-
-const usageBarState: UsageBarState = {};
-
-/** The ANSI color of each color word usage-bar writes (its severity bands: green, orange, red). A word not listed here draws the band its percent falls in. */
-const USAGE_BAR_COLORS = new Map<string, string>([
-	["green", ANSI_GREEN],
-	["orange", ANSI_ORANGE],
-	["red", ANSI_RED],
-]);
-
-/** The ANSI color a usage-bar color word names, or undefined when it names none — no word, or a word outside green/orange/red — so the caller falls back to the band the percent falls in. */
-const usageBarColorOf = (colorWord: string | undefined): string | undefined => (colorWord === undefined ? undefined : USAGE_BAR_COLORS.get(colorWord));
-
-/**
- * The planned-move threshold a usage-bar section's logins default to, by the kind of login the section is: OpenCode Go's, a Codex seat's
- * (`codex:<pi auth key>`), or a Claude login's. These are the defaults the answers' readings use, so a login reads the same from either source.
- */
-const usageBarDefaultThreshold = (sectionId: string): number => {
-	if (sectionId === "opencode-go") {return defaultMoveAtPercent([], [OPENCODE_GO_BASE_URL_PREFIX]);}
-
-	if (sectionId.startsWith("codex:")) {return defaultMoveAtPercent([CODEX_API], []);}
-
-	if (sectionId === "claude") {return defaultMoveAtPercent([ANTHROPIC_API], []);}
-
-	return defaultMoveAtPercent([], []);
-};
-
-/** One meter item of one section, by its id, as usage-bar writes it: its fraction used, its reset time and its color word. Undefined when the section has none it can read. */
-const usageBarMeterOf = (items: Array<unknown>, id: string): { percent: number; resetsAt: number; color: string | undefined } | undefined => {
-	const item = items.find((candidate) => isObject(candidate) && candidate.id === id);
-
-	if (!isObject(item)) {return undefined;}
-
-	const { fraction, resetsAt, value } = item;
-
-	if (typeof fraction !== "number" || !Number.isFinite(fraction) || typeof resetsAt !== "string") {return undefined;}
-
-	const resetMs = Date.parse(resetsAt);
-
-	if (!Number.isFinite(resetMs)) {return undefined;}
-
-	return { percent: fraction * 100, resetsAt: resetMs, color: isObject(value) && typeof value.color === "string" ? value.color : undefined };
-};
-
-/** One read of usage-bar's file as one version: its five-hour and weekly readings by account. A read that is not bar-snapshot/1 holds none. */
-const parseUsageBarFile = (parsed: JsonObject | undefined, key: string, mtimeMs: number): UsageBarVersion => {
-	const fiveHourByAccount = new Map<string, FiveHourReading>();
-	const weeklyByAccount = new Map<string, WeeklyReading>();
-
-	if (parsed === undefined || parsed.schema !== "bar-snapshot/1" || !Array.isArray(parsed.sections)) {
-		return { key, madeAt: mtimeMs, refreshMs: undefined, fiveHourByAccount, weeklyByAccount };
+const recordAnswerReadings = (readings: AnswerReadings, account: string, now: number): void => {
+	if (readings.fiveHour !== undefined) {
+		fiveHourReadings.set(account, readings.fiveHour);
+		fiveHourSeenAt.set(account, now);
 	}
 
-	const generated = typeof parsed.generatedAt === "string" ? Date.parse(parsed.generatedAt) : Number.NaN;
-	const refreshSeconds = parsed.refreshSeconds;
-	const refreshMs = typeof refreshSeconds === "number" && Number.isFinite(refreshSeconds) && refreshSeconds > 0 ? refreshSeconds * 1000 : undefined;
-
-	for (const section of parsed.sections) {
-		if (!isObject(section) || section.kind !== "meters" || !Array.isArray(section.piProviders) || !Array.isArray(section.items)) {continue;}
-
-		const fiveHourMeter = usageBarMeterOf(section.items, "five_hour");
-		const weeklyMeter = usageBarMeterOf(section.items, "weekly");
-
-		if (fiveHourMeter === undefined && weeklyMeter === undefined) {continue;}
-
-		const threshold = usageBarDefaultThreshold(typeof section.id === "string" ? section.id : "");
-
-		for (const account of section.piProviders) {
-			if (typeof account !== "string") {continue;}
-
-			if (fiveHourMeter !== undefined) {fiveHourByAccount.set(account, { percent: fiveHourMeter.percent, resetsAt: fiveHourMeter.resetsAt, threshold, color: usageBarColorOf(fiveHourMeter.color) });}
-
-			if (weeklyMeter !== undefined) {weeklyByAccount.set(account, { percent: weeklyMeter.percent, resetsAt: weeklyMeter.resetsAt, color: usageBarColorOf(weeklyMeter.color) });}
-		}
+	if (readings.weekly !== undefined) {
+		weeklyReadings.set(account, readings.weekly);
+		weeklySeenAt.set(account, now);
 	}
-
-	return { key, madeAt: Number.isFinite(generated) ? generated : mtimeMs, refreshMs, fiveHourByAccount, weeklyByAccount };
 };
-
-/** usage-bar's file now, read again only when its identity changed; undefined when the file is missing. A file that cannot be read as one JSON object is one version holding no readings. */
-const usageBarFileNow = (): UsageBarVersion | undefined => {
-	const path = usageBarPath();
-	const stats = statOrUndefined(path);
-
-	if (stats === undefined) {
-		usageBarState.version = undefined;
-
-		return undefined;
-	}
-
-	const key = `${path}\u0000${stats.mtimeMs}\u0000${stats.size}`;
-
-	if (usageBarState.version?.key === key) {return usageBarState.version;}
-
-	const read = readJsonObject(path);
-
-	usageBarState.version = parseUsageBarFile("file" in read ? read.file : undefined, key, stats.mtimeMs);
-
-	return usageBarState.version;
-};
-
-/**
- * usage-bar's file as one version, while it is current: its age under twice its refreshSeconds, the age
- * measured from its generatedAt. Undefined when the file is missing, is not bar-snapshot/1, or is stale.
- */
-const currentUsageBarVersion = (now: number): UsageBarVersion | undefined => {
-	const version = usageBarFileNow();
-
-	if (version === undefined || version.refreshMs === undefined) {return undefined;}
-
-	return now - version.madeAt < 2 * version.refreshMs ? version : undefined;
-};
-
-/**
- * The five-hour reading an account's footer status and planned move use: usage-bar's while its file is current and covers the account, else
- * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
- */
-export const fiveHourReadingOf = (account: string, now: number): FiveHourReading | undefined =>
-	currentUsageBarVersion(now)?.fiveHourByAccount.get(account) ?? fiveHourReadings.get(account);
-
-/**
- * The weekly reading an account's footer status uses: usage-bar's while its file is current and covers the account, else
- * pi-chains' own from the answers. A reading whose reset time has passed is still returned; the caller reads it as unknown.
- */
-export const weeklyReadingOf = (account: string, now: number): WeeklyReading | undefined =>
-	currentUsageBarVersion(now)?.weeklyByAccount.get(account) ?? weeklyReadings.get(account);
 
 /** Applying one five-hour reading to its account's planned mark: early moves' set-or-clear, passed in by the caller so this part records readings without importing early moves (which imports this part's reading types). */
 export type ApplyPlannedMark = (reading: FiveHourReading, attribution: ReadingAttribution, captured: CapturedContext) => void;
 
+/** How old a saved reading may be and still clear a planned mark, in milliseconds: the reader's own minute, after which the next ask checks the login again. */
+const READER_FRESH_MS = 60_000;
+
+/** How long a Token Harbor allowance ask from a failed request may wait for the reader's check, in milliseconds: as long as the direct allowance check it replaces took. */
+const TOKEN_HARBOR_ALLOWANCE_WAIT_MS = 5000;
+
 /**
- * Apply usage-bar's file to the planned marks: when the file has changed since this process last applied it and is current, each account it
- * covers gets its five-hour reading applied as one of pi-chains' own readings is, so its planned mark follows the file's number. The routing
- * lines name usage-bar as the role. A file that has not changed since its last application changes nothing, so the marks are not rewritten
- * on every session event. Applying a reading redraws no footer: every caller publishes the
- * usage status afterwards.
+ * The five-hour reading an account's footer status and planned move use: the latest applied
+ * here, from its answers' headers or from the usage reader. A reading whose reset time has
+ * passed is still returned; the caller reads it as unknown.
  */
-export const applyUsageBarFile = (captured: CapturedContext, moveThresholds: MoveThresholds, now: number, applyPlannedMark: ApplyPlannedMark): void => {
-	const version = usageBarFileNow();
+export const fiveHourReadingOf = (account: string): FiveHourReading | undefined => fiveHourReadings.get(account);
 
-	if (version === undefined || version.key === usageBarState.appliedKey) {return;}
+/**
+ * The weekly reading an account's footer status uses, from the same sources as the five-hour
+ * one. A reading whose reset time has passed is still returned; the caller reads it as unknown.
+ */
+export const weeklyReadingOf = (account: string): WeeklyReading | undefined => weeklyReadings.get(account);
 
-	usageBarState.appliedKey = version.key;
-
-	const fiveHourByAccount = currentUsageBarVersion(now)?.fiveHourByAccount;
-
-	if (fiveHourByAccount === undefined) {return;}
-
-	for (const [account, reading] of fiveHourByAccount) {
-		applyPlannedMark({ ...reading, threshold: moveThresholds[account] ?? reading.threshold }, { role: "usage-bar", account, model: "" }, captured);
-	}
-};
-
-/** One OpenCode Go usage meter (its rolling or its weekly one): its percent spent and its reset time. Undefined when the meter holds no percent. */
-const openCodeGoMeter = (meter: unknown, now: number, windowMs: number): WindowReading | undefined => {
-	if (!isObject(meter)) {return undefined;}
-
-	const { percent, resetsAt } = meter;
-
-	if (typeof percent !== "number" || !Number.isFinite(percent)) {return undefined;}
-
-	return { percent, resetsAt: resetOf(resetsAt, now, windowMs) };
+/**
+ * One account to ask the usage reader about: the account this extension knows it by, how
+ * to name its login to the reader (exact reader ids where the account's kind determines
+ * them, else the account's own name, which the reader matches against its logins' pi
+ * login names), its move threshold, who its readings are attributed to when they write a
+ * planned mark, and whether an ask for it starts a due check beside the work (see
+ * readerQueryForAccount). Built by the callers that know the account's models (the
+ * router, the footer prediction, an answer's own attribution).
+ */
+export type ReaderLoginQuery = {
+	account: string;
+	loginIds: Array<string>;
+	logins: Array<string>;
+	threshold: number;
+	attribution: ReadingAttribution;
+	startCheck: boolean;
 };
 
 /**
- * An OpenCode Go account's readings from its usage service, fetched with the account's own key:
- * its rolling meter as the five-hour reading (the one that drives planned moves) and its weekly
- * meter as the weekly reading (read only so the footer status can show whichever window is more
- * used); the monthly meter beside them is never read. Each meter is read on its own, so a
- * missing rolling percent still gives the weekly reading and the other way round. Undefined when
- * the service gives no readings at all — no key for the account, or a failed or refused fetch —
- * and a missing reading changes nothing and reports nothing, as an answer with no usage headers
- * does for Claude and Codex.
+ * The reader query for one account, named the way the reader knows its login precisely.
+ * Precision matters: the reader answers a name its ids, providers and pi login names
+ * match, so asking by an account named as its provider ("opencode-go", "tokenharbor")
+ * would answer for every login of that provider and check them all, when only this
+ * account was asked about. So the kinds whose reader login is one per Mac or one per pi
+ * login are asked by exact reader id: Muse Code by its API (the one `muse` login,
+ * whatever the account is called), an OpenCode Go or Token Harbor login by its models'
+ * base URL, the one Claude login only for its own pi names (`anthropic`,
+ * `claude-bridge` — a third-party login whose models merely speak the Anthropic API is
+ * no more Claude than its name is, and Claude's numbers are never applied to it),
+ * Antigravity as the `gemini` login it is, and a Codex seat by its name. Every other
+ * account is asked by its own name, which the reader matches to the login whose pi
+ * login names include it (see readerLoginOf, which never takes a provider match).
  *
- * It takes only what the handler captured while its ctx was live — the key lookup already
- * started, the account's threshold, and the fetch's abort signal — never the ctx itself: the fetch
- * may settle after the session was disposed, when any use of that ctx throws pi's stale-ctx
- * error, and that must become no reading, never an unhandled rejection.
- * The signal aborts the fetch at its timeout, and session shutdown aborts it sooner.
+ * `startCheck` stands where a due check must start at an ask rather than at an answer:
+ * a Muse Code or Antigravity account, whose answers may never reach this part (their
+ * bridges report no response), so only an ask at session start, in the router or at a
+ * settle can start its check in time to save before a session with no screen ends. A
+ * caller that knows the login is held back by a planned mark sets it too, so the held
+ * login gets the later good check that ends its hold even while no answer runs on it.
  */
-const openCodeGoReadings = async (
-	apiKeyLookup: Promise<string | undefined>,
+export const readerQueryForAccount = (
+	account: string,
+	provider: string,
+	api: string,
+	baseUrl: string,
 	threshold: number,
-	now: number,
-	signal: AbortSignal,
-): Promise<AnswerReadings | undefined> => {
+	attribution: ReadingAttribution,
+): ReaderLoginQuery => {
+	const antigravity = account === "antigravity" || provider === "antigravity";
+	let loginIds: Array<string> = [];
+	let logins: Array<string> = [];
+
+	if (api === MUSE_CODE_API) {
+		loginIds = ["muse"];
+	} else if (baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
+		loginIds = [account === "opencode-go" ? "opencode-go" : `opencode-go:${account}`];
+	} else if (baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX)) {
+		loginIds = [`tokenharbor:${account}`];
+	} else if (account === "anthropic" || account === "claude-bridge" || provider === "anthropic" || provider === "claude-bridge") {
+		loginIds = ["claude"];
+	} else if (antigravity) {
+		loginIds = ["gemini"];
+	} else if (api === CODEX_API) {
+		loginIds = [`codex:${account}`];
+	} else {
+		logins = [account];
+	}
+
+	return { account, loginIds, logins, threshold, attribution, startCheck: api === MUSE_CODE_API || antigravity };
+};
+
+/**
+ * The login in a reader document answering to one query: by exact reader id where the
+ * query named ids, else the login whose pi login names include the account (or whose id
+ * is the name asked under). A provider match alone never takes a login, so one login's
+ * numbers are never applied to another login of the same provider.
+ */
+const readerLoginOf = (document: UsageDocument, query: ReaderLoginQuery): DocumentLogin | undefined =>
+	document.logins.find((login) => query.loginIds.includes(login.id)) ??
+	document.logins.find((login) => query.logins.includes(login.id) || login.piLogins.includes(query.account));
+
+/**
+ * One reader window as a reading here: its percent used, the reset time the provider gave
+ * (null where it gave none) and the reset this extension shows, one window out from when
+ * the number was checked where the provider gave none, as an answer's reading without a
+ * reset has always stood.
+ */
+const readerWindowReadingOf = (window: DocumentLogin["windows"][number], windowMs: number): WindowReading => {
+	const givenResetsAt = window.resetsAt === null ? null : Date.parse(window.resetsAt);
+	const checkedAt = Date.parse(window.checkedAt);
+
+	return {
+		percent: window.percentUsed,
+		resetsAt: givenResetsAt ?? (Number.isFinite(checkedAt) ? checkedAt + windowMs : Date.now() + windowMs),
+		givenResetsAt,
+	};
+};
+
+/**
+ * Apply one reader login's saved numbers for one account: each window becomes the account's
+ * latest reading of its window here unless a newer-checked reading was already applied, and
+ * the five-hour one's planned mark applies through the caller's callback. A five-hour number
+ * at or above the threshold sets the mark however old it is (its window's reset time ends
+ * it), while a low number clears the mark only when it was checked within the reader's
+ * minute: an old low number starts nothing and clears nothing, so a login held back by a
+ * high number is not let back early by a stale low one while checks fail. A window already
+ * reset writes no mark. The check state the reader reports changes none of this: a failed
+ * check keeps its last good numbers with their own times, and those times decide, exactly
+ * as a good check's do. Returns whether either window's reading changed from the one
+ * already applied here, so a caller waiting on a check redraws the footer only then.
+ */
+const applyReaderLogin = (login: DocumentLogin, query: ReaderLoginQuery, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): boolean => {
+	let changed = false;
+	const fiveWindow = login.windows.find((window) => window.id === "five_hour");
+
+	if (fiveWindow !== undefined) {
+		const checkedAt = Date.parse(fiveWindow.checkedAt);
+		const seenAt = fiveHourSeenAt.get(query.account);
+
+		if (Number.isFinite(checkedAt) && (seenAt === undefined || checkedAt >= seenAt)) {
+			const reading = readerWindowReadingOf(fiveWindow, FIVE_HOUR_MS);
+			const previous = fiveHourReadings.get(query.account);
+
+			fiveHourReadings.set(query.account, { ...reading, threshold: query.threshold });
+			fiveHourSeenAt.set(query.account, checkedAt);
+
+			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt) {changed = true;}
+
+			if (reading.resetsAt > now && (reading.percent >= query.threshold || now - checkedAt <= READER_FRESH_MS)) {
+				applyPlannedMark({ ...reading, threshold: query.threshold }, query.attribution, captured);
+			}
+		}
+	}
+
+	const weeklyWindow = login.windows.find((window) => window.id === "weekly");
+
+	if (weeklyWindow !== undefined) {
+		const checkedAt = Date.parse(weeklyWindow.checkedAt);
+		const seenAt = weeklySeenAt.get(query.account);
+
+		if (Number.isFinite(checkedAt) && (seenAt === undefined || checkedAt >= seenAt)) {
+			const reading = readerWindowReadingOf(weeklyWindow, WEEK_MS);
+			const previous = weeklyReadings.get(query.account);
+
+			weeklyReadings.set(query.account, reading);
+			weeklySeenAt.set(query.account, checkedAt);
+
+			if (previous === undefined || previous.percent !== reading.percent || previous.resetsAt !== reading.resetsAt) {changed = true;}
+		}
+	}
+
+	return changed;
+};
+
+/**
+ * Apply a reader document's numbers for the accounts asked about, each through
+ * applyReaderLogin, returning whether any account's reading changed: a follow-up that
+ * waited for a check redraws the footer only then, so a check that lands with no new
+ * numbers (signed out, or the same numbers again) republishes nothing.
+ */
+const applyReaderDocument = (document: UsageDocument, queries: Array<ReaderLoginQuery>, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): boolean => {
+	let changed = false;
+
+	for (const query of queries) {
+		const login = readerLoginOf(document, query);
+
+		if (login !== undefined && applyReaderLogin(login, query, captured, applyPlannedMark, now)) {changed = true;}
+	}
+
+	return changed;
+};
+
+/** The reader ask for the queries given: exact ids and names, deduplicated. */
+const readerAskOf = (queries: Array<ReaderLoginQuery>, wait: boolean, startChecks: boolean) =>
+	getUsage({
+		loginIds: [...new Set(queries.flatMap((query) => query.loginIds))],
+		logins: [...new Set(queries.flatMap((query) => query.logins))],
+		wait,
+		startChecks,
+	});
+
+/**
+ * The flagged queries whose due check is still running in this process for one session
+ * and account, beside a follow-up already waiting for it to land: an ask that finds its
+ * account's follow-up there starts no second one, and the waiting follow-up applies the
+ * landed reading and redraws the footer for the session that asked.
+ */
+const readerFollowUps = new Set<string>();
+
+/**
+ * Follow up the due checks an ask started, in the background: wait for them in this
+ * process (the reader shares one check per login between askers), then apply the landed
+ * reading and redraw the footer through publishStatus, in whatever session then holds
+ * the account. A check that never answers settles at its own limit or when session
+ * shutdown stops the reader's open checks, never holding the asker up meanwhile.
+ */
+const followUpReaderChecks = (queries: Array<ReaderLoginQuery>, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, publishStatus: (() => void) | undefined): void => {
+	const fresh = queries.filter((query) => !readerFollowUps.has(`${captured.session ?? ""}\u0000${query.account}`));
+
+	if (fresh.length === 0) {return;}
+
+	for (const query of fresh) {readerFollowUps.add(`${captured.session ?? ""}\u0000${query.account}`);}
+
+	void (async () => {
+		try {
+			const document = await readerAskOf(fresh, true, true);
+
+			if (applyReaderDocument(document, fresh, captured, applyPlannedMark, Date.now())) {publishStatus?.();}
+		} catch {
+			return;
+		} finally {
+			for (const query of fresh) {readerFollowUps.delete(`${captured.session ?? ""}\u0000${query.account}`);}
+		}
+	})();
+};
+
+/**
+ * Ask the usage reader for the accounts asked about and apply its saved answer: the reader
+ * answers from its saved numbers at once, so choosing where a request goes never waits on
+ * a provider. Beside that answer, a due check starts without waiting for every query
+ * flagged to start one (readerQueryForAccount: Muse Code and Antigravity, whose answers
+ * never reach this part, and a login a caller knows is held back), and a follow-up waits
+ * for that check in the background to apply its reading and redraw the footer when it
+ * lands (publishStatus, where the caller gives one). A reader that cannot answer — a
+ * damaged login file it told us about, thrown by its module — applies nothing and throws
+ * nothing into the session: its last saved numbers simply stand unapplied, and the marks
+ * already in the shared file carry their own meaning.
+ */
+export const applySavedReaderReadings = async (
+	queries: Array<ReaderLoginQuery>,
+	captured: CapturedContext,
+	applyPlannedMark: ApplyPlannedMark,
+	options: { publishStatus?: () => void } = {},
+): Promise<void> => {
+	if (queries.length === 0) {return;}
+
+	let document: UsageDocument;
+
 	try {
-		const apiKey = await apiKeyLookup;
+		document = await readerAskOf(queries, false, false);
+	} catch {
+		return;
+	}
 
-		if (!apiKey || signal.aborted) {return undefined;}
+	applyReaderDocument(document, queries, captured, applyPlannedMark, Date.now());
 
-		const response = await fetch(OPENCODE_GO_USAGE_URL, {
-			headers: { Authorization: `Bearer ${apiKey}` },
-			signal,
-		});
+	const flagged = queries.filter((query) => query.startCheck);
 
-		if (!response.ok) {return undefined;}
+	if (flagged.length === 0) {return;}
 
-		const payload: unknown = await response.json();
+	try {
+		await readerAskOf(flagged, false, true);
+	} catch {
+		return;
+	}
 
-		if (!isObject(payload)) {return undefined;}
+	followUpReaderChecks(flagged, captured, applyPlannedMark, options.publishStatus);
+};
 
-		const { usage } = payload;
+/**
+ * Ask the usage reader for one account and wait for its check in the background: the ask
+ * runs beside the answer that started it (this function returns at once), and when it
+ * settles the reading is applied — its planned mark written, its footer status redrawn
+ * through publishStatus — in whatever session then holds the account. The reader throttles
+ * the check itself (once a minute per login, shared between askers), so answers in a tool
+ * loop do not each spend one. A check that never answers settles at its own limit or when
+ * session shutdown stops the reader's open checks, never holding the answer, the request
+ * or Escape up meanwhile.
+ */
+const askReaderInBackground = (query: ReaderLoginQuery, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, publishStatus: () => void): void => {
+	void (async () => {
+		let document: UsageDocument;
 
-		if (!isObject(usage)) {return undefined;}
+		try {
+			document = await readerAskOf([query], true, true);
+		} catch {
+			return;
+		}
 
-		const rolling = openCodeGoMeter(usage.rolling, now, FIVE_HOUR_MS);
-		const weekly = openCodeGoMeter(usage.weekly, now, WEEK_MS);
+		applyReaderDocument(document, [query], captured, applyPlannedMark, Date.now());
+		publishStatus();
+	})();
+};
 
-		return {
-			fiveHour: rolling === undefined ? undefined : { ...rolling, threshold },
-			weekly,
-		};
+/**
+ * Which allowance is spent on a Token Harbor login, asked of the usage reader now: the one
+ * place this extension waits for a check, for at most TOKEN_HARBOR_ALLOWANCE_WAIT_MS, as
+ * its own allowance check waited before the reader held the check. The reader checks the
+ * login again regardless of age and answers with its Pass (weekly) percent, the Pass's own
+ * spent flag apart from it, and its free allowance apart from it; the Pass allowance is
+ * spent at 100 percent used or where its reply said so below that. Undefined when
+ * the reader's check did not land a good reading in time — no login answering to the
+ * account, a failed or signed-out check, or a check still running at the limit — so the
+ * caller treats the failure exactly as it did when the allowance check itself could not
+ * be read. Only that login's own fresh good check counts: numbers saved by an earlier
+ * check are not this ask's answer.
+ */
+export const tokenHarborAllowanceFromReader = async (account: string): Promise<TokenHarborAllowance | undefined> => {
+	const startedAt = Date.now();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+
+	const timedOut = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), TOKEN_HARBOR_ALLOWANCE_WAIT_MS);
+	});
+
+	let document: UsageDocument | undefined;
+
+	try {
+		document = await Promise.race([getUsage({ loginIds: [`tokenharbor:${account}`], wait: true, refresh: true, timeoutMs: TOKEN_HARBOR_ALLOWANCE_WAIT_MS }), timedOut]);
 	} catch {
 		return undefined;
+	} finally {
+		clearTimeout(timer);
 	}
+
+	if (document === undefined) {return undefined;}
+
+	const login = document.logins.find((candidate) => candidate.piLogins.includes(account) || candidate.id === `tokenharbor:${account}`);
+
+	if (login === undefined || login.check.state !== "good") {return undefined;}
+
+	const checkedAt = login.check.checkedAt === undefined ? Number.NaN : Date.parse(login.check.checkedAt);
+
+	if (!Number.isFinite(checkedAt) || checkedAt < startedAt - 1000) {return undefined;}
+
+	const weekly = login.windows.find((window) => window.id === "weekly");
+	const resetText = login.freeAllowance?.resetsAt ?? weekly?.resetsAt ?? null;
+	const resetMs = resetText === null ? Number.NaN : Date.parse(resetText);
+
+	return {
+		planExhausted: login.planExhausted === true || (weekly !== undefined && weekly.percentUsed >= 100),
+		freeExhausted: login.freeAllowance?.spent === true,
+		resetAt: Number.isFinite(resetMs) ? resetMs : undefined,
+	};
 };
 
 /**
@@ -660,26 +725,24 @@ const openCodeGoReadings = async (
  * weekly reading never writes one). `recordProviderResponse` redraws the footer status from
  * both together, so its choice between the windows sees the same answer's two readings at once.
  */
-const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttribution, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark): void => {
-	recordAnswerReadings(readings, attribution.account);
+const applyAnswerReadings = (readings: AnswerReadings, attribution: ReadingAttribution, captured: CapturedContext, applyPlannedMark: ApplyPlannedMark, now: number): void => {
+	recordAnswerReadings(readings, attribution.account, now);
 
 	if (readings.fiveHour !== undefined) {applyPlannedMark(readings.fiveHour, attribution, captured);}
 };
 
 /**
  * What recording one provider answer needs: the routed request it came from, its status and
- * headers, how to start the account's key lookup while the caller's ctx is still live, the
- * mode and session captured from that ctx, each account's move threshold, the time, and how to
- * redraw the session's footer status. `publishStatus` is called exactly where the footer status
- * would be published: on every path except a failed OpenCode Go answer and a fetch that session
- * shutdown aborted, which publish nothing. `applyPlannedMark` is early moves' set-or-clear for a
- * five-hour reading (lib/chain/early-moves.ts).
+ * headers, the mode and session captured from that ctx, each account's move threshold, the
+ * time, and how to redraw the session's footer status. `publishStatus` is called where the
+ * footer status would be published from this answer's own readings at once, and again when
+ * a background reader ask settles with numbers of its own. `applyPlannedMark` is early
+ * moves' set-or-clear for a five-hour reading (lib/chain/early-moves.ts).
  */
 export type ProviderResponseDetails = {
 	routed: RoutedAnswer;
 	headers: Record<string, string>;
 	status: number;
-	apiKeyLookup: () => Promise<string | undefined>;
 	captured: CapturedContext;
 	moveThresholds: MoveThresholds;
 	now: number;
@@ -687,120 +750,102 @@ export type ProviderResponseDetails = {
 	applyPlannedMark: ApplyPlannedMark;
 };
 
+/** The reader query for one routed account: the names the reader knows it by, its threshold, and the answer's own attribution. */
+const readerQueryOf = (routed: RoutedAnswer, moveThresholds: MoveThresholds): ReaderLoginQuery =>
+	readerQueryForAccount(
+		routed.account,
+		routed.provider,
+		routed.api,
+		routed.baseUrl,
+		moveThresholds[routed.account] ?? defaultMoveAtPercent([routed.api], [routed.baseUrl]),
+		routed,
+	);
+
+/**
+ * Whether an account's readings come from the usage reader's own checks rather than its
+ * answers' headers: OpenCode Go and Token Harbor by their models' base URL, Muse Code by
+ * its API, and Antigravity by its provider name. These accounts' answers carry no usage
+ * headers this part reads, so a successful answer asks the reader for the account.
+ */
+const isReaderCheckedAccount = (routed: RoutedAnswer): boolean =>
+	routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX) ||
+	routed.baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX) ||
+	routed.api === MUSE_CODE_API ||
+	routed.provider === "antigravity" ||
+	routed.account === "antigravity";
+
 /**
  * Record one provider answer's readings, attributed to the account the router sent that request
- * to (or, for a model picked by hand, to the account that model maps to): each reading becomes
- * that account's latest, the five-hour one's planned mark applies, and `publishStatus` redraws
- * the footer status from both windows together. A successful answer on its own never touches a
- * planned mark: those clear used-up marks, and an account past its threshold answered
- * successfully by definition.
+ * to (or, for a model picked by hand, to the account that model maps to).
  *
- * usage-bar's file is read first. While it is current and covers this login, its five-hour
- * reading is the one this answer's headers and OpenCode Go's usage check would supply, so the
- * planned move follows the file and no usage check is sent: an answer's headers are still read
- * for a weekly reading when the file names no weekly item for the login, since reading headers
- * that already arrived costs no request.
- *
- * An OpenCode Go account — known by its models' base URL — gets its readings only from its usage
- * service on a successful answer, never from headers its models' APIs report. The fetch starts
- * beside the answer and this function returns at once: pi awaits the response handler before the
- * answer streams, so awaiting the fetch would delay every answer by a service round trip and
- * hang the turn outright if the service stalled. The fetch is throttled to once a minute per
- * account and carries a 5-second timeout on a timer that alone does not hold the process open;
- * session shutdown aborts it at once, so a finished session is never held open by it. The key
- * lookup is started by the caller while its ctx is live and only when the fetch is due, because
- * the reading arrives later, possibly after disposal made the ctx stale. The chain ends in a
- * catch that cannot throw, so a late reading can write its planned mark (it belongs to the
- * account) but never crash the process as an unhandled rejection. Every other account's reading
- * comes from this answer's headers.
+ * A Claude or Codex answer's own header readings apply at once, as they always have, and are
+ * handed to the usage reader and saved there; when the save settles the reader is asked for
+ * its saved answer (starting no check) and that reading applies again through the same
+ * callback, so the numbers the footer and the planned move use are the reader's saved ones
+ * and agree with what the reader tells anyone else. A Claude or Codex answer carrying no
+ * readings changes nothing. An account the reader checks itself (isReaderCheckedAccount,
+ * decided before the header path, by base URL or API) gets no
+ * reading from its headers here: a successful answer asks the reader in the background (see
+ * askReaderInBackground) and this function returns at once — pi awaits the response handler
+ * before the answer streams, so awaiting the check would delay every answer by a provider
+ * round trip and hang the turn outright if the provider stalled. Every other account's
+ * reading changes nothing and its status is simply redrawn.
  */
 export const recordProviderResponse = (details: ProviderResponseDetails): void => {
-	const { routed, headers, status, apiKeyLookup, captured, moveThresholds, now, publishStatus, applyPlannedMark } = details;
-	const sessionKey = captured.session ?? "";
+	const { routed, headers, status, captured, moveThresholds, now, publishStatus, applyPlannedMark } = details;
+	const query = readerQueryOf(routed, moveThresholds);
 
-	applyUsageBarFile(captured, moveThresholds, now, applyPlannedMark);
-
-	const usageBarVersion = currentUsageBarVersion(now);
-	const coveredByUsageBar = usageBarVersion?.fiveHourByAccount.has(routed.account) ?? false;
-	const weeklyCoveredByUsageBar = usageBarVersion?.weeklyByAccount.has(routed.account) ?? false;
-
-	if (routed.baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX)) {
-		if (coveredByUsageBar) {
-			publishStatus();
+	// An account the reader checks itself comes first, by its models' base URL or API, never
+	// by the API its models happen to speak: an OpenCode Go login's models may speak a
+	// Claude API, and its readings still come only from the reader's check, never from
+	// headers those APIs report.
+	if (isReaderCheckedAccount(routed)) {
+		if (status >= 200 && status < 300) {
+			askReaderInBackground(query, captured, applyPlannedMark, publishStatus);
 
 			return;
 		}
-
-		if (status < 200 || status >= 300) {return;}
-
-		if (!claimOpenCodeGoFetch(routed.account, now)) {
-			publishStatus();
-
-			return;
-		}
-
-		const controller = new AbortController();
-		const untrackFetch = trackOpenCodeGoFetch(sessionKey, controller);
-
-		const timeout = setTimeout(() => controller.abort(), OPENCODE_GO_USAGE_TIMEOUT_MS);
-
-		timeout.unref();
-
-		const threshold = moveThresholds[routed.account] ?? defaultMoveAtPercent([], [routed.baseUrl]);
-
-		void openCodeGoReadings(apiKeyLookup(), threshold, now, controller.signal)
-			.then((readings) => {
-				// A fetch aborted by session shutdown drops its readings, even if a stand-in
-				// service answers anyway: the next answer fetches again after the interval.
-				if (!controller.signal.aborted) {
-					if (readings) {applyAnswerReadings(readings, routed, captured, applyPlannedMark);}
-
-					publishStatus();
-				}
-			})
-			.catch(() => undefined)
-			.finally(() => {
-				clearTimeout(timeout);
-				untrackFetch();
-			});
-
-		return;
-	}
-
-	const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, headers, now);
-
-	// The numbers this answer carried are handed to the usage reader and saved there as a
-	// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
-	// the rate_limits event turned into those headers above: a person asking the reader
-	// for this login within the minute then sees this answer's numbers at this answer's
-	// time and spends no check of their own. The percent saved is the provider's own and
-	// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
-	// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
-	// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
-	// delays nor fails the answer, in a session with a
-	// screen or without one, routed or hand-picked — every answer reaches this branch the
-	// same way. It changes nothing the early move or the footer reads: those keep taking
-	// usage-bar's file while it is current and these readings otherwise, below.
-	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {
-		const windows = [
-			...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt === undefined ? readings.fiveHour.resetsAt : readings.fiveHour.givenResetsAt }]),
-			...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt === undefined ? readings.weekly.resetsAt : readings.weekly.givenResetsAt }]),
-		];
-
-		void saveAnswerReadings({ login: routed.account, windows, now });
-	}
-
-	if (coveredByUsageBar) {
-		// The file's five-hour reading drives the planned move and the footer; this answer's
-		// headers supply only a weekly reading the file does not name for this login.
-		if (readings.weekly !== undefined && !weeklyCoveredByUsageBar) {weeklyReadings.set(routed.account, readings.weekly);}
 
 		publishStatus();
 
 		return;
 	}
 
-	if (readings.fiveHour !== undefined || readings.weekly !== undefined) {applyAnswerReadings(readings, routed, captured, applyPlannedMark);}
+	if (CLAUDE_APIS.has(routed.api) || routed.api === CODEX_API) {
+		const readings = readingsFromAnswerHeaders(routed.api, routed.account, moveThresholds, headers, now);
+
+		if (readings.fiveHour !== undefined || readings.weekly !== undefined) {
+			applyAnswerReadings(readings, routed, captured, applyPlannedMark, now);
+			publishStatus();
+
+			// The numbers this answer carried are handed to the usage reader and saved there as a
+			// check's are, whether they arrived in HTTP headers or, for Codex on a WebSocket, in
+			// the rate_limits event turned into those headers above: a person asking the reader
+			// for this login within the minute then sees this answer's numbers at this answer's
+			// time and spends no check of their own. The percent saved is the provider's own and
+			// the reset is the one it gave (`givenResetsAt`, null where it gave none), never the
+			// stand-in resetsAt the footer needs. Saving never throws and waits only briefly for
+			// the lock without the answer awaiting it (see saveAnswerReadings), so it neither
+			// delays nor fails the answer, in a session with a screen or without one, routed or
+			// hand-picked — every answer reaches this branch the same way.
+			const windows = [
+				...(readings.fiveHour === undefined ? [] : [{ id: "five_hour", percentUsed: readings.fiveHour.percent, resetsAt: readings.fiveHour.givenResetsAt === undefined ? readings.fiveHour.resetsAt : readings.fiveHour.givenResetsAt }]),
+				...(readings.weekly === undefined ? [] : [{ id: "weekly", percentUsed: readings.weekly.percent, resetsAt: readings.weekly.givenResetsAt === undefined ? readings.weekly.resetsAt : readings.weekly.givenResetsAt }]),
+			];
+
+			void saveAnswerReadings({ login: routed.account, windows, now })
+				.then(() => applySavedReaderReadings([query], captured, applyPlannedMark))
+				.catch(() => undefined);
+
+			return;
+		}
+
+		// An answer carrying no readings changes nothing, as it did before the reader: its
+		// account's numbers are the ones its answers carry, and none arrived with this one.
+		publishStatus();
+
+		return;
+	}
 
 	publishStatus();
 };
@@ -808,9 +853,9 @@ export const recordProviderResponse = (details: ProviderResponseDetails): void =
 /**
  * The account a hand-picked model runs on: its provider, when pi-chains can map the model to an
  * account — a Claude or Codex API (the accounts whose answers carry 5-hour readings), a Muse
- * Code API (whose plan offers no usage endpoint, so its usage stays unknown), an OpenCode Go or
- * Token Harbor base URL (their accounts are known by that URL, never by name), or Antigravity, whose usage
- * comes from outside pi-chains and is unknown until a reading covers it. Undefined for any
+ * Code API, an OpenCode Go or Token Harbor base URL (their accounts are known by that URL,
+ * never by name), or Antigravity. The last three are read only through the usage reader, so
+ * their usage shows once the reader has checked them. Undefined for any
  * other model, so the status clears instead of naming an account pi-chains knows nothing about.
  */
 export const handPickedAccountOf = (model: { provider: string; api: string; baseUrl?: string }): string | undefined => {

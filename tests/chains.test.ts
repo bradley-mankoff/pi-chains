@@ -344,8 +344,10 @@ type Options = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long, in milliseconds, OpenCode Go's usage service takes to answer, for a test that a late reading does not crash or hold the run. */
 	openCodeGoUsageDelayMs?: number;
-	/** The contents of usage-bar's snapshot file, written under the state folder as bars/usage-bar.json, for a test that gives pi-chains a usage-bar reading. */
-	usageBar?: JsonValue;
+	/** The usage reader's saved file (its `logins` map), written under the state folder as pi-chains/usage.json, for a test that gives pi-chains saved reader readings. */
+	readerUsage?: JsonValue;
+	/** The reply a stand-in `muse` program prints for `muse usage --json`, kept in a payload file the program re-reads each run, for a test that rewrites Muse Code's percent mid-session. */
+	museUsage?: JsonValue;
 	/** The payload Token Harbor's allowance check returns, written for the test provider to answer with: plan_exhausted, exhausted, reset_at. */
 	tokenHarborAllowance?: JsonValue;
 	/** Record every footer status the session publishes, through the recording interface stub. */
@@ -406,6 +408,10 @@ type Workspace = {
 	openCodeGoUsageHangs?: boolean;
 	/** How long the usage service takes to answer, when a test sets one. */
 	openCodeGoUsageDelayMs?: number;
+	/** The stand-in `muse` program the reader runs, when a test sets one. */
+	museProgram?: string;
+	/** The payload file the stand-in `muse` re-reads on each run, when a test sets one. */
+	museUsageFile?: string;
 	/** The file each request to the usage service is logged to, one line each, so a test can count them. */
 	openCodeGoUsageLog: string;
 	/** The file each request to Token Harbor's allowance check is logged to, one line each, so a test can count them. */
@@ -765,7 +771,7 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 	const home = join(dir, "home");
 	const agentDir = options.useDefaultAgentDir ? join(home, ".pi", "agent") : join(dir, "pi-agent");
 	const chainsFile = join(agentDir, "chains.json");
-	const stateHomeName = options.stateHome ?? (options.usageBar !== undefined ? "state" : undefined);
+	const stateHomeName = options.stateHome ?? (options.readerUsage !== undefined ? "state" : undefined);
 	const stateHome = stateHomeName ? join(dir, stateHomeName) : undefined;
 
 	const workspace: Workspace = {
@@ -784,6 +790,8 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		payloadModel: options.payloadModel,
 		openCodeGoUsageHangs: options.openCodeGoUsageHangs,
 		openCodeGoUsageDelayMs: options.openCodeGoUsageDelayMs,
+		museProgram: undefined,
+		museUsageFile: undefined,
 		pickModel: options.pickModel,
 		pickThinking: options.pickThinking,
 		directModel: options.directModel,
@@ -805,10 +813,15 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		});
 	}
 
-	if (options.usageBar !== undefined && stateHome) {
-		mkdirSync(join(stateHome, "bars"), { recursive: true });
-		writeFileSync(join(stateHome, "bars", "usage-bar.json"), JSON.stringify(options.usageBar, null, 2));
+	if (options.readerUsage !== undefined && stateHome) {
+		mkdirSync(join(stateHome, "pi-chains"), { recursive: true });
+		writeFileSync(join(stateHome, "pi-chains", "usage.json"), JSON.stringify(options.readerUsage, null, 2));
 	}
+
+	// A stand-in `security` that finds no Keychain item, so a Claude check in a pi session
+	// reads pi's own planted token alone and never this Mac's real Keychain.
+	writeFileSync(join(dir, "security-stand-in"), "#!/bin/sh\nexit 1\n");
+	chmodSync(join(dir, "security-stand-in"), 0o755);
 
 	if (options.routingLog !== undefined) {
 		mkdirSync(dirname(routingPath(workspace)), { recursive: true });
@@ -838,15 +851,33 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 		writeFileSync(join(dir, "token-harbor-allowance.json"), JSON.stringify(options.tokenHarborAllowance));
 	}
 
+	if (options.museUsage !== undefined) {
+		workspace.museUsageFile = join(dir, "muse-usage-payload.json");
+		writeFileSync(workspace.museUsageFile, JSON.stringify(options.museUsage));
+		workspace.museProgram = join(dir, "muse-stand-in");
+		writeFileSync(workspace.museProgram, `#!/bin/sh\ncat '${workspace.museUsageFile}'\n`);
+		chmodSync(workspace.museProgram, 0o755);
+	}
+
 	if (options.settings) {writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));}
 
-	if (options.readerLogins) {
-		// Planted credentials no real service is ever asked with: the fixture provider answers
-		// every model, and the usage reader's own stand-in service (started by the test) is the
-		// only address these tokens reach. Each entry carries its token twice over: as the
-		// api_key pi reads it by (the fixture provider registers an API key, so an OAuth entry
-		// pi cannot refresh would read as no credentials at all) and as the access token a
-		// usage check reads, with an expiry a week out.
+	// Planted credentials no real service is ever asked with: the fixture provider answers
+	// every model, and every fetch the usage reader makes in a pi session is answered by the
+	// fixture provider's stand-ins or fails at a dead local address (see the launch env).
+	// Planted whenever a test means the reader to find a login — saved reader readings, an
+	// OpenCode Go or Token Harbor payload, a stand-in muse, or the reader-login tests
+	// themselves. Each Claude and Codex entry carries its token twice over: as the api_key pi
+	// reads it by (the fixture provider registers an API key, so an OAuth entry pi cannot
+	// refresh would read as no credentials at all) and as the access token a usage check
+	// reads, with an expiry a week out.
+	if (
+		options.readerLogins ||
+		options.readerUsage !== undefined ||
+		options.openCodeGoUsage !== undefined ||
+		options.openCodeGoUsageHangs ||
+		options.tokenHarborAllowance !== undefined ||
+		options.museUsage !== undefined
+	) {
 		const tokenExpires = Date.now() + 7 * 24 * 3_600_000;
 		writeFileSync(
 			join(agentDir, "auth.json"),
@@ -858,6 +889,12 @@ const makeWorkspace = (options: Options = {}): Workspace => {
 				"codex-c": { type: "api_key", key: "test-codex-c-token", access: "test-codex-c-token", expires: tokenExpires, accountId: "test-codex-c-account" },
 				"codex-d": { type: "api_key", key: "test-codex-d-token", access: "test-codex-d-token", expires: tokenExpires, accountId: "test-codex-d-account" },
 				"codex-e": { type: "api_key", key: "test-codex-e-token", access: "test-codex-e-token", expires: tokenExpires, accountId: "test-codex-e-account" },
+				antigravity: { type: "api_key", key: "test-key" },
+				"opencode-go": { type: "api_key", key: "test-key" },
+				"opencode-go-b": { type: "api_key", key: "test-key" },
+				"zen-b": { type: "api_key", key: "test-key" },
+				tokenharbor: { type: "api_key", key: "test-key" },
+				"harbor-b": { type: "api_key", key: "test-key" },
 			}),
 		);
 	}
@@ -982,6 +1019,19 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 
 	if (paneFile !== undefined) {env.PI_CHAINS_FILE = paneFile;}
 	else {delete env.PI_CHAINS_FILE;}
+
+	// The usage reader inside a pi session must never reach a real provider or this Mac's
+	// real maker programs: its Claude and Codex checks go to a dead local address (they fail
+	// at once), its Keychain read goes to the failing stand-in, and its agy and muse programs
+	// are absent unless the test planted a stand-in muse. OpenCode Go and Token Harbor checks
+	// keep their real addresses, which the fixture provider's fetch stand-in answers.
+	env.PI_CHAINS_CLAUDE_USAGE_URL = "http://127.0.0.1:0/claude";
+	env.PI_CHAINS_CODEX_USAGE_URL = "http://127.0.0.1:0/codex";
+	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
+	env.PI_CHAINS_AGY_PROGRAM = join(workspace.dir, "no-agy-program");
+	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
+	delete env.PI_CHAINS_OPENCODE_GO_USAGE_URL;
+	delete env.PI_CHAINS_TOKEN_HARBOR_USAGE_URL;
 
 	if (workspace.stateHome) {env.XDG_STATE_HOME = workspace.stateHome;}
 	else {delete env.XDG_STATE_HOME;}
@@ -3902,7 +3952,7 @@ test("a refusal that gives its own reset time is tried again at that time, thoug
 	}
 });
 
-test("a credits refusal is tried again at the guessed time when usage-bar's file reports its five-hour window as full (pi-chains-okq.28.5)", async () => {
+test("a credits refusal is tried again at the guessed time when the usage reader's saved numbers report its five-hour window as full (pi-chains-okq.28.5)", async () => {
 	const limit = limitFor("codex-a");
 	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -3914,7 +3964,7 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 			],
 		}),
 		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
-		// The refusal itself reports no window: usage-bar's file is the one that reports the login's five-hour window as full.
+		// The refusal itself reports no window: the usage reader's saved numbers are the ones that later report the login's five-hour window as full.
 		streamEvents: {
 			"codex-a/terra": [
 				codexRefusalEvent(
@@ -3931,10 +3981,10 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 				),
 			],
 		},
-		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later usage-bar snapshot would bring it.
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
-		]),
+		// Its five-hour window starts low here: the full reading arrives after the refusal below, as a later reader check would save it.
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 10, Date.parse(windowResetsAt))]),
+		}),
 	});
 
 	try {
@@ -3942,10 +3992,9 @@ test("a credits refusal is tried again at the guessed time when usage-bar's file
 			{
 				prompt: "say hello",
 				after: () => {
-					assert.ok(workspace.stateHome);
-					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
-						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
-					])));
+					writeReaderUsage(workspace, readerUsageFile({
+						"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 100, Date.parse(windowResetsAt))]),
+					}));
 				},
 			},
 			{ prompt: "say again", after: () => expireMarkInSharedFile(workspace, "codex-a") },
@@ -4040,7 +4089,7 @@ test("a refused login whose time has come is still tried when another login is m
 	}
 });
 
-test("a refused login whose time has come is still tried when another login is marked first and a full usage-bar reading arrives afterwards (pi-chains-okq.28.5)", async () => {
+test("a refused login whose time has come is still tried when another login is marked first and a full reader reading arrives afterwards (pi-chains-okq.28.5)", async () => {
 	const limit = limitFor("codex-a");
 	const windowResetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
 
@@ -4054,7 +4103,7 @@ test("a refused login whose time has come is still tried when another login is m
 			scout: [{ model: "test/beta", thinking: "max" }],
 		}),
 		failures: { "codex-a/terra": { message: limit.message, times: 1 } },
-		// The refusal reports no window and usage-bar starts low, so no planned mark stands when its time passes.
+		// The refusal reports no window and the reader's saved numbers start low, so no planned mark stands when its time passes.
 		streamEvents: {
 			"codex-a/terra": [
 				codexRefusalEvent(
@@ -4071,9 +4120,9 @@ test("a refused login whose time has come is still tried when another login is m
 				),
 			],
 		},
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.1, windowResetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 10, Date.parse(windowResetsAt))]),
+		}),
 	});
 
 	let plannedBeforeRetry: Record<string, PlannedMark> | undefined;
@@ -4096,12 +4145,12 @@ test("a refused login whose time has come is still tried when another login is m
 			{
 				prompt: "say hello",
 				after: () => {
-					// Only now does usage-bar report the refused login's five-hour window as full: its planned
-					// mark is written after the second login's marking, not before it.
-					assert.ok(workspace.stateHome);
-					writeFileSync(join(workspace.stateHome, "bars", "usage-bar.json"), JSON.stringify(usageBarSnapshot([
-						usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(1, windowResetsAt, "red")]),
-					])));
+					// Only now do the reader's saved numbers report the refused login's five-hour
+					// window as full: its planned mark is written after the second login's
+					// marking, not before it.
+					writeReaderUsage(workspace, readerUsageFile({
+						"codex:codex-a": readerSavedLogin("codex", ["codex-a"], [readerWindow("five_hour", 100, Date.parse(windowResetsAt))]),
+					}));
 				},
 			},
 			{ setModel: { provider: "chain", modelId: "work" } },
@@ -4434,8 +4483,8 @@ const tokenHarborResetAt = (): string => new Date(Date.now() + 3 * 24 * HOUR_MS)
  * the Pass's percent used, whether each allowance is spent, and when both reset. A field the
  * caller names replaces the default; the defaults read both allowances as having room.
  */
-const tokenHarborAllowance = (fields: { plan_exhausted?: boolean; exhausted?: boolean; reset_at?: string }) => ({
-	plan_used_pct: 0,
+const tokenHarborAllowance = (fields: { plan_used_pct?: number; plan_exhausted?: boolean; exhausted?: boolean; reset_at?: string }) => ({
+	plan_used_pct: fields.plan_used_pct ?? 0,
 	plan_exhausted: false,
 	exhausted: false,
 	reset_at: tokenHarborResetAt(),
@@ -4458,6 +4507,29 @@ test("a failed request on Token Harbor whose allowance check says the Pass is sp
 	]);
 	assert.equal(run.accounts.tokenharbor, resetAt);
 	assert.equal(run.accounts["tokenharbor:free"], undefined);
+});
+
+test("a failed request on Token Harbor whose reply says the Pass is exhausted below 100 percent used marks the Pass (pi-chains-okq.24.6)", () => {
+	const resetAt = tokenHarborResetAt();
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({ work: [seatsEntry("muse-ember-1.1", ["tokenharbor", "opencode-go"])] }),
+		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 99.7, plan_exhausted: true, reset_at: resetAt }),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [
+			["tokenharbor", "muse-ember-1.1", "high"],
+			["opencode-go", "muse-ember-1.1", "high"],
+		]);
+		assert.equal(run.accounts.tokenharbor, resetAt);
+		assert.equal(run.accounts["tokenharbor:free"], undefined);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
 });
 
 test("a spent free allowance holds back only Token Harbor's :free models, and a Pass model on the same login is still taken (pi-chains-okq.14.1)", () => {
@@ -4539,6 +4611,9 @@ test("a failed Token Harbor request whose allowance check cannot be read is an o
 			],
 		}),
 		failures: { "tokenharbor/muse-ember-1.1": TOKEN_HARBOR_PASS_REFUSAL },
+		// An allowance reply with no readable Pass percent: the reader's check fails, so no
+		// allowance is spent as far as the extension can tell.
+		tokenHarborAllowance: {},
 	});
 
 	try {
@@ -5969,10 +6044,9 @@ test("a fresh pane's footer preview never names a marked seat due its probe (pi-
 		chainsFile: claudeChain,
 		recordStatus: true,
 		unavailableAccounts: { "claude-bridge/opus": { triedAt: minutesAgo(20) } },
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
@@ -9268,6 +9342,271 @@ test("when OpenCode Go's usage service answers after the session's last answer, 
 	assert.ok(elapsedMs < 4000, `the run took ${elapsedMs}ms with a usage service answering 2500ms late`);
 });
 
+/** One stand-in `muse usage --json` reply: its five-hour window at the percent given, resetting then, as the captured fixture in tests/usage.test.ts shapes it. */
+const musePayload = (percent: number, resetsAtMs: number) => ({
+	allowance: {
+		window: { usedPercent: percent, resetsAtMs },
+		weekly: { usedPercent: 0, resetsAtMs },
+		tier: "Muse Code Everyday Usage",
+	},
+});
+
+test("with no snapshot file present, a session on Muse Code at its percent asks pi-cached-compaction and moves to the next seat (pi-chains-okq.24.6)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(10, resetsAtMs),
+		silentLogins: ["meta-muse"],
+	});
+
+	try {
+		// No other program's snapshot stands anywhere in this workspace: the moves below come
+		// from the usage reader running the stand-in muse alone.
+		assert.equal(existsSync(join(workspace.home, ".local", "state", "bars", "usage-bar.json")), false);
+
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{
+				waitMs: 1000,
+				after: () => {
+					assert.ok(workspace.museUsageFile);
+					writeFileSync(workspace.museUsageFile, JSON.stringify(musePayload(95, resetsAtMs)));
+					ageSavedReaderLogin(workspace, "muse");
+				},
+			},
+			{ prompt: "say again" },
+			{ waitMs: 1000 },
+			{ prompt: "say once more" },
+		], { beforeModelChange: "record" });
+
+		assertReached(run, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		const events = eventsHeardIn(workspace);
+
+		assert.equal(events.length, 1, JSON.stringify(events));
+		assert.deepEqual(events[0].from, { provider: "meta-muse", id: "muse-ember-1.1" });
+		assert.deepEqual(events[0].to, { provider: "claude-bridge", id: "opus" });
+		assert.deepEqual(Object.keys(run.plannedMarks), ["meta-muse"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a print-mode session on Muse Code learns its usage and the next print run moves to the next seat (pi-chains-okq.24.6)", () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(97, resetsAtMs),
+		silentLogins: ["meta-muse"],
+		probeDelayMs: 2000,
+	});
+
+	try {
+		assert.equal(existsSync(join(workspace.home, ".local", "state", "bars", "usage-bar.json")), false);
+
+		// No screen and no idle wait: the check due at session start runs beside the first
+		// answer — here a probe tool call between two Muse answers, as a real answer's
+		// latency gives it time — and saves its number before the run ends, even though
+		// those requests, made before any number was known, still go to Muse Code. A check
+		// started only at the settle would be stopped by shutdown before it saved anything.
+		const first = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello"]);
+
+		assertReached(first, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+		]);
+
+		const saved: unknown = JSON.parse(readFileSync(readerStatePathOf(workspace), "utf8"));
+
+		assert.ok(isJsonObject(saved) && "logins" in saved && isJsonObject(saved.logins) && "muse" in saved.logins);
+
+		const museLogin: unknown = saved.logins.muse;
+
+		assert.ok(isJsonObject(museLogin) && "windows" in museLogin && Array.isArray(museLogin.windows));
+
+		const windows: Array<unknown> = museLogin.windows;
+		const fiveHour = windows.find((window) => isJsonObject(window) && "id" in window && window.id === "five_hour");
+
+		assert.ok(isJsonObject(fiveHour) && "percentUsed" in fiveHour);
+		assert.equal(fiveHour.percentUsed, 97);
+
+		// The next print run reads that saved number before its first request and moves.
+		const second = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(second, [["claude-bridge", "opus", "high"]]);
+		assert.deepEqual(Object.keys(second.plannedMarks), ["meta-muse"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a saved reader number at the percent keeps the login skipped while its checks fail (pi-chains-okq.24.6)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	// The saved shape a failed check leaves behind: the last good numbers kept with their own
+	// time, and the failure recorded beside them. No usage payload stands, so every check
+	// the reader runs in this session fails.
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		readerUsage: readerUsageFile({
+			"opencode-go": {
+				...readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 96, resetsAt, checkedAt)], checkedAt),
+				check: { state: "failed", checkedAt: Date.now() - 60_000, reason: "the provider could not be reached" },
+			},
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say again"]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(Object.keys(run.plannedMarks), ["opencode-go"]);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a later good reader check below the percent ends a saved number's hold (pi-chains-okq.24.6)", async () => {
+	const resetsAtMs = Date.now() + 2 * HOUR_MS;
+
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "meta-muse/muse-ember-1.1", thinking: "high" },
+				{ model: "claude-bridge/opus", thinking: "high" },
+			],
+		}),
+		museUsage: musePayload(95, resetsAtMs),
+		silentLogins: ["meta-muse"],
+	});
+
+	try {
+		const run = await runPiRpcIn(workspace, [
+			{ prompt: "say hello" },
+			{ waitMs: 1000 },
+			{
+				prompt: "say again",
+				after: () => {
+					assert.ok(workspace.museUsageFile);
+					writeFileSync(workspace.museUsageFile, JSON.stringify(musePayload(10, resetsAtMs)));
+					ageSavedReaderLogin(workspace, "muse");
+				},
+			},
+			{ prompt: "say once more" },
+			{ waitMs: 1000 },
+			{ prompt: "say goodbye" },
+		], { beforeModelChange: "record" });
+
+		// The first answer is on Muse Code, the check that settles during the wait puts it at
+		// 95 percent, and the next two messages go to the next entry. The check after the
+		// third message reads 10 percent, so the fourth climbs back to Muse Code.
+		assertReached(run, [
+			["meta-muse", "muse-ember-1.1", "high"],
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+			["meta-muse", "muse-ember-1.1", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, {});
+		assert.equal(eventsHeardIn(workspace).length, 1, JSON.stringify(eventsHeardIn(workspace)));
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("an old low saved reader number clears no planned mark and starts nothing (pi-chains-okq.24.6)", () => {
+	const resetsAt = new Date(Date.now() + 2 * HOUR_MS).toISOString();
+	const checkedAt = Date.now() - 10 * 60_000;
+
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		plannedAccounts: { "opencode-go": { resetsAt, utilization: 96 } },
+		readerUsage: readerUsageFile({
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt), checkedAt)], checkedAt),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello", "say again"]);
+
+		assertReached(run, [
+			["claude-bridge", "opus", "high"],
+			["claude-bridge", "opus", "high"],
+		]);
+		assert.deepEqual(run.plannedMarks, { "opencode-go": { resetsAt, utilization: 96 } });
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("Claude's saved reader number is not applied to a third-party login whose models speak the Anthropic API (pi-chains-okq.24.6)", () => {
+	const resetsAt = Date.now() + 2 * HOUR_MS;
+
+	// test-c speaks anthropic-messages like Claude does, but it is not Claude's login: the
+	// reader knows Claude only as anthropic/claude-bridge, so Claude's saved 97% must not
+	// hold test-c back or mark it planned.
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "test-c/alpha", thinking: "high" },
+				{ model: "codex-b/sol", thinking: "high" },
+			],
+		}),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 97, resetsAt)]),
+		}),
+	});
+
+	try {
+		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
+
+		assertReached(run, [["test-c", "alpha", "high"]]);
+		assert.deepEqual(run.plannedMarks, {});
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("Escape during a run is not held up by a usage check that never answers (pi-chains-okq.24.6)", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: openCodeGoChain,
+		openCodeGoUsageHangs: true,
+		probeDelayMs: 4000,
+	});
+
+	try {
+		const startedAt = Date.now();
+		const run = await runPiRpcIn(workspace, [{ prompt: "call the probe tool, then say hello", abortAfterMs: 1000 }]);
+		const elapsedMs = Date.now() - startedAt;
+
+		assertReached(run, [["opencode-go", "flash", "max"]]);
+		// The abort lands about a second in, during the probe tool's four-second wait and with
+		// the hanging check still open beside the turn: a session whose Escape waited on that
+		// check would take the check's eight seconds on top of this process's startup.
+		assert.ok(elapsedMs < 5000, `the aborted run took ${elapsedMs}ms with a hanging usage check`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
 test("a second session on an account with a planned mark moves on its next request with no reading of its own, and a new message never climbs back onto it", () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
@@ -10944,7 +11283,7 @@ test("after a Codex answer whose 300-minute window carries the reading, the foot
 	}
 });
 
-test("with no HTTP headers and no usage-bar file, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
+test("with no HTTP headers, a Codex rate_limits event beside the answer shows its five-hour percent and reset in the footer (pi-chains-okq.28.4)", async () => {
 	const resetSeconds = plannedResetSeconds();
 	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
 
@@ -11001,36 +11340,6 @@ test("a Codex rate_limits event tells its five-hour and weekly windows apart by 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is current and covers a Codex login, its five-hour number wins over the rate_limits event's (pi-chains-okq.28.4)", async () => {
-	const resetsAt = new Date(Date.now() + 3 * HOUR_MS).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: JSON.stringify({
-			work: [
-				{ model: "codex-a/terra", thinking: "high" },
-				{ model: "codex-b/sol", thinking: "max" },
-			],
-		}),
-		silentLogins: ["codex-a"],
-		streamEvents: {
-			"codex-a/terra": codexRateLimitsEvent({ used_percent: 95, window_minutes: 300, reset_at: plannedResetSeconds() }, null),
-		},
-		usageBar: usageBarSnapshot([
-			usageBarSection("codex:codex-a", ["codex-a"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
-		recordStatus: true,
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by terra", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mcodex-a 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-		// The event's 95 percent would have written a planned mark; usage-bar's file wins, so none stands.
-		assert.deepEqual(run.plannedMarks, {});
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
@@ -12490,209 +12799,74 @@ test("pi-chains:serving still gets its answer when the listener throws", () => {
 	}
 });
 
-/** One meter item as usage-bar's snapshot writes it, by its id and name: its fraction used, its reset time and its color word. */
-const usageBarMeter = (id: string, name: string, fraction: number, resetsAt: string, color: string) => ({
-	id,
-	name,
-	fraction,
-	resetsAt,
-	value: { value: Math.round(fraction * 100), unit: "%", text: `${Math.round(fraction * 100)}% used`, color },
+/** One window in the usage reader's saved file: its id, percent used, reset time and the time that number was checked, in epoch milliseconds. */
+const readerWindow = (id: string, percentUsed: number, resetsAt: number, checkedAt: number = Date.now()) => ({ id, percentUsed, resetsAt, checkedAt });
+
+/** One login in the usage reader's saved file, with one good check at the time given. */
+const readerSavedLogin = (provider: string, piLogins: Array<string>, windows: Array<ReturnType<typeof readerWindow>>, checkedAt: number = Date.now()) => ({
+	provider,
+	piLogins,
+	plan: null,
+	accountName: null,
+	windows,
+	windowsCheckedAt: checkedAt,
+	lastCheckedAt: checkedAt,
+	check: { state: "good", checkedAt },
 });
 
-/** One five-hour meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
-const usageBarFiveHour = (fraction: number, resetsAt: string, color: string) => usageBarMeter("five_hour", "5 Hour", fraction, resetsAt, color);
+/** The usage reader's saved file holding the logins given, by their reader ids. */
+const readerUsageFile = (logins: Record<string, ReturnType<typeof readerSavedLogin>>) => ({ logins });
 
-/** One weekly meter item as usage-bar's snapshot writes it: its fraction used, its reset time and its color word. */
-const usageBarWeekly = (fraction: number, resetsAt: string, color: string) => usageBarMeter("weekly", "Weekly", fraction, resetsAt, color);
+/** The usage reader's saved file in a workspace: under its state folder, or the fake home's local state beside it. */
+const readerStatePathOf = (workspace: Workspace): string =>
+	join(workspace.stateHome ?? join(workspace.home, ".local", "state"), "pi-chains", "usage.json");
 
-/** One signed-in account's meters section, listing the pi providers it covers, as usage-bar's snapshot writes it. */
-const usageBarSection = (
-	id: string,
-	piProviders: Array<string>,
-	items: Array<ReturnType<typeof usageBarMeter>>,
-) => ({
-	id,
-	kind: "meters",
-	title: id,
-	piProviders,
-	items,
-});
+/** Write the usage reader's saved file in a workspace, as a reader check in another process would leave it. */
+const writeReaderUsage = (workspace: Workspace, contents: JsonValue): void => {
+	mkdirSync(dirname(readerStatePathOf(workspace)), { recursive: true });
+	writeFileSync(readerStatePathOf(workspace), JSON.stringify(contents));
+};
 
-/** A usage-bar snapshot in the bar-snapshot/1 shape, generated at the time given, refreshing every 60 seconds. */
-const usageBarSnapshot = (sections: Array<ReturnType<typeof usageBarSection>>, generatedAt: string = new Date().toISOString()) => ({
-	generatedAt,
-	refreshSeconds: 60,
-	schema: "bar-snapshot/1",
-	source: "usage-bar",
-	title: "Usage",
-	sections,
-});
+/** Make one saved login's numbers an old check's, so the next reader ask checks it again: its check and window times two minutes ago. */
+const ageSavedReaderLogin = (workspace: Workspace, loginId: string): void => {
+	const path = readerStatePathOf(workspace);
 
-/** How many requests the extension sent OpenCode Go's usage service, as the test provider logged them. */
+	if (!existsSync(path)) {return;}
+
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	assert.ok(isJsonObject(parsed) && isJsonObject(parsed.logins));
+
+	const entry = parsed.logins[loginId];
+
+	assert.ok(isJsonObject(entry));
+
+	const aged = Date.now() - 120_000;
+
+	entry.lastCheckedAt = aged;
+	entry.windowsCheckedAt = aged;
+
+	if (isJsonObject(entry.check)) {entry.check.checkedAt = aged;}
+
+	if (Array.isArray(entry.windows)) {
+		for (const window of entry.windows) {
+			if (isJsonObject(window)) {window.checkedAt = aged;}
+		}
+	}
+
+	writeFileSync(path, JSON.stringify(parsed));
+};
+
+/** How many requests were sent to OpenCode Go's usage service, as the test provider logged them. */
 const usageRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.openCodeGoUsageLog).length;
 
-/** How many requests the extension sent Token Harbor's allowance check, as the test provider logged them. */
+/** How many requests were sent to Token Harbor's allowance check, as the test provider logged them. */
 const tokenHarborAllowanceRequestsOf = (workspace: Workspace): number => readJsonLines<object>(workspace.tokenHarborAllowanceLog).length;
 
 const inTwoHoursIso = (): string => new Date(Date.now() + 2 * HOUR_MS).toISOString();
 const inThreeHoursIso = (): string => new Date(Date.now() + 3 * HOUR_MS).toISOString();
 
-test("a current usage-bar file shows its five-hour percent, reset time and color word in the footer status, ahead of the answer's headers", async () => {
-	const resetsAt = inThreeHoursIso();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, resetsAt, "orange")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[38;5;208mclaude-bridge 5h 67% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file whose weekly item is more used than its five-hour item shows the weekly window in the footer status, ahead of the answer's headers", async () => {
-	const fiveHourResetsAt = inTwoHoursIso();
-	const weeklyResetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, plannedResetSeconds()) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [
-				usageBarFiveHour(0.12, fiveHourResetsAt, "green"),
-				usageBarWeekly(0.93, weeklyResetsAt, "red"),
-			]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(Date.parse(weeklyResetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a usage-bar file older than twice its refreshSeconds leaves a weekly reading to the answer's 7-day headers", async () => {
-	const fiveHourResetSeconds = plannedResetSeconds();
-	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
-	const generatedAt = new Date(Date.now() - 150_000).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: {
-			"claude-bridge/opus": {
-				headers: { ...claudeFiveHour(0.12, fiveHourResetSeconds).headers, ...claudeWeekly(0.5, weeklyResetSeconds).headers },
-			},
-		},
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [
-				usageBarFiveHour(0.67, inThreeHoursIso(), "orange"),
-				usageBarWeekly(0.93, new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString(), "red"),
-			]),
-		], generatedAt),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge wk 50% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file with a five-hour item but no weekly item leaves a weekly reading to the answer's 7-day headers", async () => {
-	const weeklyResetSeconds = Math.floor((Date.now() + 3 * 24 * HOUR_MS) / 1000);
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: {
-			"claude-bridge/opus": {
-				headers: { ...claudeFiveHour(0.42, plannedResetSeconds()).headers, ...claudeWeekly(0.93, weeklyResetSeconds).headers },
-			},
-		},
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.12, inTwoHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[31mclaude-bridge wk 93% · resets ${resetsWeekdayHHMM(weeklyResetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a usage-bar file older than twice its refreshSeconds leaves the footer status on the answer's headers", async () => {
-	const resetSeconds = plannedResetSeconds();
-	const generatedAt = new Date(Date.now() - 150_000).toISOString();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.67, inThreeHoursIso(), "orange")]),
-		], generatedAt),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("a current usage-bar file with no section for the login leaves the footer status on the answer's headers", async () => {
-	const resetSeconds = plannedResetSeconds();
-
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.42, resetSeconds) },
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by opus", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mclaude-bridge 5h 42% · resets ${resetsHHMM(resetSeconds * 1000)}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is current and covers OpenCode Go, pi-chains sends OpenCode Go's usage service no request", () => {
-	const workspace = makeWorkspace({
-		chainsFile: openCodeGoChain,
-		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, inTwoHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		runPiIn(workspace, ["-p", "--model", "opencode-go/flash", "say hello"]);
-		assert.equal(usageRequestsOf(workspace), 0);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("while usage-bar's file is missing, pi-chains asks OpenCode Go's usage service itself", () => {
+test("an OpenCode Go answer asks the usage reader, which checks OpenCode Go's usage service once", () => {
 	const workspace = makeWorkspace({
 		chainsFile: openCodeGoChain,
 		openCodeGoUsage: openCodeGoUsage(42, inTwoHoursIso()),
@@ -12706,51 +12880,25 @@ test("while usage-bar's file is missing, pi-chains asks OpenCode Go's usage serv
 	}
 });
 
-test("OpenCode Go's footer status shows usage-bar's rolling numbers while its file is current", async () => {
+test("OpenCode Go's footer status shows the usage reader's rolling numbers", async () => {
 	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		chainsFile: openCodeGoChain,
 		openCodeGoUsage: openCodeGoUsage(42, resetsAt),
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.33, resetsAt, "green")]),
-		]),
 	});
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 33% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 42% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 });
 
-test("an Antigravity login that pi-chains cannot read shows the five-hour numbers of usage-bar's file", async () => {
-	const resetsAt = inTwoHoursIso();
-
-	const workspace = makeWorkspace({
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("gemini", ["antigravity"], [usageBarFiveHour(0.20, resetsAt, "green")]),
-		]),
-	});
-
-	try {
-		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mantigravity 5h 20% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("an Antigravity login that usage-bar's file does not cover shows its usage as unknown", async () => {
-	const workspace = makeWorkspace({
-		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.42, inThreeHoursIso(), "green")]),
-		]),
-	});
+test("an Antigravity login with no reader login shows its usage as unknown", async () => {
+	const workspace = makeWorkspace({ recordStatus: true });
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
@@ -12760,25 +12908,41 @@ test("an Antigravity login that usage-bar's file does not cover shows its usage 
 	}
 });
 
-test("a hand-picked Token Harbor model maps to its login, and the footer shows usage-bar's weekly reading for it (pi-chains-okq.14.1)", async () => {
-	const resetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+test("a hand-picked Antigravity model shows the usage reader's saved gemini reading in the footer (pi-chains-okq.24.6)", async () => {
+	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("tokenharbor", ["tokenharbor"], [usageBarWeekly(0.42, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			gemini: readerSavedLogin("gemini", ["antigravity"], [readerWindow("five_hour", 42, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
-		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
-		assert.equal(usageStatusOf(run), `\u001b[32mtokenharbor wk 42% \u00b7 resets ${resetsWeekdayHHMM(Date.parse(resetsAt))}\u001b[0m`);
+		const run = await runPiTuiIn(workspace, ["--model", "antigravity/pro"], "say hello", "answered by pro", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mantigravity 5h 42% \u00b7 resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
 });
 
-test("a hand-picked Token Harbor model with no usage-bar section shows usage unknown in gray, and the footer sends no allowance check (pi-chains-okq.14.1)", async () => {
+test("a hand-picked Token Harbor model maps to its login, and the footer shows the usage reader's weekly reading for it (pi-chains-okq.14.1)", async () => {
+	const resetsAt = new Date(Date.now() + 3 * 24 * HOUR_MS).toISOString();
+
+	const workspace = makeWorkspace({
+		recordStatus: true,
+		tokenHarborAllowance: tokenHarborAllowance({ plan_used_pct: 42, reset_at: resetsAt }),
+	});
+
+	try {
+		const run = await runPiTuiIn(workspace, ["--model", "tokenharbor/muse-ember-1.1"], "say hello", "answered by muse-ember-1.1", { recordStatus: true, tuiSettleMs: 300 });
+		assert.equal(usageStatusOf(run), `\u001b[32mtokenharbor wk 42% · resets ${resetsWeekdayHHMM(Date.parse(resetsAt))}\u001b[0m`);
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("a hand-picked Token Harbor model with no reader numbers shows usage unknown in gray, and the footer sends no allowance check (pi-chains-okq.14.1)", async () => {
 	const workspace = makeWorkspace({ recordStatus: true });
 
 	try {
@@ -12790,14 +12954,14 @@ test("a hand-picked Token Harbor model with no usage-bar section shows usage unk
 	}
 });
 
-test("a fresh pane sends its first request past a login that usage-bar's file says is planned", async () => {
+test("a fresh pane sends its first request past a login the usage reader's saved numbers say is planned", async () => {
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, inTwoHoursIso(), "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 96, Date.parse(inThreeHoursIso()))]),
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(inTwoHoursIso()))]),
+		}),
 	});
 
 	try {
@@ -12808,42 +12972,21 @@ test("a fresh pane sends its first request past a login that usage-bar's file sa
 	}
 });
 
-test("a fresh pane's footer status names the login its first request goes to, past a login usage-bar's file says is planned", async () => {
+test("a fresh pane's footer status names the login its first request goes to, past a login the usage reader's saved numbers say is planned", async () => {
 	const resetsAt = inTwoHoursIso();
 
 	const workspace = makeWorkspace({
 		chainsFile: claudeChain,
 		recordStatus: true,
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.96, inThreeHoursIso(), "red")]),
-			usageBarSection("opencode-go", ["opencode-go"], [usageBarFiveHour(0.10, resetsAt, "green")]),
-		]),
+		readerUsage: readerUsageFile({
+			claude: readerSavedLogin("claude", ["anthropic", "claude-bridge"], [readerWindow("five_hour", 96, Date.parse(inThreeHoursIso()))]),
+			"opencode-go": readerSavedLogin("opencode-go", ["opencode-go"], [readerWindow("five_hour", 10, Date.parse(resetsAt))]),
+		}),
 	});
 
 	try {
 		const run = await runPiTuiIn(workspace, ["--model", "chain/work"], "say hello", "answered by flash", { recordStatus: true, tuiSettleMs: 300 });
 		assert.equal(usageStatusOf(run), `\u001b[32mopencode-go 5h 10% · resets ${resetsHHMM(Date.parse(resetsAt))}\u001b[0m`);
-	} finally {
-		rmSync(workspace.dir, { recursive: true, force: true });
-	}
-});
-
-test("usage-bar's file wins over an answer's headers for the planned move: its reading below the threshold keeps the login for the next message", () => {
-	const workspace = makeWorkspace({
-		chainsFile: claudeChain,
-		headers: { "claude-bridge/opus": claudeFiveHour(0.96, plannedResetSeconds()) },
-		usageBar: usageBarSnapshot([
-			usageBarSection("claude", ["anthropic", "claude-bridge"], [usageBarFiveHour(0.10, inThreeHoursIso(), "green")]),
-		]),
-	});
-
-	try {
-		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "call the probe tool, then say hello", "say goodbye"]);
-		assertReached(run, [
-			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", "high"],
-			["claude-bridge", "opus", "high"],
-		]);
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}

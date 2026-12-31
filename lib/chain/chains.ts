@@ -154,6 +154,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
 	ACCOUNTS_KEY,
+	defaultMoveAtPercent,
 	isPercent,
 	isPathSegment,
 	mergeProjectChains,
@@ -176,8 +177,8 @@ import {
 	unavailableMarksOf,
 } from "./shared-file.js";
 import { isUsageLimit } from "./usage-limits.js";
-import { applyUsageBarFile, handPickedAccountOf } from "./readings.js";
-import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds } from "./readings.js";
+import { applySavedReaderReadings, handPickedAccountOf, readerQueryForAccount } from "./readings.js";
+import type { ApplyPlannedMark, LastRoutedHolder, MoveThresholds, ReaderLoginQuery } from "./readings.js";
 import {
 	clearServingSeat,
 	publishModelStatus,
@@ -271,6 +272,8 @@ type ProjectLocation = { cwd: string; path: string | undefined; stamp: ChainsFil
  */
 export type LiveChains = {
 	pi: ExtensionAPI;
+	/** Early moves' planned-mark application, wired in by the extension entry (which alone can import early moves without a cycle) for the router's reader ask. */
+	applyPlannedMark?: ApplyPlannedMark;
 	lastRouted: LastRoutedHolder;
 	holders: ChainsHolders;
 	sources: Record<string, string>;
@@ -514,6 +517,9 @@ export const loadLiveChains = (pi: ExtensionAPI) => {
 	return { live, errors };
 };
 
+/** One model in a folder's registered-model list, as written here: provider, id, API and base URL where the model names them, and never a credential. */
+type ListedModel = { provider: string; id: string; api?: string; baseUrl?: string };
+
 /**
  * Write this pi folder's registered-model list, registered-models.json in pi's agent folder:
  * every available model pi has registered there — getAvailable(), the models whose provider
@@ -522,8 +528,11 @@ export const loadLiveChains = (pi: ExtensionAPI) => {
  * model a Chain entry can name. Pi's whole built-in catalogue is registered whether or not
  * anyone is signed in for a provider, so listing getAll() would offer about seventeen hundred
  * models no pane in this folder can reach; an extension's provider with a configured account
- * (pi-claude-bridge's, say) stays listed. Only those three fields leave the registry: a model
- * object can carry provider headers, and a credential is never written. The list is written to a
+ * (pi-claude-bridge's, say) stays listed. Only those fields leave the registry — provider,
+ * model id, API and base URL where the model names one: a model object can carry provider
+ * headers, and a credential is never written. The base URL stands
+ * beside them so the usage reader can find a run-time-registered login known by its address.
+ * The list is written to a
  * temporary file beside it and renamed over it in one move, so no reader sees half of it. A failure
  * to read the registry or write the file is reported once and never stops the session: the
  * settings program falls back to the folder's models files while no list stands there.
@@ -532,7 +541,7 @@ export const writeRegisteredModels = (ctx: ExtensionContext): void => {
 	const path = join(getAgentDir(), "registered-models.json");
 
 	try {
-		const listed = new Map<string, { provider: string; id: string; api?: string }>();
+		const listed = new Map<string, ListedModel>();
 
 		for (const model of ctx.modelRegistry.getAvailable()) {
 			if (typeof model.provider !== "string" || model.provider.length === 0 || model.provider === "chain") {continue;}
@@ -542,12 +551,13 @@ export const writeRegisteredModels = (ctx: ExtensionContext): void => {
 			const qualified = `${model.provider}/${model.id}`;
 
 			if (!listed.has(qualified)) {
-				listed.set(
-					qualified,
-					typeof model.api === "string" && model.api.length > 0
-						? { provider: model.provider, id: model.id, api: model.api }
-						: { provider: model.provider, id: model.id },
-				);
+				const entry: ListedModel = { provider: model.provider, id: model.id };
+
+				if (typeof model.api === "string" && model.api.length > 0) {entry.api = model.api;}
+
+				if (typeof model.baseUrl === "string" && model.baseUrl.length > 0) {entry.baseUrl = model.baseUrl;}
+
+				listed.set(qualified, entry);
 			}
 		}
 
@@ -1039,6 +1049,103 @@ const rememberRoutedSeat = (ctx: ExtensionContext, role: string, account: string
 	}
 };
 
+/** The accounts a planned mark currently holds back, from the shared marks file: an ask for one of them starts its due check beside the work, so a later good check can end its hold while no answer runs on it. */
+const heldAccountsOf = (ctx: ExtensionContext): Set<string> => new Set(Object.keys(plannedMarksOf(readAccountsFile(capturedOf(ctx).mode))));
+
+/**
+ * The usage-reader queries for one role's seats, one per account (its first seat's model
+ * names its attribution). A held account's query starts its due check at the ask, as a
+ * Muse Code or Antigravity account's does (readerQueryForAccount).
+ */
+const readerQueriesForEntries = (ctx: ExtensionContext, entries: Chain, role: string, moveThresholds: MoveThresholds) => {
+	const queries: Array<ReaderLoginQuery> = [];
+	const held = heldAccountsOf(ctx);
+	const seen = new Set<string>();
+
+	for (const entry of entries) {
+		for (const account of entry.seats) {
+			if (seen.has(account)) {continue;}
+
+			seen.add(account);
+
+			const model = ctx.modelRegistry.find(account, entry.model);
+			const api = typeof model?.api === "string" ? model.api : "";
+			const baseUrl = typeof model?.baseUrl === "string" ? model.baseUrl : "";
+
+			const query = readerQueryForAccount(
+				account,
+				account,
+				api,
+				baseUrl,
+				moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]),
+				{ role, account, model: entry.model },
+			);
+
+			if (held.has(account)) {query.startCheck = true;}
+
+			queries.push(query);
+		}
+	}
+
+	return queries;
+};
+
+/**
+ * Ask the usage reader for the accounts of the model this session is on — a Chain role's
+ * seats, or one hand-picked model's account — and apply its saved answer (see
+ * applySavedReaderReadings in lib/chain/readings.ts): the saved numbers at once, never
+ * waiting for a check, with a due check started beside the work for a Muse Code or
+ * Antigravity account and for a held login, whose reading applies and redraws the footer
+ * when it lands. Called before a predicted seat is worked out, before a planned move is
+ * prepared, and in the router before it chooses, so every choice is made on the reader's
+ * latest saved numbers. It never throws.
+ */
+export const applyReaderReadingsFor = async (
+	ctx: ExtensionContext,
+	live: LiveChains,
+	applyPlannedMark: ApplyPlannedMark,
+	selectedModel?: ExtensionContext["model"],
+): Promise<void> => {
+	const model = selectedModel ?? selectedModelOf(ctx);
+
+	if (!model) {return;}
+
+	const captured = capturedOf(ctx);
+	let queries: Array<ReaderLoginQuery>;
+
+	if (model.provider === "chain") {
+		refreshChainsIfChanged(live, ctx, model.id);
+
+		const entries = live.holders[model.id]?.entries;
+
+		if (!entries) {return;}
+
+		queries = readerQueriesForEntries(ctx, entries, model.id, live.moveThresholds);
+	} else {
+		const account = handPickedAccountOf(model);
+
+		if (account === undefined) {return;}
+
+		const api = typeof model.api === "string" ? model.api : "";
+		const baseUrl = typeof model.baseUrl === "string" ? model.baseUrl : "";
+
+		const query = readerQueryForAccount(
+			account,
+			model.provider,
+			api,
+			baseUrl,
+			live.moveThresholds[account] ?? defaultMoveAtPercent([api], [baseUrl]),
+			{ role: "hand-picked", account, model: model.id },
+		);
+
+		if (heldAccountsOf(ctx).has(account)) {query.startCheck = true;}
+
+		queries = [query];
+	}
+
+	await applySavedReaderReadings(queries, captured, applyPlannedMark, { publishStatus: () => publishUsageStatus(captured.session ?? "") });
+};
+
 /**
  * Publish both of one session's footer texts for the model it is using now, at once and before
  * any request, from the one serving-seat record. Session start and a model switch call it, and
@@ -1048,15 +1155,15 @@ const rememberRoutedSeat = (ctx: ExtensionContext, role: string, account: string
  * stays empty and the usage text clears with it, so the model text shows the role alone. For a
  * hand-picked model the usage account is its provider, when pi-chains can map it to one, and
  * the usage text clears when it cannot. The publisher is captured from this live ctx
- * and publishes only in TUI mode, so a reading applied later through the same publisher (an
- * OpenCode Go fetch) still finds the session's current account. It never throws.
+ * and publishes only in TUI mode, so a reading applied later through the same publisher (a
+ * usage-reader ask settling) still finds the session's current account. It never throws.
  */
-export const publishCurrentFooterStatuses = (
+export const publishCurrentFooterStatuses = async (
 	ctx: ExtensionContext,
 	live: LiveChains,
 	applyPlannedMark: ApplyPlannedMark,
 	selectedModel?: ExtensionContext["model"],
-): void => {
+): Promise<void> => {
 	const model = selectedModel ?? selectedModelOf(ctx);
 
 	const captured = capturedOf(ctx);
@@ -1064,8 +1171,9 @@ export const publishCurrentFooterStatuses = (
 
 	clearServingSeat(sessionKey);
 
-	// usage-bar's file may have changed: its planned marks apply before the account the Chain would route to is worked out.
-	applyUsageBarFile(captured, live.moveThresholds, Date.now(), applyPlannedMark);
+	// The usage reader's saved numbers may have moved since this process last applied them:
+	// their planned marks apply before the account the Chain would route to is worked out.
+	await applyReaderReadingsFor(ctx, live, applyPlannedMark, model);
 
 	let account: string | undefined;
 
@@ -1110,7 +1218,7 @@ export const register = (live: LiveChains, role: string, holder: ChainHolder): v
 		// The role offers only off: the virtual thinking level has no referent, because the router
 		// ignores it and returns the Chain entry thinking for the physical request instead.
 		thinkingLevels: ["off"],
-		route(request, ctx) {
+		async route(request, ctx) {
 			refreshChainsIfChanged(live, ctx, role);
 
 			// This re-read may have removed this very role and unregistered it: the request
@@ -1125,6 +1233,20 @@ export const register = (live: LiveChains, role: string, holder: ChainHolder): v
 			// The file this role's entries came from, so a warning about an entry names the file
 			// holding it — the project's file for a role it overrides, the Mac's otherwise.
 			const sourcePath = live.sources[role] ?? chainsPath();
+
+			// Before choosing where this request goes, the usage reader's saved numbers apply:
+			// a login another session's check or answer left at its percent is held back here
+			// even though this session has had no answer of its own on it. The ask never waits
+			// for a check, so a stalled provider cannot delay this request; beside it, a due
+			// check starts for a login whose answers never reach the readings part (Muse
+			// Code, Antigravity) and for a held login, and its reading applies when it lands.
+			if (live.applyPlannedMark) {
+				const queries = readerQueriesForEntries(ctx, entries, role, live.moveThresholds);
+				const captured = capturedOf(ctx);
+
+				await applySavedReaderReadings(queries, captured, live.applyPlannedMark, { publishStatus: () => publishUsageStatus(captured.session ?? "") });
+			}
+
 			const runnable = (at: SeatRef): boolean => hasModel(ctx.modelRegistry, entries, at);
 
 			const missingModelMessage = (at: SeatRef): string =>

@@ -27,8 +27,8 @@
  * a mark without them reads as a given time, and an older pi-chains ignores them. An
  * expired mark no longer holds its login back, but it stays in the file until a request
  * answers on that login, so a planned mark — the refusal's own windows, an earlier
- * answer's, or usage-bar's file, whenever written — cannot hold the login back past the
- * time the refusal gave (pi-chains-okq.28.5).
+ * answer's, or the usage reader's saved reading, whenever written — cannot hold the login
+ * back past the time the refusal gave (pi-chains-okq.28.5).
  *
  * A mark also records when the account was last tried. A used-up account whose mark is at least
  * RETRY_AFTER old is due a retry: the first request that reaches it claims the retry by writing

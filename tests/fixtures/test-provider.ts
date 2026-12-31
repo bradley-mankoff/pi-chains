@@ -131,6 +131,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
+import { saveAnswerReadings } from "../../lib/usage/reader.mjs";
 
 const api = "chains-test";
 const log = process.env.CHAINS_TEST_LOG ?? "/dev/null";
@@ -444,11 +445,27 @@ export default function testProvider(pi: ExtensionAPI): void {
 	// another session's lower reading, the passing of the reset, or an upgrade would while this session
 	// sits idle. The first message removes them too, so a mark a test seeds before launch is gone before
 	// that message's request. A test that needs a mark to steer the first message lets that message's own
-	// turn set it, as the next-message climb test does with its quota refusal.
-	pi.on("input", () => {
+	// turn set it, as the next-message climb test does with its quota refusal. A planned clear is
+	// another session's lower reading, so it is saved to the usage reader as one (five-hour at 0
+	// percent, at the mark's own reset where it names one) before the mark comes out: the Chains
+	// extension asks the reader at this message, and must not put the mark back from its saved
+	// high number.
+	pi.on("input", async () => {
 		const plannedAccountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_PLANNED;
 
-		if (plannedAccountToClear) {removeSharedMark("planned", plannedAccountToClear);}
+		if (plannedAccountToClear) {
+			const mark = readSharedFile().planned?.[plannedAccountToClear] as { resetsAt?: unknown } | undefined;
+			const resetsAtMs = typeof mark?.resetsAt === "string" ? Date.parse(mark.resetsAt) : Number.NaN;
+
+			if (mark !== undefined) {
+				await saveAnswerReadings({
+					login: plannedAccountToClear,
+					windows: [{ id: "five_hour", percentUsed: 0, resetsAt: Number.isFinite(resetsAtMs) ? resetsAtMs : Date.now() + 2 * 3_600_000 }],
+				});
+			}
+
+			removeSharedMark("planned", plannedAccountToClear);
+		}
 
 		const accountToClear = process.env.CHAINS_TEST_INPUT_CLEARS_ACCOUNT;
 
@@ -510,7 +527,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 			// after_provider_response event fires for each one; an answer with no headers carries
 			// no header reading. A login named silent never reports, as the Muse Code and
 			// Antigravity bridges do not, so no response event fires for its answers at all.
-			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: 200, headers }, requested);}
+			if (!silentLogins.has(requested.provider)) {await options?.onResponse?.({ status: errorMessage !== undefined ? 500 : 200, headers }, requested);}
 			// A raw provider stream event the test file names for this model, handed to pi before
 			// the answer or the failure below, as pi's adapters hand each parsed event on.
 			const streamEvent = streamEventFor(requested, attempt);
@@ -623,9 +640,14 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// but points at a dead address: the base URL decides which one has two limits.
 		"zen-b": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
 		"opencode-go-decoy": [model("subq-savant-1.4-free")],
-		// Antigravity's login: pi-chains reads no usage for it, so its usage shows only from usage-bar's file.
-		// Both Helium models share the login's one weekly limit, as agy has one meter for all its models.
+		// Antigravity's login: the usage reader reads its usage by running agy, never through
+		// an answer's headers. Both Helium models share the login's one weekly limit, as agy
+		// has one meter for all its models.
 		antigravity: [model("pro"), model("gemini-helium-xhigh"), model("gemini-helium-medium")],
+		// A third-party login whose models speak the Anthropic API (as others publishing
+		// anthropic-messages models do): speaking the API makes it no more Claude than its
+		// name does, so Claude's usage numbers are never its own.
+		"test-c": [model("alpha")],
 		// Meta's Muse Code plan, reached through pi-muse-subscription: the bridge registers its
 		// models with the muse-code-sdk API, whatever the login is called. Two models share the
 		// login's one account-wide allowance, as the 5-hour and weekly windows do on Muse Code.
@@ -640,6 +662,7 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"claude-bridge": "claude-bridge",
 		anthropic: "anthropic-messages",
 		"opencode-go-b": "anthropic-messages",
+		"test-c": "anthropic-messages",
 		"meta-muse": "muse-code-sdk",
 	};
 	// OpenCode Go and Token Harbor logins point at their services' URLs, under the paths their

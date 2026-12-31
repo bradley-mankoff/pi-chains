@@ -40,7 +40,6 @@
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readJsonObject } from "../lib/files.mjs";
 import { findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
 
 const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]`;
@@ -181,7 +180,7 @@ const windowLineOf = (window, nowMs) =>
 /** The plain-words word for a check's state where a sentence needs it. */
 const stateWordOf = (state) => (state === "signed-out" ? "signed out" : state);
 
-/** A dollar amount as plain words, to the cent, as usage-bar showed a balance. */
+/** A dollar amount as plain words, to the cent. */
 const dollarsText = (amount) => `$${Number(amount).toFixed(2)}`;
 
 /** Token Harbor's free allowance apart from its Pass window, in plain words: whether it is spent, and when it comes back. */
@@ -279,18 +278,10 @@ const main = async () => {
 	const agentDirs = parsed.agentDirs.length > 0 ? parsed.agentDirs : [process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")];
 	const now = nowOf();
 
-	// A login file that cannot be read as JSON is refused by name here, before anything
-	// is asked: a damaged auth.json must not read as "no logins found". A folder with no
-	// login file yet is no problem (an empty object, as pi reads it).
-	for (const dir of agentDirs) {
-		const auth = readJsonObject(join(dir, "auth.json"));
-
-		if ("problem" in auth) {
-			process.stderr.write(`pi-chains-usage: ${auth.problem}\n`);
-
-			return 1;
-		}
-	}
+	// A login file that cannot be read as one JSON object is refused by name: the reader
+	// throws that same plain reason from getUsage and findKnownLogins below, and the
+	// catch at the foot of this file prints it and exits 1, so a damaged auth.json never
+	// reads as "no logins found" to a person or to a module caller.
 
 	if (parsed.logins.length > 0) {
 		const known = await findKnownLogins({ agentDirs, now });

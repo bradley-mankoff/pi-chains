@@ -20,7 +20,7 @@ import type {
 	ModelSelectEvent,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { abortPendingOpenCodeGoUsageFetches, applyUsageBarFile } from "../lib/chain/readings.js";
+import { abortOpenUsageChecks } from "../lib/chain/readings.js";
 import {
 	clearServingSeat,
 	clearUsageStatus,
@@ -32,6 +32,7 @@ import {
 import { capturedOf, sessionIdOf, sessionKeyOf } from "../lib/chain/shared-file.js";
 import { beforeProviderRequest, beforeSettle, dropSessionPendingRefusals, turnEnded } from "../lib/chain/seat-choice.js";
 import {
+	applyReaderReadingsFor,
 	forgetSessionSummaries,
 	loadLiveChains,
 	onSessionBeforeCompact,
@@ -56,19 +57,19 @@ import type { ResumeState } from "../lib/chain/resuming.js";
  * stopped for usage in an earlier life (lib/chain/resuming.ts works out when). A
  * fresh session has no such stop, so it arms nothing.
  */
-const onSessionStart = (
+const onSessionStart = async (
 	_event: SessionStartEvent,
 	ctx: ExtensionContext,
 	pi: ExtensionAPI,
 	live: LiveChains,
 	resumes: ResumeState,
-): void => {
+): Promise<void> => {
 	// Every extension has registered its models by session start, so this folder's
 	// registered-model list is complete now, extension models included.
 	writeRegisteredModels(ctx);
 	// Both footer texts describe the seat the next request will go to from the start, before
 	// any request; the model text says when it names the seat.
-	publishCurrentFooterStatuses(ctx, live, applyPlannedMark);
+	await publishCurrentFooterStatuses(ctx, live, applyPlannedMark);
 
 	const role = usageStopRoleOf(ctx, live);
 
@@ -92,6 +93,14 @@ const onAgentSettled = async (
 ): Promise<void> => {
 	armResumeForSettle(event, pi, resumes, live, ctx);
 
+	// The usage reader's saved numbers apply before a move is prepared. An account whose
+	// answers never reach the readings part (Muse Code, Antigravity) and a held login have
+	// their due check started beside this ask — at session start and in the router too, so
+	// a session with no screen saves its first check during its first answer rather than
+	// starting one here for shutdown to stop. Neither waits for a check, and a check that
+	// lands after this settle still applies its reading and redraws the footer.
+	await applyReaderReadingsFor(ctx, live, applyPlannedMark);
+
 	const prepared = await preparePlannedMove(pi, ctx, live, pending);
 
 	await afterPlannedMoveSettled(prepared);
@@ -105,12 +114,12 @@ const onAgentSettled = async (
  * for them. Selecting the model already selected raises no model_select, so the seat
  * held for it stays.
  */
-const onModelSelect = (
+const onModelSelect = async (
 	event: ModelSelectEvent,
 	ctx: ExtensionContext,
 	resumes: ResumeState,
 	live: LiveChains,
-): void => {
+): Promise<void> => {
 	// Remember what was selected before this switch, for a compaction announcement that
 	// settles a different selection than the live one (lib/chain/chains.ts).
 	rememberSelectionBeforeSwitch(ctx, event.previousModel);
@@ -119,14 +128,14 @@ const onModelSelect = (
 	// The usage text switches to the new model's account before any request goes out on
 	// it, and clears when the new model maps to no account; on a Chain role both texts
 	// switch to its predicted next seat at once.
-	publishCurrentFooterStatuses(ctx, live, applyPlannedMark, event.model);
+	await publishCurrentFooterStatuses(ctx, live, applyPlannedMark, event.model);
 	clearResumeForModelSelect(resumes, ctx, event.model);
 };
 
 /**
  * At a new message from the person: cancel a pending resume timer when the person
- * typed it (interactive or RPC), apply usage-bar's file and republish the usage
- * status, then prepare a planned move this session owes and has not had prepared
+ * typed it (interactive or RPC), apply the usage reader's saved numbers and republish
+ * the usage status, then prepare a planned move this session owes and has not had prepared
  * (lib/chain/early-moves.ts). The move's note and routing line wait for the run to
  * start, in beforeAgentStart.
  */
@@ -142,8 +151,10 @@ const onInput = async (
 
 	const captured = capturedOf(ctx);
 
-	// usage-bar's file may have changed since the last event: its planned marks apply before this message's planned move is worked out.
-	applyUsageBarFile(captured, live.moveThresholds, Date.now(), applyPlannedMark);
+	// The usage reader's saved numbers may have moved since the last event: its planned
+	// marks apply before this message's planned move is worked out. The ask reads the saved
+	// answer only and never waits for a check.
+	await applyReaderReadingsFor(ctx, live, applyPlannedMark);
 	publishUsageStatus(captured.session ?? "");
 
 	const prepared = await preparePlannedMove(pi, ctx, live, pending);
@@ -153,6 +164,10 @@ const onInput = async (
 
 export default function chains(pi: ExtensionAPI): void {
 	const { live, errors } = loadLiveChains(pi);
+
+	// The router's usage-reader ask applies planned marks through early moves; wiring it in
+	// here keeps the registration part from importing early moves (which imports it).
+	live.applyPlannedMark = applyPlannedMark;
 	const holders = live.holders;
 	const lastRouted = live.lastRouted;
 
@@ -208,9 +223,10 @@ export default function chains(pi: ExtensionAPI): void {
 		forgetSessionSummaries(sessionKey);
 		clearUsageStatus(sessionKey);
 		forgetResume(resumes, sessionKey);
-		// Abort this session's usage fetches still in flight: a print-mode run ends here, and a fetch that
-		// outlived its session would hold the process open until its timeout (and then apply its
-		// reading through a stale ctx). Aborted, its reading is dropped and the run exits at once.
-		abortPendingOpenCodeGoUsageFetches(sessionKey);
+		// Stop the usage reader's open checks in this process: a print-mode run ends here, and a
+		// check that outlived its session would hold the process open until its own limit (and
+		// then apply its reading through a stale ctx). Stopped, its reading is dropped and the
+		// run exits at once.
+		abortOpenUsageChecks();
 	});
 }
