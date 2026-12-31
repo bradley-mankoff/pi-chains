@@ -288,8 +288,9 @@ const runEnv = (workspace: Workspace, port: number, now: number, overrides?: Rec
 	// A stand-in place only where the workspace planted one; elsewhere a place that does not stand, so a Mac with the real programs installed cannot leak them into a test that did not ask for them.
 	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
 	env.PI_CHAINS_MUSE_PROGRAM = workspace.museProgram ?? join(workspace.dir, "no-muse-program");
-	// The real OPENROUTER_API_KEY of the Mac running the tests is itself an OpenRouter login: it stands only where a test plants it through an override.
+	// The real OPENROUTER_API_KEY and OPENCODE_API_KEY of the Mac running the tests are themselves logins: either stands only where a test plants it through an override.
 	delete env.OPENROUTER_API_KEY;
+	delete env.OPENCODE_API_KEY;
 
 	for (const [name, value] of Object.entries(overrides ?? {})) {
 		if (value === undefined) {
@@ -549,6 +550,16 @@ const addAuthEntries = (workspace: Workspace, entries: JsonObject): void => {
 
 	assert.ok(isRecord(parsed));
 	writeFileSync(authPath, JSON.stringify({ ...parsed, ...entries }));
+};
+
+/** Remove one entry from a workspace's auth.json, as a person signing that login out there would. */
+const removeAuthEntry = (workspace: Workspace, name: string): void => {
+	const authPath = join(workspace.agentDir, "auth.json");
+	const parsed: unknown = JSON.parse(readFileSync(authPath, "utf8"));
+
+	assert.ok(isRecord(parsed));
+	delete parsed[name];
+	writeFileSync(authPath, JSON.stringify(parsed));
 };
 
 /** Add providers to a workspace's models.json, as a person configuring another provider there would. */
@@ -3712,6 +3723,66 @@ test("a key command that fails or runs past its limit is reported as that, not a
 
 	assert.equal(goEntryEnv.status, 0, goEntryEnv.stderr);
 	assert.equal(seen.at(-1)?.authorization, `Bearer ${SECRET_GO_KEY}`);
+});
+
+test("an OpenCode Go login whose key stands only in models.json is reported and checked", async () => {
+	const workspace = makeWorkspace();
+
+	removeAuthEntry(workspace, "opencode-go");
+	addModelProviders(workspace, {
+		"opencode-go": {
+			baseUrl: "https://opencode.ai/inference/go/",
+			api: "openai-completions",
+			apiKey: SECRET_GO_KEY,
+			models: [{ id: "glm-test" }],
+		},
+	});
+
+	const { port, seen } = await startStandIn(bothGood);
+	const run = await runUsage(workspace, port, T0, ["--json", "opencode-go"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [login] = documentOf(run.stdout).logins;
+
+	assert.equal(login.id, "opencode-go");
+	assert.equal(login.check.state, "good");
+	assert.deepEqual(
+		login.windows.map((window) => [window.id, window.percentUsed]),
+		[
+			["five_hour", 0],
+			["weekly", 4],
+			["monthly", 72],
+		],
+	);
+	assert.equal(seen.find((request) => request.path === "/opencode")?.authorization, `Bearer ${SECRET_GO_KEY}`);
+	assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+});
+
+test("an OpenCode Go login whose key stands only in OPENCODE_API_KEY is reported and checked", async () => {
+	const workspace = makeWorkspace();
+
+	removeAuthEntry(workspace, "opencode-go");
+
+	const { port, seen } = await startStandIn(bothGood);
+	const run = await runUsage(workspace, port, T0, ["--json", "opencode-go"], { OPENCODE_API_KEY: SECRET_GO_KEY });
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const [login] = documentOf(run.stdout).logins;
+
+	assert.equal(login.id, "opencode-go");
+	assert.equal(login.check.state, "good");
+	assert.deepEqual(
+		login.windows.map((window) => [window.id, window.percentUsed]),
+		[
+			["five_hour", 0],
+			["weekly", 4],
+			["monthly", 72],
+		],
+	);
+	assert.equal(seen.find((request) => request.path === "/opencode")?.authorization, `Bearer ${SECRET_GO_KEY}`);
+	assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
 });
 
 test("a Codex reset time past the calendar JavaScript can name is kept with its reset unknown, and the command still answers", async () => {

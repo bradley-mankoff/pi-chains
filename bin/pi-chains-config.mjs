@@ -60,7 +60,8 @@
  * ~/.pi/agent otherwise). A session started in a pi folder writes that
  * folder's registered-model list to registered-models.json there — every model
  * pi registers in the folder whose provider has configured auth there, by
- * provider, model id and API, no credential in it — so a model an extension
+ * provider, model id, API and base URL where the model names one, no credential
+ * in it — so a model an extension
  * registers at run time (as claude-bridge does: its claude models appear in
  * neither models.json nor models-store.json) is named there, and stays named
  * after the last role naming it moves off it.
@@ -225,8 +226,8 @@ const folderKnowledge = (dir) => {
 
 	// The folder's registered-model list: the models pi registered in the folder
 	// when a session last started there (or its chain models were registered
-	// again), by provider, model id and API. Where a readable list stands it is
-	// what this folder knows — a provider an extension registers appears in
+	// again), by provider, model id, API and base URL where the model names one.
+	// Where a readable list stands it is what this folder knows — a provider an extension registers appears in
 	// neither models file yet is listed here — and where none stands yet (no
 	// list, an unreadable one, or one holding no models array) the folder falls
 	// back to the models its files name, returned as no list at all. The chain

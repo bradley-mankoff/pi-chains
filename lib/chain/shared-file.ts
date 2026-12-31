@@ -48,7 +48,7 @@
  * time, due again fifteen minutes after that try. Restarting pi does not clear a mark, and
  * editing the Chains file does not clear one either.
  *
- * Beside the file, this part captures a session's mode, id, selected model and key lookups
+ * Beside the file, this part captures a session's mode, id and selected model
  * from a live ctx as plain values (CapturedContext and the helpers below it), for work that
  * runs after that ctx has gone stale — a late usage reading, a timer firing — so it still
  * names its session and never throws.
@@ -134,19 +134,6 @@ export const capturedOf = (ctx: ExtensionContext): CapturedContext => ({ mode: m
 
 /** The key a pane's per-session state is filed under: its session id, or none. */
 export const sessionKeyOf = (ctx: ExtensionContext): string => sessionIdOf(ctx) ?? "";
-
-/**
- * An account's key lookup, started now while its ctx is live and returned as a promise that
- * rejects rather than throws: a caller that may run after the session is disposed awaits this
- * promise and never touches the ctx again.
- */
-export const apiKeyLookupOf = (ctx: ExtensionContext, account: string): Promise<string | undefined> => {
-	try {
-		return ctx.modelRegistry.getApiKeyForProvider(account);
-	} catch (error) {
-		return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-	}
-};
 
 /**
  * How long a used-up account is skipped after it was last tried. Fifteen minutes: a plan upgrade or an

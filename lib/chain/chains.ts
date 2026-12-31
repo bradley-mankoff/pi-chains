@@ -27,9 +27,10 @@
  * When a session starts in a pi folder, and again when a re-read of the Chains files registers
  * or unregisters a chain role, this part writes that folder's registered-model list to
  * registered-models.json in the folder (pi's agent folder, as above): every model pi has
- * registered there whose provider has configured auth in that folder, by provider, model id
- * and the API it speaks, the chain roles themselves excluded, and no credential in it. A
- * model object can carry provider headers. Only those three fields are ever written.
+ * registered there whose provider has configured auth in that folder, by provider, model id,
+ * the API it speaks and its base URL where it names one, the chain roles themselves excluded,
+ * and no credential in it. A model object can carry provider headers. Only those four fields
+ * are ever written.
  * pi-chains-config offers the models every given folder's list names, which is how a model an
  * extension registers at run time (such as pi-claude-bridge's) becomes a choice there even
  * though no models file names it, and stays one after the last role naming it moves off it. A
@@ -525,7 +526,8 @@ type ListedModel = { provider: string; id: string; api?: string; baseUrl?: strin
 /**
  * Write this pi folder's registered-model list, registered-models.json in pi's agent folder:
  * every available model pi has registered there — getAvailable(), the models whose provider
- * has configured auth in this folder — by provider, model id and API, deduplicated and sorted,
+ * has configured auth in this folder — by provider, model id, API and base URL where the model
+ * names one, deduplicated and sorted,
  * the chain roles excluded because they are pi-chains' own virtual models, never a physical
  * model a Chain entry can name. Pi's whole built-in catalogue is registered whether or not
  * anyone is signed in for a provider, so listing getAll() would offer about seventeen hundred
