@@ -1738,6 +1738,198 @@ test("an unknown login name is refused by name", async () => {
 	assert.match(run.stderr, /no-such-login/);
 });
 
+test("leaving a provider out with --except lists only the other login and sends the one left out no request, asked for by name too (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const { port, seen } = await startStandIn(bothGood);
+
+	// The control: with nothing left out, both logins are asked for.
+	assert.equal((await runUsage(workspace, port, T0, ["--json"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+	assert.equal(requestsAt(seen, "/opencode"), 1);
+	seen.length = 0;
+
+	// Past a minute, both logins would be checked again; the one left out is neither listed nor asked for.
+	const excepted = await runUsage(workspace, port, T0 + 90_000, ["--json", "--except", "claude"]);
+
+	assert.equal(excepted.status, 0, excepted.stderr);
+	assert.deepEqual(
+		documentOf(excepted.stdout).logins.map((login) => login.id),
+		["opencode-go"],
+	);
+	assert.equal(requestsAt(seen, "/claude"), 0, "the provider left out received a request");
+	assert.equal(requestsAt(seen, "/opencode"), 1);
+
+	// Asked for by name and left out at once, it is simply absent, and nothing is asked for at all.
+	seen.length = 0;
+
+	const byName = await runUsage(workspace, port, T0 + 180_000, ["--json", "claude", "--except", "claude"]);
+
+	assert.equal(byName.status, 0, byName.stderr);
+	assert.deepEqual(documentOf(byName.stdout).logins, []);
+	assert.equal(requestsAt(seen, "/claude"), 0, "the provider left out received a request");
+	assert.equal(requestsAt(seen, "/opencode"), 0, "an unasked login was checked");
+});
+
+test("--no-wait with a provider left out leaves no later check of it behind (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+
+	const { port, seen } = await startStandIn(async (request, response) => {
+		await new Promise((resolve) => {
+			setTimeout(resolve, 800);
+		});
+		bothGood(request, response);
+	});
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json"])).status, 0);
+	seen.length = 0;
+
+	const started = Date.now();
+	const run = await runUsage(workspace, port, T0 + 90_000, ["--json", "--no-wait", "--except", "claude"]);
+
+	assert.equal(run.status, 0, run.stderr);
+	assert.ok(Date.now() - started < 800, "the no-wait run waited for the check");
+	assert.deepEqual(
+		documentOf(run.stdout).logins.map((login) => login.id),
+		["opencode-go"],
+	);
+	assert.ok(nearTime(documentOf(run.stdout).logins[0].windows[0].checkedAt, T0), "the no-wait run did not print the saved numbers");
+
+	// Wait for the detached check of the other provider to land; the one left out must never be asked for.
+	await waitFor(() => requestsAt(seen, "/opencode") === 1, "the detached check of the other provider");
+	await waitFor(async () => {
+		const after = await runUsage(workspace, port, T0 + 90_000, ["--json", "opencode-go"]);
+
+		return nearTime(documentOf(after.stdout).logins[0].windows[0].checkedAt, T0 + 90_000);
+	}, "the detached check to save its numbers");
+	assert.equal(requestsAt(seen, "/claude"), 0, "the detached check asked the provider left out");
+});
+
+test("the saved numbers of a provider left out are still there when it is asked for again (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const { port, seen } = await startStandIn(bothGood);
+
+	assert.equal((await runUsage(workspace, port, T0, ["--json", "claude"])).status, 0);
+	assert.equal(requestsAt(seen, "/claude"), 1);
+
+	const excepted = await runUsage(workspace, port, T0 + 90_000, ["--json", "--except", "claude"]);
+
+	assert.equal(excepted.status, 0, excepted.stderr);
+	assert.deepEqual(
+		documentOf(excepted.stdout).logins.map((login) => login.id),
+		["opencode-go"],
+	);
+
+	// Asked for again while its saved numbers are still fresh, Claude answers from them: the check that
+	// would have replaced them has not run, so the time and number are the seeded ones and no request is made.
+	const again = await runUsage(workspace, port, T0 + 30_000, ["--json", "claude"]);
+
+	assert.equal(again.status, 0, again.stderr);
+
+	const [claude] = documentOf(again.stdout).logins;
+
+	assert.equal(claude.id, "claude");
+	assert.equal(claude.windows.find((window) => window.id === "five_hour")?.percentUsed, 61);
+	assert.ok(nearTime(claude.windows[0].checkedAt, T0));
+	assert.equal(requestsAt(seen, "/claude"), 1, "Claude was checked again instead of answering from its saved numbers");
+});
+
+test("leaving out a provider with no login and an unknown provider each give a normal answer (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const { port } = await startStandIn(bothGood);
+
+	// No Gemini login stands in this workspace, and no provider answers to "no-such-provider":
+	// either left out changes nothing and refuses nothing.
+	for (const provider of ["gemini", "no-such-provider"]) {
+		const run = await runUsage(workspace, port, T0, ["--json", "--except", provider]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.deepEqual(
+			documentOf(run.stdout).logins.map((login) => login.id),
+			["claude", "opencode-go"],
+			`leaving out ${provider} changed the answer`,
+		);
+	}
+});
+
+test("--except with nothing after it is refused with the usage line (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const { port } = await startStandIn(bothGood);
+
+	for (const args of [["--json", "--except"], ["--json", "--except="]]) {
+		const run = await runUsage(workspace, port, T0, args);
+
+		assert.notEqual(run.status, 0, `${args.join(" ")} was accepted`);
+		assert.match(run.stderr, /--except needs a provider/);
+		assert.match(run.stderr, /Usage: pi-chains-usage/);
+	}
+});
+
+test("a caller of the reader module can leave a provider out with exceptProviders (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const { port, seen } = await startStandIn(bothGood);
+	const env = runEnv(workspace, port, T0);
+
+	const document = await getUsage({
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env,
+		now: T0,
+		exceptProviders: ["claude"],
+	});
+
+	assert.deepEqual(
+		document.logins.map((login) => login.id),
+		["opencode-go"],
+	);
+	assert.equal(requestsAt(seen, "/claude"), 0, "the provider left out received a request");
+	assert.equal(requestsAt(seen, "/opencode"), 1);
+
+	const byName = await getUsage({
+		logins: ["claude"],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env,
+		now: T0 + 90_000,
+		exceptProviders: ["claude"],
+	});
+
+	assert.deepEqual(byName.logins, []);
+	assert.equal(requestsAt(seen, "/claude"), 0, "the provider left out received a request");
+});
+
+test("leaving out a provider whose key stands as a command runs no key command for it (pi-chains-okq.24.16)", async () => {
+	const workspace = makeWorkspace();
+	const keyStarted = join(workspace.dir, "key-started.txt");
+
+	addAuthEntries(workspace, {
+		"opencode-go": {
+			type: "api_key",
+			key: `!printf 'started\\n' >> '${keyStarted}'; printf '%s' '${SECRET_GO_KEY}'`,
+		},
+	});
+
+	const { port, seen } = await startStandIn(bothGood);
+
+	// The control: asked for, the login is checked with the key the command prints.
+	const control = await runUsage(workspace, port, T0, ["--json", "opencode-go"]);
+
+	assert.equal(control.status, 0, control.stderr);
+	assert.equal(documentOf(control.stdout).logins[0].check.state, "good");
+	assert.ok(existsSync(keyStarted), "the control run did not run the key command");
+	rmSync(keyStarted, { force: true });
+	seen.length = 0;
+
+	const excepted = await runUsage(workspace, port, T0 + 90_000, ["--json", "--except", "opencode-go"]);
+
+	assert.equal(excepted.status, 0, excepted.stderr);
+	assert.deepEqual(
+		documentOf(excepted.stdout).logins.map((login) => login.id),
+		["claude"],
+	);
+	assert.ok(!existsSync(keyStarted), "the key command ran for a provider left out");
+	assert.equal(requestsAt(seen, "/opencode"), 0);
+});
+
 test("a window whose reset the provider did not give is kept with its reset unknown", async () => {
 	const workspace = makeWorkspace();
 	const openCodeNullReset = structuredClone(openCodeGoBody);
@@ -2579,7 +2771,7 @@ test("the README describes the command, its options and every field of the print
 		assert.ok(readme.includes(key), `the README does not describe the schema field ${key}`);
 	}
 
-	for (const option of ["--json", "--no-wait", "--refresh", "--agent-dir"]) {
+	for (const option of ["--json", "--no-wait", "--refresh", "--except", "--agent-dir"]) {
 		assert.ok(readme.includes(option), `the README does not describe the option ${option}`);
 	}
 });
@@ -2713,6 +2905,65 @@ test("Gemini and Muse Code are read through their makers' programs, with their w
 	assert.ok(plain.stdout.includes("five-hour: 10% used · resets 21 Dec 17:37"), plain.stdout);
 	assert.ok(plain.stdout.includes("weekly: 13% used · resets 28 Dec 00:00"), plain.stdout);
 	assert.ok(holdsNoSecret(plain.stdout), "the plain output holds a planted credential");
+});
+
+test("leaving out Gemini, Muse Code and Claude starts neither agy, muse nor security (pi-chains-okq.24.16)", async () => {
+	// Stand-in programs that record every start beside themselves, then answer as the real ones do.
+	const recordingAgy = [`printf 'started\\n' >> "$(dirname "$0")/agy-started.txt"`, agyGoodScript].join("\n");
+	const recordingMuse = [`printf 'started\\n' >> "$(dirname "$0")/muse-started.txt"`, museGoodScript].join("\n");
+	const workspace = makeWorkspace({ geminiAndMuse: true, agyScript: recordingAgy, museScript: recordingMuse });
+
+	const keychainBody = JSON.stringify({
+		claudeAiOauth: { accessToken: SECRET_KEYCHAIN_TOKEN, expiresAt: T0 + 7 * 24 * 3_600_000, subscriptionType: "max" },
+	});
+
+	rewriteProgram(
+		workspace.securityProgram,
+		[`printf 'started\\n' >> "$(dirname "$0")/security-started.txt"`, `printf '%s' '${keychainBody}'`].join("\n"),
+	);
+
+	const { port, seen } = await startStandIn(bothGood);
+	const startedFiles = ["agy-started.txt", "muse-started.txt", "security-started.txt"].map((name) => join(workspace.dir, name));
+
+	// The control: asked for, each of the three programs is started.
+	const control = await runUsage(workspace, port, T0, ["--json"]);
+
+	assert.equal(control.status, 0, control.stderr);
+	assert.deepEqual(
+		documentOf(control.stdout).logins.map((login) => login.id),
+		["claude", "opencode-go", "gemini", "muse"],
+	);
+
+	for (const file of startedFiles) {
+		assert.ok(existsSync(file), `the control run did not start the program recording ${file}`);
+		rmSync(file, { force: true });
+	}
+
+	seen.length = 0;
+
+	// Past a minute, all four would be checked again; the three left out start nothing and are not listed.
+	const excepted = await runUsage(workspace, port, T0 + 90_000, [
+		"--json",
+		"--except",
+		"gemini",
+		"--except",
+		"muse",
+		"--except",
+		"claude",
+	]);
+
+	assert.equal(excepted.status, 0, excepted.stderr);
+	assert.deepEqual(
+		documentOf(excepted.stdout).logins.map((login) => login.id),
+		["opencode-go"],
+	);
+
+	for (const file of startedFiles) {
+		assert.ok(!existsSync(file), `a program was started for a provider left out: ${file}`);
+	}
+
+	assert.equal(requestsAt(seen, "/claude"), 0);
+	assert.equal(requestsAt(seen, "/opencode"), 1);
 });
 
 test("a hanging vendor program is stopped with its child at the time limit and the last good numbers stay", async () => {

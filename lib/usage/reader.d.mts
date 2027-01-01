@@ -105,13 +105,15 @@ export type DocumentLogin = {
 /** The pi-chains-usage/1 document getUsage prints. */
 export type UsageDocument = { schema: string; checkedAt: string; logins: Array<DocumentLogin> };
 
-/** What a caller of getUsage may choose: which logins, whether to wait, whether to check now regardless of age, and where pi's folders and the saved state live. */
+/** What a caller of getUsage may choose: which logins, which providers to leave out, whether to wait, whether to check now regardless of age, and where pi's folders and the saved state live. */
 export type GetUsageOptions = {
 	logins?: Array<string>;
 	/** APIs whose logins to answer for, beside any names: every login whose provider part declares that API. */
 	apis?: Array<string>;
 	/** Exact pi login names to answer for, beside any names: no provider match, for a caller checking one login whose pi login name is also its provider's name. */
 	piLogins?: Array<string>;
+	/** Providers to leave out entirely, by the provider id an answer carries: their logins are neither checked nor listed, however asked for. A provider with no login, or an unknown one, is no error. */
+	exceptProviders?: Array<string>;
 	wait?: boolean;
 	refresh?: boolean;
 	startChecks?: boolean;
