@@ -30,7 +30,16 @@ export type CheckOutcome =
 			/** When the reply these readings came from arrived, in epoch milliseconds by the run's clock, where the part stamps it there instead of at the check's finish. */
 			receivedAt?: number;
 	  }
-	| { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
+	| {
+			state: "signed-out" | "failed";
+			reason: string;
+			retryAfterMs?: number;
+			receivedAt?: number;
+			/** A Codex seat's banked resets a failed check still carried — where its reply named no identifiable window but the resets listing beside it landed — replacing the saved ones while the last saved windows stand; omitted where no listing landed. */
+			resetCredits?: Array<ResetCreditReading>;
+			/** A Codex seat's note a failed check still carried, on the same terms as `resetCredits`; Codex's words when a limit is reached, or null where the reply gave none. */
+			note?: string | null;
+	  };
 
 /** The shared HTTP half's outcome: a parsed body with when its reply arrived, or a signed-out or failed check in the reader's words. */
 export type FetchOutcome =

@@ -74,6 +74,7 @@ const claudeBody = readFixture("claude-usage.json");
 const openCodeGoBody = readFixture("opencode-go-usage.json");
 const claudeNullResetBody = readFixture("claude-usage-null-reset.json");
 const codexBody = readFixture("codex-usage.json");
+const codexUpsellBody = readFixture("codex-usage-upsell.json");
 const codexResetCreditsBody = readFixture("codex-reset-credits.json");
 const openRouterBody = readFixture("openrouter-credits.json");
 const tokenHarborBody = readFixture("tokenharbor-allowance.json");
@@ -3696,6 +3697,74 @@ test("a Codex seat's note is the upsell text, else Limit reached., else null", a
 	assert.equal(neitherRun.status, 0, neitherRun.stderr);
 	assert.equal(documentOf(neitherRun.stdout).logins[0].note, null);
 	assertOnlyListingGets(seen);
+});
+
+test("usage-bar's upsell reply, whose windows carry no length, still carries its note and landed resets and keeps the last saved windows", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	// usage-bar's upsell reply (tests/fixtures/codex-usage-upsell.json, its
+	// testCodexSurfacesWorkspaceUpsell shape): allowed is false, the limit is reached, and
+	// neither window carries a limit_window_seconds, so no window can be named by its
+	// length. The note is still Codex's own words from that reply.
+	let usageBody: JsonObject = codexBody;
+	let resetsBody: JsonObject = codexResetCreditsBody;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			sendJson(response, 200, usageBody);
+		} else if (request.url === "/codex-resets") {
+			sendJson(response, 200, resetsBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogin = documentOf(seeded.stdout).logins[0];
+
+	assert.deepEqual(
+		seededLogin.windows.map((window) => [window.id, window.percentUsed]),
+		[
+			["five_hour", 42],
+			["weekly", 7],
+		],
+	);
+	assert.equal(seededLogin.resetCredits.length, 3);
+	assert.equal(seededLogin.note, null);
+
+	usageBody = codexUpsellBody;
+	resetsBody = {
+		credits: [{ id: "reset-id-upsell", status: "available", title: "Upsell reset", expires_at: "2026-12-01T00:00:00Z" }],
+		available_count: 1,
+	};
+
+	const upsellRun = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(upsellRun.status, 0, upsellRun.stderr);
+
+	const upsellLogin = documentOf(upsellRun.stdout).logins[0];
+
+	assert.equal(upsellLogin.check.state, "failed");
+	assert.equal(upsellLogin.check.reason, "the Codex reply had no usage windows");
+	assert.deepEqual(upsellLogin.windows, seededLogin.windows, "the last saved windows did not stand beside the failed check");
+	assert.equal(upsellLogin.note, "Your workspace is out of credits. Add credits to continue using Codex.");
+	assert.deepEqual(upsellLogin.resetCredits, [{ title: "Upsell reset", expiresAt: "2026-12-01T00:00:00.000Z" }], "the resets listing that landed beside the upsell reply was not carried");
+	assert.equal(requestsAt(seen, "/codex-resets"), 2, "the resets listing was not asked beside the upsell reply");
+	assertOnlyListingGets(seen);
+
+	const upsellPlain = await runUsage(workspace, port, T0 + 90_000, ["codex"]);
+
+	assert.equal(upsellPlain.status, 0, upsellPlain.stderr);
+	assert.ok(upsellPlain.stdout.includes("  note: Your workspace is out of credits. Add credits to continue using Codex."), upsellPlain.stdout);
+	assert.ok(upsellPlain.stdout.includes("  reset: Upsell reset"), upsellPlain.stdout);
 });
 
 test("a Codex resets request that fails leaves the check good, the last resets in place and the next check on time", async () => {

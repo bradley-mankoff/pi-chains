@@ -1,0 +1,11 @@
+{
+	"rate_limit": {
+		"allowed": false,
+		"limit_reached": true,
+		"primary_window": { "used_percent": 100, "reset_at": 1792798657 },
+		"secondary_window": { "used_percent": 16, "reset_at": 1793385457 }
+	},
+	"rate_limit_upsell": {
+		"description": "Your workspace is out of credits. Add credits to continue using Codex."
+	}
+}
