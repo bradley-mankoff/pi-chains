@@ -11,7 +11,11 @@
  * the seat was last tried, { "unavailable": { "test/alpha": { "triedAt": "..." } } }, and whose
  * "seatTurns" counts the sessions that have started on a seat. A mark with no triedAt was
  * written before triedAt existed, and counts as tried long ago. A write replaces the file in one
- * move, so another session never reads half of it, and keeps any other fields in it.
+ * move, so another session never reads half of it, and keeps any other fields in it. Every change
+ * goes through the one locked update below (take the lock beside the file, read it, apply the
+ * change, write only when the content differs, release the lock), so open sessions cannot lose
+ * each other's marks by writing at the same moment, and a change that changes nothing does not
+ * rewrite the file.
  *
  * A mark is per account, not per model (GLOSSARY.md, `Account`): models on one account share
  * its limit. The exceptions are OpenCode Go and Token Harbor logins, which each have two limits:
@@ -53,9 +57,10 @@
  * runs after that ctx has gone stale — a late usage reading, a timer firing — so it still
  * names its session and never throws.
  */
+import { mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { errorMessage, isObject, readJsonObject, writeFileInOneMove } from "../files.mjs";
+import { dirname, join } from "node:path";
+import { acquireFileLock, errorMessage, isObject, readJsonObject, writeFileInOneMove } from "../files.mjs";
 import type { JsonObject } from "../files.mjs";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { reportOnce } from "./reporting.js";
@@ -274,9 +279,52 @@ export const isDue = (marks: Marks, account: string, now: number): boolean => {
 export const isAvailable = (marks: Marks, account: string, now: number): boolean =>
 	!isUsedUp(marks, account, now) || isDue(marks, account, now);
 
-/** Replace the shared file in one move, so another agent never reads half of it. */
-const writeSharedFile = (file: SharedFile): void => {
-	writeFileInOneMove(accountsPath(), `${JSON.stringify(file, null, 2)}\n`);
+/** How long a writer waits for the shared file's lock before writing its change without it, so a held lock never holds a request back for long. */
+const SHARED_FILE_LOCK_WAIT_MS = 2000;
+
+/** How old the shared file's lock must be before a writer takes it as left by a dead process. */
+const SHARED_FILE_LOCK_STALE_MS = 10_000;
+
+/**
+ * Change the shared file in turn: take the lock in the folder beside it (waiting at most
+ * SHARED_FILE_LOCK_WAIT_MS, and taking over a lock older than SHARED_FILE_LOCK_STALE_MS),
+ * read the file, apply the change to that reading, write the result in one move only when
+ * its content differs from the reading, and release the lock. When the lock is not had in
+ * time, or cannot be made, the change is still applied to a fresh reading and written
+ * without it, and the other holder's lock is left alone. The folder holding the file is
+ * made first, so the lock can be taken on a Mac whose pi-chains folder does not exist yet.
+ * The result apply returns is this function's result; a write that fails throws after the
+ * lock is released, so each caller reports it as it did when it wrote the file itself.
+ */
+const updateSharedFile = <Result>(apply: (file: SharedFile) => { file: SharedFile; result: Result }, mode?: ExtensionContext["mode"]): Result => {
+	const path = accountsPath();
+	const lockPath = `${path}.lock`;
+
+	// A folder or lock that cannot be made leaves the change to the unlocked path below, where a
+	// write that truly cannot be made fails as it did before, and a change needing no write keeps
+	// its old quiet answer instead of failing on the lock alone.
+	let locked: boolean;
+
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		locked = acquireFileLock(lockPath, SHARED_FILE_LOCK_WAIT_MS, SHARED_FILE_LOCK_STALE_MS);
+	} catch {
+		locked = false;
+	}
+
+	try {
+		const file = readAccountsFile(mode);
+		const before = JSON.stringify(file);
+		const { file: next, result } = apply(file);
+
+		if (JSON.stringify(next) !== before) {
+			writeFileInOneMove(path, `${JSON.stringify(next, null, 2)}\n`);
+		}
+
+		return result;
+	} finally {
+		if (locked) {rmSync(lockPath, { recursive: true, force: true });}
+	}
 };
 
 /**
@@ -291,27 +339,29 @@ const writeSharedFile = (file: SharedFile): void => {
  * pi-chains ignores those fields.
  */
 export const markUsedUp = (account: string, refusal: { resetsAt: number; resetSource?: ResetSource; reason?: UsageLimitReason }, mode?: ExtensionContext["mode"]): void => {
-	const file = readAccountsFile(mode);
-	const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
-	const now = Date.now();
+	updateSharedFile((file) => {
+		const accounts = isObject(file.accounts) ? { ...file.accounts } : {};
+		const now = Date.now();
 
-	for (const [key, value] of Object.entries(accounts)) {
-		const mark = readMark(value);
+		for (const [key, value] of Object.entries(accounts)) {
+			const mark = readMark(value);
 
-		if (mark === undefined) {delete accounts[key];}
-	}
+			if (mark === undefined) {delete accounts[key];}
+		}
 
-	const stored: StoredMark = {
-		resetsAt: new Date(refusal.resetsAt).toISOString(),
-		triedAt: new Date(now).toISOString(),
-	};
+		const stored: StoredMark = {
+			resetsAt: new Date(refusal.resetsAt).toISOString(),
+			triedAt: new Date(now).toISOString(),
+		};
 
-	if (refusal.resetSource !== undefined) {stored.resetSource = refusal.resetSource;}
+		if (refusal.resetSource !== undefined) {stored.resetSource = refusal.resetSource;}
 
-	if (refusal.reason !== undefined) {stored.reason = refusal.reason;}
+		if (refusal.reason !== undefined) {stored.reason = refusal.reason;}
 
-	accounts[account] = stored;
-	writeSharedFile({ ...file, accounts });
+		accounts[account] = stored;
+
+		return { file: { ...file, accounts }, result: undefined };
+	}, mode);
 };
 
 /**
@@ -323,69 +373,66 @@ export const markUsedUp = (account: string, refusal: { resetsAt: number; resetSo
  * after the claim, not after its settlement.
  */
 export const markUnavailable = (key: string, mode?: ExtensionContext["mode"]): void => {
-	const file = readAccountsFile(mode);
-	const unavailable = isObject(file.unavailable) ? { ...file.unavailable } : {};
-	const existing = readUnavailableMark(unavailable[key]);
+	updateSharedFile((file) => {
+		const unavailable = isObject(file.unavailable) ? { ...file.unavailable } : {};
+		const existing = readUnavailableMark(unavailable[key]);
 
-	unavailable[key] = { triedAt: new Date(existing?.triedAt ?? Date.now()).toISOString() };
-	writeSharedFile({ ...file, unavailable });
+		unavailable[key] = { triedAt: new Date(existing?.triedAt ?? Date.now()).toISOString() };
+
+		return { file: { ...file, unavailable }, result: undefined };
+	}, mode);
 };
 
 /** Remove one account's mark, keeping the other accounts and fields: a request that answered proves usage. */
-export const clearMark = (account: string, mode?: ExtensionContext["mode"]): boolean => {
-	const file = readAccountsFile(mode);
+export const clearMark = (account: string, mode?: ExtensionContext["mode"]): boolean =>
+	updateSharedFile((file) => {
+		if (!isObject(file.accounts) || file.accounts[account] === undefined) {return { file, result: false };}
 
-	if (!isObject(file.accounts) || file.accounts[account] === undefined) {return false;}
+		const accounts = { ...file.accounts };
+		delete accounts[account];
 
-	const accounts = { ...file.accounts };
-	delete accounts[account];
-	writeSharedFile({ ...file, accounts });
-
-	return true;
-};
+		return { file: { ...file, accounts }, result: true };
+	}, mode);
 
 /** Remove one seat's unavailable mark, keeping the other marks and fields: a request that answered proves the model is usable again. Returns whether a mark was removed, so the caller logs the clearing once. */
-export const clearUnavailableMark = (key: string, mode?: ExtensionContext["mode"]): boolean => {
-	const file = readAccountsFile(mode);
+export const clearUnavailableMark = (key: string, mode?: ExtensionContext["mode"]): boolean =>
+	updateSharedFile((file) => {
+		if (!isObject(file.unavailable) || file.unavailable[key] === undefined) {return { file, result: false };}
 
-	if (!isObject(file.unavailable) || file.unavailable[key] === undefined) {return false;}
+		const unavailable = { ...file.unavailable };
+		delete unavailable[key];
 
-	const unavailable = { ...file.unavailable };
-	delete unavailable[key];
-	writeSharedFile({ ...file, unavailable });
-
-	return true;
-};
+		return { file: { ...file, unavailable }, result: true };
+	}, mode);
 
 /**
  * Write one account's planned mark, keeping the other accounts, fields and planned marks and dropping
  * planned marks whose reset time has passed. Returns whether the account had no live planned mark
  * already, so the caller logs a mark being set once, not on every reading past the threshold.
  */
-export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"], windowId?: string): boolean => {
-	const file = readAccountsFile(mode);
-	const planned = isObject(file.planned) ? { ...file.planned } : {};
-	const now = Date.now();
+export const setPlannedMark = (account: string, resetsAt: number, utilization: number, mode?: ExtensionContext["mode"], windowId?: string): boolean =>
+	updateSharedFile((file) => {
+		const planned = isObject(file.planned) ? { ...file.planned } : {};
+		const now = Date.now();
 
-	const existing = readPlannedMark(planned[account]);
-	const wasPlanned = existing !== undefined && existing.resetsAt > now;
+		const existing = readPlannedMark(planned[account]);
+		const wasPlanned = existing !== undefined && existing.resetsAt > now;
 
-	for (const [key, value] of Object.entries(planned)) {
-		const mark = readPlannedMark(value);
+		for (const [key, value] of Object.entries(planned)) {
+			const mark = readPlannedMark(value);
 
-		if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
-	}
+			if (mark === undefined || mark.resetsAt <= now) {delete planned[key];}
+		}
 
-	// Only a weekly mark names its window: the five-hour window is the default every reader of
-	// the file already assumes, so a five-hour mark keeps the shape it always had.
-	planned[account] =
-		windowId === "weekly"
-			? { resetsAt: new Date(resetsAt).toISOString(), utilization, windowId }
-			: { resetsAt: new Date(resetsAt).toISOString(), utilization };
-	writeSharedFile({ ...file, planned });
+		// Only a weekly mark names its window: the five-hour window is the default every reader of
+		// the file already assumes, so a five-hour mark keeps the shape it always had.
+		planned[account] =
+			windowId === "weekly"
+				? { resetsAt: new Date(resetsAt).toISOString(), utilization, windowId }
+				: { resetsAt: new Date(resetsAt).toISOString(), utilization };
 
-	return !wasPlanned;
-};
+		return { file: { ...file, planned }, result: !wasPlanned };
+	}, mode);
 
 /**
  * Remove one account's planned mark, keeping everything else. Returns whether a live planned mark was
@@ -393,18 +440,16 @@ export const setPlannedMark = (account: string, resetsAt: number, utilization: n
  * cleared in effect — the router logs and drops it when it first finds it expired, before any
  * reading from that account can arrive — so this removes its entry without a line of its own.
  */
-export const clearPlannedMark = (account: string, mode?: ExtensionContext["mode"]): boolean => {
-	const file = readAccountsFile(mode);
+export const clearPlannedMark = (account: string, mode?: ExtensionContext["mode"]): boolean =>
+	updateSharedFile((file) => {
+		if (!isObject(file.planned) || file.planned[account] === undefined) {return { file, result: false };}
 
-	if (!isObject(file.planned) || file.planned[account] === undefined) {return false;}
+		const wasPlanned = isPlanned(plannedMarksOf(file), account, Date.now());
+		const planned = { ...file.planned };
+		delete planned[account];
 
-	const wasPlanned = isPlanned(plannedMarksOf(file), account, Date.now());
-	const planned = { ...file.planned };
-	delete planned[account];
-	writeSharedFile({ ...file, planned });
-
-	return wasPlanned;
-};
+		return { file: { ...file, planned }, result: wasPlanned };
+	}, mode);
 
 /**
  * Remove the planned marks whose reset time has passed, among the accounts named, keeping everything
@@ -415,30 +460,27 @@ export const clearPlannedMark = (account: string, mode?: ExtensionContext["mode"
 export const clearExpiredPlannedMarks = (
 	accounts: ReadonlySet<string>,
 	mode?: ExtensionContext["mode"],
-): Array<{ account: string; mark: PlannedMark }> => {
-	const file = readAccountsFile(mode);
+): Array<{ account: string; mark: PlannedMark }> =>
+	updateSharedFile((file) => {
+		if (!isObject(file.planned)) {return { file, result: [] };}
 
-	if (!isObject(file.planned)) {return [];}
+		const now = Date.now();
+		const planned = { ...file.planned };
+		const expired: Array<{ account: string; mark: PlannedMark }> = [];
 
-	const now = Date.now();
-	const planned = { ...file.planned };
-	const expired: Array<{ account: string; mark: PlannedMark }> = [];
+		for (const account of accounts) {
+			const mark = readPlannedMark(planned[account]);
 
-	for (const account of accounts) {
-		const mark = readPlannedMark(planned[account]);
-
-		if (mark !== undefined && mark.resetsAt <= now) {
-			expired.push({ account, mark });
-			delete planned[account];
+			if (mark !== undefined && mark.resetsAt <= now) {
+				expired.push({ account, mark });
+				delete planned[account];
+			}
 		}
-	}
 
-	if (expired.length === 0) {return [];}
+		if (expired.length === 0) {return { file, result: expired };}
 
-	writeSharedFile({ ...file, planned });
-
-	return expired;
-};
+		return { file: { ...file, planned }, result: expired };
+	}, mode);
 
 /**
  * Claim a retry of a due account: its mark's triedAt becomes now, so the sessions that read the file
@@ -447,15 +489,17 @@ export const clearExpiredPlannedMarks = (
  */
 export const claimRetry = (account: string, now: number, mode?: ExtensionContext["mode"]): Claim | undefined => {
 	try {
-		const file = readAccountsFile(mode);
-		const accounts = isObject(file.accounts) ? file.accounts : {};
-		const mark = accounts[account];
+		return updateSharedFile((file) => {
+			const accounts = isObject(file.accounts) ? file.accounts : {};
+			const mark = accounts[account];
 
-		if (!isObject(mark)) {return undefined;}
+			if (!isObject(mark)) {return { file, result: undefined };}
 
-		writeSharedFile({ ...file, accounts: { ...accounts, [account]: { ...mark, triedAt: new Date(now).toISOString() } } });
-
-		return { account, triedAt: now };
+			return {
+				file: { ...file, accounts: { ...accounts, [account]: { ...mark, triedAt: new Date(now).toISOString() } } },
+				result: { account, triedAt: now },
+			};
+		}, mode);
 	} catch (error) {
 		reportOnce(`chains: cannot claim a retry of ${account} in ${accountsPath()}: ${errorMessage(error)}`, mode);
 
@@ -470,15 +514,17 @@ export const claimRetry = (account: string, now: number, mode?: ExtensionContext
  * and the request still goes, as for a claimed retry. */
 export const claimUnavailableRetry = (key: string, now: number, mode?: ExtensionContext["mode"]): boolean => {
 	try {
-		const file = readAccountsFile(mode);
-		const unavailable = isObject(file.unavailable) ? file.unavailable : {};
-		const mark = unavailable[key];
+		return updateSharedFile((file) => {
+			const unavailable = isObject(file.unavailable) ? file.unavailable : {};
+			const mark = unavailable[key];
 
-		if (!isObject(mark)) {return false;}
+			if (!isObject(mark)) {return { file, result: false };}
 
-		writeSharedFile({ ...file, unavailable: { ...unavailable, [key]: { ...mark, triedAt: new Date(now).toISOString() } } });
-
-		return true;
+			return {
+				file: { ...file, unavailable: { ...unavailable, [key]: { ...mark, triedAt: new Date(now).toISOString() } } },
+				result: true,
+			};
+		}, mode);
 	} catch (error) {
 		reportOnce(`chains: cannot claim a probe of ${key} in ${accountsPath()}: ${errorMessage(error)}`, mode);
 
@@ -493,16 +539,22 @@ export const readTurn = (value: unknown): number | undefined =>
 /**
  * The Mac's count of sessions that started on a seat, and this session's turn at them. The
  * count lives in the shared file so sessions in different processes take turns; a session's
- * turn is the count's value before its own, and two seats give alternate turns. Two sessions
- * that start at the same instant can take the same turn, which costs a turn's evenness and
- * never a session's work.
+ * turn is the count's value before its own, and two seats give alternate turns. The locked
+ * update hands each session the next turn in turn; a write that fails, or one made without
+ * the lock after waiting in vain for it, can still leave two sessions on the same turn,
+ * which costs a turn's evenness and never a session's work.
  */
 export const takeTurn = (mode?: ExtensionContext["mode"]): number => {
-	const file = readAccountsFile(mode);
-	const turns = readTurn(file.seatTurns) ?? 0;
+	// Captured as the change runs, so a failed write still returns the turn read under the lock;
+	// a completed update's result is that same turn.
+	let turns = 0;
 
 	try {
-		writeSharedFile({ ...file, seatTurns: turns + 1 });
+		turns = updateSharedFile((file) => {
+			turns = readTurn(file.seatTurns) ?? 0;
+
+			return { file: { ...file, seatTurns: turns + 1 }, result: turns };
+		}, mode);
 	} catch (error) {
 		reportOnce(`chains: cannot write the seat turns to ${accountsPath()}: ${errorMessage(error)}`, mode);
 	}
