@@ -605,6 +605,34 @@ test("get shows each account's own move-at percent, or its provider's default wh
 	assert.equal(fieldOf(document, "moveAt.claude-bridge").value, 95);
 });
 
+test("get gives a login at OpenCode Go's older address, speaking Codex's API, OpenCode Go's default of 95 percent rather than Codex's 90 (pi-chains-okq.30.1)", () => {
+	const workspace = makeWorkspace();
+
+	for (const agentDir of workspace.agentDirs) {
+		const modelsPath = join(agentDir, "models.json");
+		const models = asRecord<JsonObject>(readFileSync(modelsPath, "utf8"));
+		const providers = asRecord<JsonObject>(JSON.stringify(models.providers));
+
+		providers["zen-go-old"] = {
+			api: "openai-codex-responses",
+			baseUrl: "https://opencode.ai/zen/go/v1",
+			models: [{ id: "sol" }],
+		};
+		models.providers = providers;
+		writeFileSync(modelsPath, JSON.stringify(models));
+
+		const authPath = join(agentDir, "auth.json");
+		const auth = asRecord<JsonObject>(readFileSync(authPath, "utf8"));
+
+		auth["zen-go-old"] = { type: "api_key", key: SECRET_B };
+		writeFileSync(authPath, JSON.stringify(auth));
+	}
+
+	const document = getDocument(workspace);
+
+	assert.equal(fieldOf(document, "moveAt.zen-go-old").value, 95);
+});
+
 test("get shows 98 percent of the week for a weekly-only login, and set saves a change to it (pi-chains-okq.24.8)", () => {
 	const workspace = makeWorkspace();
 
