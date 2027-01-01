@@ -648,6 +648,10 @@ export default function testProvider(pi: ExtensionAPI): void {
 		// but points at a dead address: the base URL decides which one has two limits.
 		"zen-b": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
 		"opencode-go-decoy": [model("subq-savant-1.4-free")],
+		// OpenCode Go logins on its older address: one with /v1 after it and one with nothing
+		// after it, each with a paid model and a free model whose name ends in -free.
+		"zen-go-old": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
+		"zen-go-bare": [model("muse-ember-1.1"), model("subq-savant-1.4-free")],
 		// Antigravity's login: the usage reader reads its usage by running agy, never through
 		// an answer's headers. Both Helium models share the login's one weekly limit, as agy
 		// has one meter for all its models.
@@ -691,6 +695,8 @@ export default function testProvider(pi: ExtensionAPI): void {
 		"opencode-go": "https://opencode.ai/inference/go/openai/v1",
 		"opencode-go-b": "https://opencode.ai/inference/go/anthropic",
 		"zen-b": "https://opencode.ai/inference/go/openai/v1",
+		"zen-go-old": "https://opencode.ai/zen/go/v1",
+		"zen-go-bare": "https://opencode.ai/zen/go",
 		tokenharbor: "https://tokenharbor.ai/v1",
 		"harbor-b": "https://tokenharbor.ai/v1",
 		"meta-muse": "muse-code-sdk://local",

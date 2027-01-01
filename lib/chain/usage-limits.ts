@@ -33,8 +33,8 @@
  * then skips that model on that login instead. Token Harbor's two 402 refusals are told apart
  * by their code, never by their shared status.
  */
-import { OPENCODE_GO_BASE_URL_PREFIX } from "../chains-rules.mjs";
 import { isObject } from "../files.mjs";
+import { isOpenCodeGoBaseUrl } from "../usage/providers/opencode-go.mjs";
 
 /** The wall clock a time zone shows at an instant, in pieces. */
 type ZoneParts = { year: number; month: number; day: number; hour: number; minute: number; second: number };
@@ -112,13 +112,15 @@ export type ModelLookup = { find(provider: string, id: string): { baseUrl?: stri
  * its key is its name; OpenCode Go and Token Harbor each have two, the paid (or Pass) limit and the
  * free-model limit, so their free models are marked under "<account>:free" and leave the paid key
  * alone, and the paid models leave the free key alone. A login's kind is its models' base URL,
- * never its name: OpenCode Go's free models' ids end in "-free", Token Harbor's in ":free".
+ * never its name: OpenCode Go is recognised by `isOpenCodeGoBaseUrl`, the usage reader's one
+ * rule for its addresses (the newer and the older one alike), and its free models' ids end in
+ * "-free"; Token Harbor's in ":free".
  */
 export const limitKeyOf = (registry: ModelLookup, account: string, model: string): string => {
 	const baseUrl = registry.find(account, model)?.baseUrl ?? "";
 
 	const freeModel =
-		(baseUrl.startsWith(OPENCODE_GO_BASE_URL_PREFIX) && model.endsWith("-free")) ||
+		(isOpenCodeGoBaseUrl(baseUrl) && model.endsWith("-free")) ||
 		(baseUrl.startsWith(TOKEN_HARBOR_BASE_URL_PREFIX) && model.endsWith(FREE_LIMIT_SUFFIX));
 
 	return freeModel ? `${account}${FREE_LIMIT_SUFFIX}` : account;

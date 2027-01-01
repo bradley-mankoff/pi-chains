@@ -31,9 +31,6 @@ export declare const OPENAI_RESPONSES_API: string;
 /** The APIs that take a service tier. */
 export declare const TIER_APIS: ReadonlySet<string>;
 
-/** The base URL prefix that names an OpenCode Go account. */
-export declare const OPENCODE_GO_BASE_URL_PREFIX: string;
-
 /** The default move-at percent for a Claude account. */
 export declare const CLAUDE_MOVE_THRESHOLD: number;
 

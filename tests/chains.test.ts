@@ -4555,6 +4555,63 @@ test("a login named opencode-go-* that is not on OpenCode Go's base URL keeps on
 	assert.deepEqual(Object.keys(run.accounts), ["opencode-go-decoy"]);
 });
 
+test("a FreeUsageLimitError on a login at OpenCode Go's older address holds back only its free models, and its paid model answers next (pi-chains-okq.30.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "zen-go-old/subq-savant-1.4-free", thinking: "high" },
+				{ model: "zen-go-old/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "zen-go-old/subq-savant-1.4-free": "FreeUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["zen-go-old", "subq-savant-1.4-free", "high"],
+		["zen-go-old", "muse-ember-1.1", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["zen-go-old:free"]);
+});
+
+test("a GoUsageLimitError on a login at OpenCode Go's older address holds back only its paid models, and its free model answers next (pi-chains-okq.30.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "zen-go-old/muse-ember-1.1", thinking: "high" },
+				{ model: "zen-go-old/subq-savant-1.4-free", thinking: "high" },
+			],
+		}),
+		failures: { "zen-go-old/muse-ember-1.1": "GoUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["zen-go-old", "muse-ember-1.1", "high"],
+		["zen-go-old", "subq-savant-1.4-free", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["zen-go-old"]);
+});
+
+test("a FreeUsageLimitError on a login at OpenCode Go's older address with nothing after it holds back only its free models, and its paid model answers next (pi-chains-okq.30.1)", () => {
+	const run = runPi(["-p", "--model", "chain/work", "say hello"], {
+		chainsFile: JSON.stringify({
+			work: [
+				{ model: "zen-go-bare/subq-savant-1.4-free", thinking: "high" },
+				{ model: "zen-go-bare/muse-ember-1.1", thinking: "high" },
+			],
+		}),
+		failures: { "zen-go-bare/subq-savant-1.4-free": "FreeUsageLimitError" },
+	});
+
+	assert.equal(run.status, 0);
+	assertReached(run, [
+		["zen-go-bare", "subq-savant-1.4-free", "high"],
+		["zen-go-bare", "muse-ember-1.1", "high"],
+	]);
+	assert.deepEqual(Object.keys(run.accounts), ["zen-go-bare:free"]);
+});
+
 /** The refusal Token Harbor sent on 2026-12-20 when the Pass's weekly allowance was spent: it names no "usage limit" wording pi-chains could rely on, and its code, not its 402 status, is what tells it apart from an uncovered model. */
 const TOKEN_HARBOR_PASS_REFUSAL =
 	`402: {"message":"Your Pass allowance for this period is used up, and your account is set not to spend wallet balance beyond it. Turn on "Keep working after my pass allowance runs out" to continue at.","type":"invalid_request_error","code":"plan_allowance_exhausted"}`;
