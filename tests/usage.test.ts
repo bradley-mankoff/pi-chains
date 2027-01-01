@@ -74,11 +74,12 @@ const claudeBody = readFixture("claude-usage.json");
 const openCodeGoBody = readFixture("opencode-go-usage.json");
 const claudeNullResetBody = readFixture("claude-usage-null-reset.json");
 const codexBody = readFixture("codex-usage.json");
+const codexResetCreditsBody = readFixture("codex-reset-credits.json");
 const openRouterBody = readFixture("openrouter-credits.json");
 const tokenHarborBody = readFixture("tokenharbor-allowance.json");
 
 /** One request the stand-in service received, as far as these tests read it. */
-type SeenRequest = { path: string; authorization: string | undefined };
+type SeenRequest = { method: string | undefined; path: string; authorization: string | undefined; accountId: string | undefined };
 
 /** One printed usage document, as far as these tests read it. */
 type UsageDocument = {
@@ -95,6 +96,8 @@ type UsageDocument = {
 		balance: { remaining?: number; totalCredits?: number; totalUsage?: number; checkedAt?: string } | null;
 		freeAllowance: { spent: boolean | null; percentUsed: number | null; resetsAt: string | null; checkedAt?: string } | null;
 		planExhausted: boolean | null;
+		resetCredits: Array<{ title: string; expiresAt: string | null }>;
+		note: string | null;
 		check: { state: string; checkedAt?: string; reason?: string };
 	}>;
 };
@@ -237,7 +240,12 @@ const startStandIn = async (reply: Reply): Promise<{ port: number; seen: Array<S
 	const seen: Array<SeenRequest> = [];
 
 	const server = createServer((request, response) => {
-		seen.push({ path: request.url ?? "", authorization: request.headers.authorization });
+		seen.push({
+			method: request.method,
+			path: request.url ?? "",
+			authorization: request.headers.authorization,
+			accountId: request.headers["chatgpt-account-id"],
+		});
 
 		void reply(request, response);
 	});
@@ -281,6 +289,7 @@ const runEnv = (workspace: Workspace, port: number, now: number, overrides?: Rec
 		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
 		PI_CHAINS_OPENCODE_GO_USAGE_URL: `http://127.0.0.1:${port}/opencode`,
 		PI_CHAINS_CODEX_USAGE_URL: `http://127.0.0.1:${port}/codex`,
+		PI_CHAINS_CODEX_RESET_CREDITS_URL: `http://127.0.0.1:${port}/codex-resets`,
 		PI_CHAINS_OPENROUTER_USAGE_URL: `http://127.0.0.1:${port}/openrouter`,
 		PI_CHAINS_TOKEN_HARBOR_USAGE_URL: `http://127.0.0.1:${port}/tokenharbor`,
 		PI_CHAINS_SECURITY_PROGRAM: workspace.securityProgram,
@@ -382,6 +391,11 @@ const isUsageDocument = (value: unknown): value is UsageDocument =>
 			) &&
 			(login.balance === null || isRecord(login.balance)) &&
 			(login.freeAllowance === null || isRecord(login.freeAllowance)) &&
+			Array.isArray(login.resetCredits) &&
+			login.resetCredits.every(
+				(credit) => isRecord(credit) && typeof credit.title === "string" && (credit.expiresAt === null || typeof credit.expiresAt === "string"),
+			) &&
+			(login.note === null || typeof login.note === "string") &&
 			isRecord(login.check) &&
 			typeof login.check.state === "string" &&
 			(login.check.checkedAt === undefined || typeof login.check.checkedAt === "string") &&
@@ -620,6 +634,40 @@ const nearTime = (iso: string, ms: number): boolean => Math.abs(Date.parse(iso) 
 
 /** How many requests the stand-in service received at one path. */
 const requestsAt = (seen: Array<SeenRequest>, path: string): number => seen.filter((request) => request.path === path).length;
+
+/** Every request the stand-in received was a GET asking only to list resets, never to spend one: no path holds the spending segment. */
+const assertOnlyListingGets = (seen: Array<SeenRequest>): void => {
+	for (const request of seen) {
+		assert.equal(request.method, "GET", `the stand-in received a ${request.method ?? "?"} request at ${request.path}`);
+		assert.ok(!request.path.includes("consume"), `a request went to a spending path: ${request.path}`);
+	}
+};
+
+/** The stand-in answering Codex well beside bothGood: the captured usage reply (or the test's own), and the captured resets listing. */
+const codexReplyOf = (usage?: () => JsonObject): Reply =>
+	(request, response) => {
+		if (request.url === "/codex") {
+			sendJson(response, 200, usage === undefined ? codexBody : usage());
+		} else if (request.url === "/codex-resets") {
+			sendJson(response, 200, codexResetCreditsBody);
+		} else {
+			bothGood(request, response);
+		}
+	};
+
+/** Codex's captured usage reply with its upsell description and limit-reached flag set, as the test says. */
+const codexUsageOf = (options: { upsell?: string; limitReached?: boolean }): JsonObject => {
+	const body = structuredClone(codexBody);
+
+	assert.ok(isRecord(body.rate_limit));
+	body.rate_limit.limit_reached = options.limitReached ?? false;
+
+	if (options.upsell !== undefined) {
+		body.rate_limit_upsell = { description: options.upsell };
+	}
+
+	return body;
+};
 
 /** Wait until a condition holds, polling as a caller that chose to wait does; fail the test when it never does. */
 const waitFor = async (condition: () => boolean | Promise<boolean>, description: string): Promise<void> => {
@@ -3410,7 +3458,7 @@ test("two Codex seats each have their own entry, and a refused seat leaves the o
 
 	let refuseA = false;
 
-	const { port } = await startStandIn((request, response) => {
+	const { port, seen } = await startStandIn((request, response) => {
 		if (request.url === "/codex") {
 			if (refuseA && request.headers.authorization === `Bearer ${tokenA}`) {
 				sendJson(response, 401, { error: "nope" });
@@ -3469,6 +3517,8 @@ test("two Codex seats each have their own entry, and a refused seat leaves the o
 	assert.ok(nearTime(seatB.windows[0].checkedAt, T0 + 90_000));
 	assert.ok(holdsNoSecret(run.stdout), "the output holds a planted credential");
 	assert.ok(holdsNoSecret(readFileSync(workspace.savedFile, "utf8")), "the saved file holds a planted credential");
+	assert.equal(requestsAt(seen, "/codex-resets"), 4, "each seat's check did not ask its resets listing beside its usage");
+	assertOnlyListingGets(seen);
 });
 
 test("Codex windows are known by their length when the reply lists them in either order", async () => {
@@ -3481,7 +3531,7 @@ test("Codex windows are known by their length when the reply lists them in eithe
 
 	let swapped = false;
 
-	const { port } = await startStandIn((request, response) => {
+	const { port, seen } = await startStandIn((request, response) => {
 		if (request.url === "/codex") {
 			sendJson(response, 200, swapped ? codexSwappedBody() : codexBody);
 		} else {
@@ -3518,6 +3568,568 @@ test("Codex windows are known by their length when the reply lists them in eithe
 			["weekly", 7, "2026-10-30T18:41:53.000Z"],
 		],
 	);
+	assertOnlyListingGets(seen);
+});
+
+test("a Codex seat lists only its available unexpired resets, soonest first, with title and expiry, in the JSON and in plain words", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	const { port, seen } = await startStandIn(codexReplyOf());
+	const run = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const login = documentOf(run.stdout).logins[0];
+
+	// usage-bar's resets reply (tests/fixtures/codex-reset-credits.json): of its six entries
+	// the redeemed one, the lapsed-status one and the one whose expiry has passed by T0 are
+	// not listed; the rest stand soonest expiry first, no expiry last, a missing title as Reset.
+	assert.deepEqual(login.resetCredits, [
+		{ title: "Full reset (Weekly + 5 hr)", expiresAt: "2026-11-06T23:53:33.856Z" },
+		{ title: "Full reset (Weekly + 5 hr)", expiresAt: "2026-11-30T20:33:00.984Z" },
+		{ title: "Reset", expiresAt: null },
+	]);
+	assert.equal(login.note, null);
+	assert.equal(requestsAt(seen, "/codex-resets"), 1, "the resets listing was not asked beside the usage check");
+	assert.equal(
+		seen.find((request) => request.path === "/codex-resets")?.authorization,
+		`Bearer ${tokenA}`,
+		"the resets listing was not asked with the seat's own token",
+	);
+	assert.equal(
+		seen.find((request) => request.path === "/codex-resets")?.accountId,
+		seen.find((request) => request.path === "/codex")?.accountId,
+		"the resets listing was not asked with the usage request's own headers",
+	);
+	assert.equal(seen.find((request) => request.path === "/codex")?.accountId, "acct-a");
+	assertOnlyListingGets(seen);
+
+	// The saved file holds only each listed reset's title and expiry: no id from the reply stands anywhere in it.
+	const savedText = readFileSync(workspace.savedFile, "utf8");
+
+	assert.ok(!savedText.includes("reset-id-"), "a reset's id reached the saved file");
+	assert.ok(!run.stdout.includes("reset-id-"), "a reset's id reached the output");
+
+	const saved: unknown = JSON.parse(savedText);
+
+	assert.ok(isRecord(saved) && isRecord(saved.logins) && isRecord(saved.logins["codex:openai-codex"]));
+	assert.deepEqual(saved.logins["codex:openai-codex"].resetCredits, [
+		{ title: "Full reset (Weekly + 5 hr)", expiresAt: Date.parse("2026-11-06T23:53:33.856Z") },
+		{ title: "Full reset (Weekly + 5 hr)", expiresAt: Date.parse("2026-11-30T20:33:00.984Z") },
+		{ title: "Reset", expiresAt: null },
+	]);
+
+	// The README describes the fields this answer carries, under the same names.
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+
+	assert.ok(readme.includes("- `resetCredits` \u2014"), "the README has no resetCredits entry");
+	assert.ok(readme.includes("- `title` \u2014"), "the README has no reset title entry");
+	assert.ok(readme.includes("- `expiresAt` \u2014"), "the README has no reset expiry entry");
+	assert.ok(readme.includes("- `note` \u2014"), "the README has no note entry");
+
+	// Plain words print the same resets under the windows, in the same order (thirty seconds
+	// on, the saved numbers are still fresh, so no second check is made).
+	const plain = await runUsage(workspace, port, T0 + 30_000, ["codex"]);
+
+	assert.equal(plain.status, 0, plain.stderr);
+
+	const soonerLine = "  reset: Full reset (Weekly + 5 hr) · expires 6 Nov 23:53";
+	const laterLine = "  reset: Full reset (Weekly + 5 hr) · expires 30 Nov 20:33";
+	const untitledLine = "  reset: Reset · expires not given";
+
+	assert.ok(plain.stdout.includes(soonerLine), plain.stdout);
+	assert.ok(plain.stdout.includes(laterLine), plain.stdout);
+	assert.ok(plain.stdout.includes(untitledLine), plain.stdout);
+	assert.ok(plain.stdout.indexOf(soonerLine) < plain.stdout.indexOf(laterLine), plain.stdout);
+	assert.ok(plain.stdout.indexOf(laterLine) < plain.stdout.indexOf(untitledLine), plain.stdout);
+	assert.ok(!plain.stdout.includes("Expired reset"), plain.stdout);
+	assert.equal(requestsAt(seen, "/codex"), 1, "the plain run checked again instead of answering from the saved numbers");
+});
+
+test("a Codex seat's note is the upsell text, else Limit reached., else null", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let usageBody = codexUsageOf({
+		upsell: "Your workspace is out of credits. Add credits to continue using Codex.",
+		limitReached: true,
+	});
+
+	const { port, seen } = await startStandIn(codexReplyOf(() => usageBody));
+	const upsellRun = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(upsellRun.status, 0, upsellRun.stderr);
+	assert.equal(
+		documentOf(upsellRun.stdout).logins[0].note,
+		"Your workspace is out of credits. Add credits to continue using Codex.",
+	);
+
+	const upsellPlain = await runUsage(workspace, port, T0, ["codex"]);
+
+	assert.equal(upsellPlain.status, 0, upsellPlain.stderr);
+	assert.ok(
+		upsellPlain.stdout.includes("  note: Your workspace is out of credits. Add credits to continue using Codex."),
+		upsellPlain.stdout,
+	);
+
+	// An empty upsell description falls back to the limit-reached words.
+	usageBody = codexUsageOf({ upsell: "", limitReached: true });
+
+	const limitRun = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(limitRun.status, 0, limitRun.stderr);
+	assert.equal(documentOf(limitRun.stdout).logins[0].note, "Limit reached.");
+
+	usageBody = codexUsageOf({ limitReached: false });
+
+	const neitherRun = await runUsage(workspace, port, T0 + 180_000, ["--json", "codex"]);
+
+	assert.equal(neitherRun.status, 0, neitherRun.stderr);
+	assert.equal(documentOf(neitherRun.stdout).logins[0].note, null);
+	assertOnlyListingGets(seen);
+});
+
+test("a Codex resets request that fails leaves the check good, the last resets in place and the next check on time", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let resetsStatus = 200;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex-resets") {
+			sendJson(response, resetsStatus, resetsStatus === 200 ? codexResetCreditsBody : { error: "boom" });
+		} else {
+			codexReplyOf()(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededCredits = documentOf(seeded.stdout).logins[0].resetCredits;
+
+	assert.equal(seededCredits.length, 3);
+
+	resetsStatus = 500;
+
+	const failed = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(failed.status, 0, failed.stderr);
+
+	const failedLogin = documentOf(failed.stdout).logins[0];
+
+	assert.equal(failedLogin.check.state, "good", "a failed resets request failed the usage check");
+	assert.equal(failedLogin.windows[0].percentUsed, 42);
+	assert.deepEqual(failedLogin.resetCredits, seededCredits, "the last known resets did not stay in place");
+	assert.equal(requestsAt(seen, "/codex"), 2);
+
+	resetsStatus = 200;
+
+	const next = await runUsage(workspace, port, T0 + 180_000, ["--json", "codex"]);
+
+	assert.equal(next.status, 0, next.stderr);
+	assert.equal(documentOf(next.stdout).logins[0].check.state, "good");
+	assert.equal(requestsAt(seen, "/codex"), 3, "the next check was not made on time");
+	assert.ok(nearTime(documentOf(next.stdout).logins[0].windows[0].checkedAt, T0 + 180_000));
+	assertOnlyListingGets(seen);
+});
+
+test("a Codex resets request refused with too many requests leaves the check good, the last resets in place and the next check on time", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let resetsRefused = false;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex-resets") {
+			if (resetsRefused) {
+				sendJson(response, 429, { error: "slow down" }, { "retry-after": "1800" });
+			} else {
+				sendJson(response, 200, codexResetCreditsBody);
+			}
+		} else {
+			codexReplyOf()(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededCredits = documentOf(seeded.stdout).logins[0].resetCredits;
+
+	resetsRefused = true;
+
+	const refused = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(refused.status, 0, refused.stderr);
+
+	const refusedLogin = documentOf(refused.stdout).logins[0];
+
+	assert.equal(refusedLogin.check.state, "good", "a refused resets request failed the usage check");
+	assert.equal(refusedLogin.windows[0].percentUsed, 42);
+	assert.deepEqual(refusedLogin.resetCredits, seededCredits, "the last known resets did not stay in place");
+	assert.equal(requestsAt(seen, "/codex"), 2);
+
+	// The refusal named a thirty-minute wait for its own address; it must not park the login,
+	// so the next ask, ninety seconds on and well inside that wait, checks again.
+	resetsRefused = false;
+
+	const next = await runUsage(workspace, port, T0 + 180_000, ["--json", "codex"]);
+
+	assert.equal(next.status, 0, next.stderr);
+	assert.equal(documentOf(next.stdout).logins[0].check.state, "good");
+	assert.equal(requestsAt(seen, "/codex"), 3, "the resets refusal parked the login, so the next check was late");
+	assertOnlyListingGets(seen);
+});
+
+test("a Codex resets request that hangs leaves the check good, the last resets in place and the next check on time", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let resetsHang = false;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex-resets" && resetsHang) {
+			return;
+		}
+
+		codexReplyOf()(request, response);
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededCredits = documentOf(seeded.stdout).logins[0].resetCredits;
+
+	resetsHang = true;
+
+	// The fetch limit is raised well past a minute's wait, so a reading held back by the
+	// hanging listing would be stamped far later than its reply and the ask just over a
+	// minute after this check began would find it still fresh and check nothing. The
+	// listing is given up on shortly after the usage reply instead, and the reading is
+	// stamped when that reply arrived, within half a second of the check's pinned time.
+	const hungStartedAt = Date.now();
+	const hung = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"], { PI_CHAINS_USAGE_TEST_TIMEOUT_MS: "20000" });
+
+	assert.equal(hung.status, 0, hung.stderr);
+	assert.ok(Date.now() - hungStartedAt < 10_000, "the hung listing held the answer back toward the fetch limit");
+
+	const hungLogin = documentOf(hung.stdout).logins[0];
+
+	assert.equal(hungLogin.check.state, "good", "a hanging resets request failed the usage check");
+	assert.equal(hungLogin.windows[0].percentUsed, 42);
+	assert.ok(
+		Math.abs(Date.parse(hungLogin.windows[0].checkedAt) - (T0 + 90_000)) < 500,
+		`the reading was stamped ${hungLogin.windows[0].checkedAt}, not when its reply arrived`,
+	);
+	assert.deepEqual(hungLogin.resetCredits, seededCredits, "the last known resets did not stay in place");
+	assert.equal(requestsAt(seen, "/codex"), 2);
+
+	resetsHang = false;
+
+	// Just over a minute after the hung check began (T0+90s): on time means a check now.
+	const next = await runUsage(workspace, port, T0 + 151_000, ["--json", "codex"]);
+
+	assert.equal(next.status, 0, next.stderr);
+	assert.equal(documentOf(next.stdout).logins[0].check.state, "good");
+	assert.equal(requestsAt(seen, "/codex"), 3, "the hanging resets request held the next check back");
+	assert.ok(nearTime(documentOf(next.stdout).logins[0].windows[0].checkedAt, T0 + 151_000));
+	assertOnlyListingGets(seen);
+});
+
+test("a hanging Codex resets listing does not hold back the usage reading or overwrite a newer answer", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: Date.now() + 7 * 24 * 3_600_000 },
+	});
+
+	// The usage reply answers at once; the resets listing never answers, settling only when
+	// its fetch is stopped, as a stalled real fetch does. The fetch limit is a minute, so
+	// only giving up on the listing shortly after the usage reply lets the check settle.
+	let markUsageSeen: (() => void) | undefined;
+
+	const usageSeen = new Promise<void>((resolve) => {
+		markUsageSeen = resolve;
+	});
+
+	const standInFetch: typeof fetch = (input, init) => {
+		if (String(input).includes("rate-limit-reset-credits")) {
+			return new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		}
+
+		markUsageSeen?.();
+
+		return Promise.resolve(
+			new Response(JSON.stringify(codexBody), { status: 200, headers: { "content-type": "application/json" } }),
+		);
+	};
+
+	const env = {
+		...process.env,
+		HOME: workspace.home,
+		PI_CHAINS_CODEX_USAGE_URL: "http://standin.invalid/codex",
+		PI_CHAINS_CODEX_RESET_CREDITS_URL: "http://standin.invalid/rate-limit-reset-credits",
+	};
+
+	const startedAt = Date.now();
+
+	const checking = getUsage({
+		logins: ["codex:openai-codex"],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env,
+		fetchImpl: standInFetch,
+		timeoutMs: 60_000,
+	});
+
+	await usageSeen;
+
+	// While the listing still hangs and the check has not saved yet, an answer brings a
+	// newer five-hour percent. The check's older percent, stamped when its reply arrived
+	// before this answer, must not replace it when the check finally saves.
+	await new Promise((resolve) => {
+		setTimeout(resolve, 50);
+	});
+
+	const answerAt = Date.now();
+
+	await saveAnswerReadings({
+		login: "openai-codex",
+		windows: [{ id: "five_hour", percentUsed: 55, resetsAt: answerAt + 2 * 3_600_000 }],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env,
+		now: answerAt,
+	});
+
+	const document = await checking;
+
+	assert.ok(Date.now() - startedAt < 10_000, "the hanging listing held the check toward its minute fetch limit");
+
+	const login = document.logins[0];
+
+	assert.equal(login.check.state, "good");
+	assert.equal(login.windows.find((window) => window.id === "five_hour")?.percentUsed, 55, "the hung check overwrote the newer answer");
+	assert.equal(login.windows.find((window) => window.id === "five_hour")?.checkedAt, new Date(answerAt).toISOString());
+	assert.equal(login.windows.find((window) => window.id === "weekly")?.percentUsed, 7);
+	assert.deepEqual(login.resetCredits, []);
+	assert.equal(login.note, null);
+});
+
+test("an answer and a failed check keep a Codex seat's resets and note, and a saved reset past its expiry is no longer listed", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	const soonAndFarResets = {
+		credits: [
+			{ id: "reset-id-soon", status: "available", title: "Soon reset", expires_at: "2026-10-23T12:00:30.000Z" },
+			{ id: "reset-id-far", status: "available", title: "Far reset", expires_at: "2026-11-06T23:53:33.856823Z" },
+		],
+		available_count: 2,
+	};
+
+	const upsellText = "Your workspace is out of credits. Add credits to continue using Codex.";
+	let usageFails = false;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			if (usageFails) {
+				sendJson(response, 500, { error: "boom" });
+			} else {
+				sendJson(response, 200, codexUsageOf({ upsell: upsellText, limitReached: true }));
+			}
+		} else if (request.url === "/codex-resets") {
+			sendJson(response, 200, soonAndFarResets);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogin = documentOf(seeded.stdout).logins[0];
+
+	assert.deepEqual(seededLogin.resetCredits, [
+		{ title: "Soon reset", expiresAt: "2026-10-23T12:00:30.000Z" },
+		{ title: "Far reset", expiresAt: "2026-11-06T23:53:33.856Z" },
+	]);
+	assert.equal(seededLogin.note, upsellText);
+
+	// An answer brings new percents at T0+20s; it carries no resets and no note, so both stand.
+	await saveAnswerReadings({
+		login: "openai-codex",
+		windows: [{ id: "five_hour", percentUsed: 50, resetsAt: Date.parse("2026-10-23T23:41:53.000Z") }],
+		agentDirs: [workspace.agentDir],
+		stateDir: workspace.stateDir,
+		env: { ...process.env, HOME: workspace.home },
+		now: T0 + 20_000,
+	});
+
+	const afterAnswer = await runUsage(workspace, port, T0 + 25_000, ["--json", "codex"]);
+
+	assert.equal(afterAnswer.status, 0, afterAnswer.stderr);
+
+	const answerLogin = documentOf(afterAnswer.stdout).logins[0];
+
+	assert.equal(answerLogin.windows.find((window) => window.id === "five_hour")?.percentUsed, 50);
+	assert.deepEqual(answerLogin.resetCredits, seededLogin.resetCredits, "an answer changed the saved resets");
+	assert.equal(answerLogin.note, upsellText, "an answer changed the saved note");
+	assert.equal(requestsAt(seen, "/codex"), 1, "a check ran where the saved numbers answered");
+
+	// At T0+40s the soon reset's expiry (T0+30s) has passed while the saved numbers are still
+	// fresh, so no check refetches it: the saved listing itself drops it.
+	const afterExpiry = await runUsage(workspace, port, T0 + 40_000, ["--json", "codex"]);
+
+	assert.equal(afterExpiry.status, 0, afterExpiry.stderr);
+	assert.deepEqual(documentOf(afterExpiry.stdout).logins[0].resetCredits, [
+		{ title: "Far reset", expiresAt: "2026-11-06T23:53:33.856Z" },
+	]);
+	assert.equal(requestsAt(seen, "/codex-resets"), 1, "the listing was refetched instead of dropping the expired saved reset");
+
+	usageFails = true;
+
+	const failed = await runUsage(workspace, port, T0 + 130_000, ["--json", "codex"]);
+
+	assert.equal(failed.status, 0, failed.stderr);
+
+	const failedLogin = documentOf(failed.stdout).logins[0];
+
+	assert.equal(failedLogin.check.state, "failed");
+	assert.equal(failedLogin.windows.find((window) => window.id === "five_hour")?.percentUsed, 50);
+	assert.deepEqual(failedLogin.resetCredits, [{ title: "Far reset", expiresAt: "2026-11-06T23:53:33.856Z" }], "a failed check changed the saved resets");
+	assert.equal(failedLogin.note, upsellText, "a failed check changed the saved note");
+	assertOnlyListingGets(seen);
+});
+
+test("a login of every other provider has an empty reset list and no note, and neither field adds a usage history line", async () => {
+	// Beside the Codex seat, a login of every other provider the reader covers: Claude and
+	// OpenCode Go (the default planted logins), Gemini and Muse Code through their stand-in
+	// programs, an OpenRouter login, and a Token Harbor login from its model list.
+	const workspace = makeWorkspace({ geminiAndMuse: true, agyScript: agyGoodScript, museScript: museGoodScript });
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+		openrouter: { type: "api_key", key: SECRET_OR_KEY },
+	});
+	addModelProviders(workspace, {
+		tokenharbor: {
+			baseUrl: "https://tokenharbor.ai/v1",
+			api: "openai-completions",
+			apiKey: SECRET_TH_KEY,
+			models: [{ id: "muse-test" }],
+		},
+	});
+
+	let usageBody = codexBody;
+	let resetsBody = codexResetCreditsBody;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex") {
+			sendJson(response, 200, usageBody);
+		} else if (request.url === "/codex-resets") {
+			sendJson(response, 200, resetsBody);
+		} else if (request.url === "/openrouter") {
+			sendJson(response, 200, openRouterReplyOf(20, 4));
+		} else if (request.url === "/tokenharbor") {
+			sendJson(response, 200, tokenHarborBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogins = documentOf(seeded.stdout).logins;
+
+	assert.deepEqual(
+		seededLogins.map((login) => login.provider),
+		["claude", "opencode-go", "gemini", "muse", "codex", "openrouter", "tokenharbor"],
+	);
+
+	for (const login of seededLogins.filter((entry) => entry.provider !== "codex")) {
+		assert.equal(login.check.state, "good", `${login.id} was not checked good`);
+		assert.deepEqual(login.resetCredits, [], `${login.id} carries resets`);
+		assert.equal(login.note, null, `${login.id} carries a note`);
+	}
+
+	const seededCodex = seededLogins.find((login) => login.provider === "codex");
+
+	assert.ok(seededCodex !== undefined);
+	assert.equal(seededCodex.resetCredits.length, 3);
+	assert.equal(seededCodex.note, null);
+	assert.deepEqual(
+		historyLinesOf(workspace)
+			.filter((line) => line.loginId === "codex:openai-codex")
+			.map((line) => line.windowId),
+		["five_hour", "weekly"],
+	);
+
+	// A second check whose windows stand unchanged while the note and the resets change:
+	// both fields land in the answer, and neither adds a history line.
+	usageBody = codexUsageOf({
+		upsell: "Your workspace is out of credits. Add credits to continue using Codex.",
+		limitReached: true,
+	});
+	resetsBody = {
+		credits: [
+			{ id: "reset-id-only", status: "available", title: "Later only reset", expires_at: "2026-11-30T20:33:00.984143Z" },
+		],
+		available_count: 1,
+	};
+
+	const changed = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"]);
+
+	assert.equal(changed.status, 0, changed.stderr);
+
+	const changedLogin = documentOf(changed.stdout).logins[0];
+
+	assert.equal(changedLogin.note, "Your workspace is out of credits. Add credits to continue using Codex.");
+	assert.deepEqual(changedLogin.resetCredits, [{ title: "Later only reset", expiresAt: "2026-11-30T20:33:00.984Z" }]);
+	assert.deepEqual(
+		historyLinesOf(workspace)
+			.filter((line) => line.loginId === "codex:openai-codex")
+			.map((line) => line.windowId),
+		["five_hour", "weekly"],
+		"a reset or note change added a history line",
+	);
+	assertOnlyListingGets(seen);
 });
 
 test("two OpenRouter logins each have their own entry, and a refused key leaves the other's balance in place", async () => {
@@ -4350,7 +4962,7 @@ test("a Codex reset time past the calendar JavaScript can name is kept with its 
 	assert.ok(isRecord(body.rate_limit) && isRecord(body.rate_limit.primary_window));
 	body.rate_limit.primary_window.reset_at = 9_000_000_000_000_000;
 
-	const { port } = await startStandIn((request, response) => {
+	const { port, seen } = await startStandIn((request, response) => {
 		if (request.url === "/codex") {
 			sendJson(response, 200, body);
 		} else {
@@ -4366,6 +4978,7 @@ test("a Codex reset time past the calendar JavaScript can name is kept with its 
 
 	assert.equal(fiveHour.id, "five_hour");
 	assert.equal(fiveHour.resetsAt, null);
+	assertOnlyListingGets(seen);
 });
 
 test("a changed OpenRouter balance adds one history line", async () => {

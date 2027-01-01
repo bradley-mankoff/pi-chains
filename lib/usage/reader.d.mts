@@ -9,6 +9,9 @@ export type BalanceReading = { remaining: number; totalCredits: number; totalUsa
 /** Token Harbor's free allowance apart from its Pass window: whether it is spent (null when the reply did not say), the percent used where the reply gave one, and when it comes back, in epoch milliseconds or null. */
 export type FreeAllowanceReading = { spent: boolean | null; percentUsed: number | null; resetsAt: number | null };
 
+/** One banked reset a provider part reports: its title and its expiry in epoch milliseconds, or null when the reply gives none that reads. */
+export type ResetCreditReading = { title: string; expiresAt: number | null };
+
 /** One check's outcome from a provider part: good readings, or a signed-out or failed check's plain reason. */
 export type CheckOutcome =
 	| {
@@ -20,13 +23,21 @@ export type CheckOutcome =
 			/** Token Harbor's Pass spent flag where its reply gave one, beside the weekly Pass window. */
 			planExhausted?: boolean | null;
 			freeAllowance?: FreeAllowanceReading;
+			/** A Codex seat's banked resets where its listing was read, replacing the saved ones; omitted where the listing failed, leaving the last known resets standing. */
+			resetCredits?: Array<ResetCreditReading>;
+			/** A Codex seat's note where its reply gave one (Codex's words when a limit is reached), or null where it gave none; omitted by readings that carry no note, leaving the saved one standing. */
+			note?: string | null;
+			/** When the reply these readings came from arrived, in epoch milliseconds by the run's clock, where the part stamps it there instead of at the check's finish. */
+			receivedAt?: number;
 	  }
 	| { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
 
-/** The shared HTTP half's outcome: a parsed body, or a signed-out or failed check in the reader's words. */
-export type FetchOutcome = { body: unknown } | { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
+/** The shared HTTP half's outcome: a parsed body with when its reply arrived, or a signed-out or failed check in the reader's words. */
+export type FetchOutcome =
+	| { body: unknown; receivedAt?: number }
+	| { state: "signed-out" | "failed"; reason: string; retryAfterMs?: number; receivedAt?: number };
 
-/** One GET, with a time limit, answered in the reader's words; a response body never reaches a reason. The optional signal is the check's stop signal, where the core gives one. */
+/** One GET, with a time limit, answered in the reader's words; a response body never reaches a reason. The optional signal is a stop signal for this fetch: a part may pass its own beside the check's, the core joins the two where it gives one, and either one ending ends the fetch. */
 export type FetchJson = (url: string, headers: Record<string, string>, signal?: AbortSignal) => Promise<FetchOutcome>;
 
 /** What a provider part is given: the time, environment, pi's logins and model base URLs, the model-list providers pi's models.json configures, the providers the folders' registered-model lists name, the shared HTTP half and program runner. */
@@ -80,6 +91,9 @@ export type DocumentBalance = BalanceReading & { checkedAt?: string };
 /** Token Harbor's free allowance in the printed document: whether it is spent, its percent used where the reply gave one, when it comes back (ISO or null), and the time it was checked where a good check's time stands with it. */
 export type DocumentFreeAllowance = { spent: boolean | null; percentUsed: number | null; resetsAt: string | null; checkedAt?: string };
 
+/** One banked reset in the printed document: its title and its expiry as an ISO time, or null when the reply gave none that reads. */
+export type DocumentResetCredit = { title: string; expiresAt: string | null };
+
 /** One login in the printed document. */
 export type DocumentLogin = {
 	id: string;
@@ -99,6 +113,10 @@ export type DocumentLogin = {
 	/** Token Harbor's Pass spent flag where its reply gave one (true even below 100 percent used), else null. */
 	planExhausted: boolean | null;
 	freeAllowance: DocumentFreeAllowance | null;
+	/** A Codex seat's banked resets that can still be used when the answer is made, soonest expiry first (those with no expiry last), else an empty list. */
+	resetCredits: Array<DocumentResetCredit>;
+	/** Codex's own words where a limit is reached with its reply, else null. */
+	note: string | null;
 	check: DocumentCheck;
 };
 

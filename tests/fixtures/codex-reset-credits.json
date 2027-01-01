@@ -1,0 +1,12 @@
+{
+	"source": "Shape confirmed against the live endpoint 2026-11-05, as read by usage-bar (Sources/UsageCore/Codex.swift parseResetCredits and Tests/UsageCoreTests/UsageTests.swift testCodexResetCreditsKeepAvailableSoonestFirst): a credits list whose entries carry status, title and expires_at, beside available_count. usage-bar's fixture lists two available credits (2026-11-30 and 2026-11-06) and one redeemed; the already-expired, no-title and no-expiry entries and the ids here are this test's to set, so the filters the bead names are judged: only status available, not past expiry, soonest first, no expiry last, a missing title reads as Reset, and no id is kept.",
+	"credits": [
+		{ "id": "reset-id-later", "status": "available", "title": "Full reset (Weekly + 5 hr)", "expires_at": "2026-11-30T20:33:00.984143Z" },
+		{ "id": "reset-id-used", "status": "redeemed", "title": "Full reset (Weekly + 5 hr)", "expires_at": "2026-11-01T00:00:00Z" },
+		{ "id": "reset-id-sooner", "status": "available", "title": "Full reset (Weekly + 5 hr)", "expires_at": "2026-11-06T23:53:33.856823Z" },
+		{ "id": "reset-id-expired", "status": "available", "title": "Expired reset", "expires_at": "2026-10-01T00:00:00Z" },
+		{ "id": "reset-id-lapsed", "status": "expired", "title": "Lapsed reset", "expires_at": "2026-12-01T00:00:00Z" },
+		{ "id": "reset-id-untitled", "status": "available" }
+	],
+	"available_count": 4
+}

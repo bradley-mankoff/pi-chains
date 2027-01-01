@@ -32,7 +32,8 @@
  * agent folder (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`), as the
  * extension reads it.
  *
- * Plain output names each login, its windows with percent used and reset time, and
+ * Plain output names each login, its windows with percent used and reset time, its
+ * note and unused resets under its windows where it carries them, and
  * when the numbers were checked; a failed or signed-out last check says so plainly
  * beside the last good numbers it kept. `--json` prints the pi-chains-usage/1
  * document instead (see README.md for every field). A check that fails is data in
@@ -216,6 +217,9 @@ const stateWordOf = (state) => (state === "signed-out" ? "signed out" : state);
 /** A dollar amount as plain words, to the cent. */
 const dollarsText = (amount) => `$${Number(amount).toFixed(2)}`;
 
+/** Provider text as one plain line: a line break in it folds to a space, so it cannot leave the two-space indent every line under a login carries. */
+const oneLineOf = (text) => text.replaceAll(/\s*\r?\n\s*/g, " ");
+
 /** Token Harbor's free allowance apart from its Pass window, in plain words: whether it is spent, and when it comes back. */
 const freeAllowanceLineOf = (freeAllowance, nowMs) =>
 	`  free allowance: ${freeAllowance.spent === true ? "spent" : freeAllowance.spent === false ? "not spent" : "spent unknown"}${
@@ -258,6 +262,21 @@ const loginLinesOf = (login, nowMs) => {
 
 	if (login.freeAllowance !== null) {
 		lines.push(freeAllowanceLineOf(login.freeAllowance, nowMs));
+	}
+
+	// A Codex seat's note (Codex's own words where a limit is reached) and its unused
+	// resets, under its windows: each reset with its title and when it expires, as the
+	// windows show their resets.
+	if (login.note !== null) {
+		lines.push(`  note: ${oneLineOf(login.note)}`);
+	}
+
+	for (const credit of login.resetCredits) {
+		lines.push(
+			`  reset: ${oneLineOf(credit.title)} · expires ${
+				credit.expiresAt === null ? "not given" : labelOf(Date.parse(credit.expiresAt), nowMs)
+			}`,
+		);
 	}
 
 	if (login.windows.length === 0 && login.balance === null && login.freeAllowance === null) {
