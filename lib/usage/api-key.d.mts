@@ -30,6 +30,9 @@ export declare function resolveApiKey(
 /** One login's key in pi's order: its stored credential, then its model-list `apiKey`, then the provider's environment variable where one is named. */
 export declare function resolveLoginKey(context: ProviderContext, name: string, options?: { envName?: string }): Promise<ResolvedKey>;
 
+/** The base URLs a login uses: its model-list (`models.json`) base URL alone where one stands, otherwise every address known for it; empty where no address is known. */
+export declare function baseUrlsOfLogin(context: ProviderContext, name: string): Array<string>;
+
 /** The signed-out or failed outcome a key that could not be had earns, in the provider's own words; undefined where the key was had. */
 export declare function keyProblemOutcome(
 	resolved: ResolvedKey,
