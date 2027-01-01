@@ -1,14 +1,16 @@
 /**
  * The Chain extension's parts (lib/chain/) and the file helper (lib/files.mjs): the parts have
- * no import cycle, and pi loads exactly one extension — extensions/chains.ts — from a packed
- * copy of the package installed in a temporary pi folder.
+ * no import cycle, pi loads exactly one extension — extensions/chains.ts — from a packed
+ * copy of the package installed in a temporary pi folder, and the shared marks file's writers
+ * run in separate Node processes against one file, as open pi sessions share it.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 const root = join(import.meta.dirname, "..");
 const testProvider = join(root, "tests", "fixtures", "test-provider.ts");
@@ -230,6 +232,250 @@ test("pi loads exactly one extension from a packed copy of the package", () => {
 			[["test", "alpha"]],
 			"the request reached the Chains file's model through the packed extension",
 		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/**
+ * The shared marks file at its own seam: lib/chain/shared-file.ts's exported writers, run in
+ * separate Node processes against one temporary accounts file, as open pi sessions on one Mac
+ * share it. A child process loads the module through a one-file loader beside the writer: pi's
+ * loader resolves a `.js` specifier to the `.ts` file beside it and plain Node's type stripping
+ * does not, so the loader makes the same resolution for the child. The loader and the writer
+ * are written into each test's temporary folder from the text below.
+ */
+const sharedFileLoader = [
+	'import { existsSync } from "node:fs";',
+	'import { fileURLToPath } from "node:url";',
+	"export async function resolve(specifier, context, nextResolve) {",
+	'\tif (specifier.endsWith(".js") && context.parentURL) {',
+	'\t\tconst url = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);',
+	"",
+	"\t\tif (existsSync(fileURLToPath(url))) {return { url: url.href, shortCircuit: true };}",
+	"\t}",
+	"",
+	"\treturn nextResolve(specifier, context);",
+	"}",
+	"",
+].join("\n");
+
+/** The writer process: one kind of mark for one login, repeated, after a ready file and a go file when given. */
+const sharedFileWriter = [
+	'import { register } from "node:module";',
+	'import { existsSync, writeFileSync } from "node:fs";',
+	'import { join } from "node:path";',
+	'register("./loader.mjs", import.meta.url);',
+	`const shared = await import("${pathToFileURL(join(root, "lib", "chain", "shared-file.ts")).href}");`,
+	"const [kind, account, countText, resetsAtText, goFile, readyDir] = process.argv.slice(2);",
+	"",
+	'if (readyDir) {writeFileSync(join(readyDir, String(process.pid)), "");}',
+	"",
+	"if (goFile) {",
+	"\twhile (!existsSync(goFile)) {Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);}",
+	"}",
+	"",
+	"const resetsAt = Number(resetsAtText);",
+	"",
+	"for (let turn = 0; turn < Number(countText); turn += 1) {",
+	'\tif (kind === "used") {shared.markUsedUp(account, { resetsAt });}',
+	'\telse if (kind === "unavailable") {shared.markUnavailable(account + "/alpha");}',
+	'\telse if (kind === "planned") {shared.setPlannedMark(account, resetsAt, 95, undefined, "weekly");}',
+	"}",
+	"",
+].join("\n");
+
+/** Write the loader and the writer into one temporary folder and name the writer. */
+const makeSharedWriter = (dir: string): string => {
+	writeFileSync(join(dir, "loader.mjs"), sharedFileLoader);
+
+	const script = join(dir, "writer.mjs");
+
+	writeFileSync(script, sharedFileWriter);
+
+	return script;
+};
+
+/** Run one writer process against one state home to completion, or kill it after thirty seconds. */
+const runSharedWriter = (script: string, stateHome: string, args: Array<string>): Promise<{ status: number | null; stderr: string; elapsedMs: number }> =>
+	new Promise((resolve, reject) => {
+		const started = Date.now();
+
+		const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", script, ...args], {
+			env: { ...process.env, XDG_STATE_HOME: stateHome },
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+
+		let stderr = "";
+
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString();
+		});
+		const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+
+		child.on("error", reject);
+		child.on("close", (status) => {
+			clearTimeout(timer);
+			resolve({ status, stderr, elapsedMs: Date.now() - started });
+		});
+	});
+
+/** Wait until every writer process has written its ready file, or fail after thirty seconds. */
+const waitForReadyWriters = async (readyDir: string, count: number): Promise<void> => {
+	const deadline = Date.now() + 30_000;
+
+	while (readdirSync(readyDir).length < count) {
+		if (Date.now() > deadline) {assert.fail(`only ${readdirSync(readyDir).length} of ${count} writers became ready`);}
+
+		await new Promise((done) => {
+			setTimeout(done, 5);
+		});
+	}
+};
+
+/** The shared file as a test reads it back: the three mark maps a writer writes. */
+type StoredSharedFile = {
+	accounts?: Record<string, { resetsAt: string }>;
+	unavailable?: Record<string, { triedAt?: string }>;
+	planned?: Record<string, { resetsAt: string; utilization?: number; windowId?: string }>;
+};
+
+/** Whether a parsed file is an object a test can read its mark maps from. */
+const isStoredSharedFile = (value: unknown): value is StoredSharedFile => typeof value === "object" && value !== null;
+
+/** Read and parse the shared file at one path, failing the test when it is not a JSON object. */
+const storedSharedFileOf = (path: string): StoredSharedFile => {
+	const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+	assert.ok(isStoredSharedFile(parsed), `${path} holds a JSON object`);
+
+	return parsed;
+};
+
+/** The kind of mark a writer for one login in a row sets: used-up, unavailable and planned marks take turns by login. */
+const writerKindOf = (index: number): string => (index % 3 === 0 ? "used" : index % 3 === 1 ? "unavailable" : "planned");
+
+test("twenty processes setting marks together leave every login's mark in the shared file", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-shared-file-"));
+
+	try {
+		const script = makeSharedWriter(dir);
+		const stateHome = join(dir, "state");
+		const accounts = join(stateHome, "pi-chains", "accounts.json");
+		const goFile = join(dir, "go");
+		const readyDir = join(dir, "ready");
+
+		mkdirSync(readyDir, { recursive: true });
+
+		const resetsAt = Date.now() + 3_600_000;
+		const logins = Array.from({ length: 20 }, (unused, index) => `login-${String(index).padStart(2, "0")}`);
+		const runs = logins.map((login, index) => runSharedWriter(script, stateHome, [writerKindOf(index), login, "12", String(resetsAt), goFile, readyDir]));
+
+		await waitForReadyWriters(readyDir, 20);
+		writeFileSync(goFile, "");
+
+		const results = await Promise.all(runs);
+
+		for (const run of results) {assert.equal(run.status, 0, run.stderr);}
+
+		const file = storedSharedFileOf(accounts);
+
+		assert.deepEqual(Object.keys(file.accounts ?? {}).sort(), logins.filter((unused, index) => index % 3 === 0));
+		assert.deepEqual(Object.keys(file.unavailable ?? {}).sort(), logins.filter((unused, index) => index % 3 === 1).map((login) => `${login}/alpha`));
+		assert.deepEqual(Object.keys(file.planned ?? {}).sort(), logins.filter((unused, index) => index % 3 === 2));
+		assert.deepEqual(file.planned?.["login-02"], { resetsAt: new Date(resetsAt).toISOString(), utilization: 95, windowId: "weekly" });
+		assert.equal(existsSync(`${accounts}.lock`), false, "no lock folder is left behind");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("setting the same planned mark again leaves the shared file untouched", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-shared-file-"));
+
+	try {
+		const script = makeSharedWriter(dir);
+		const stateHome = join(dir, "state");
+		const accounts = join(stateHome, "pi-chains", "accounts.json");
+		const args = ["planned", "codex-a", "1", String(Date.now() + 3_600_000), "", ""];
+
+		const first = await runSharedWriter(script, stateHome, args);
+
+		assert.equal(first.status, 0, first.stderr);
+
+		const before = statSync(accounts);
+		const second = await runSharedWriter(script, stateHome, args);
+
+		assert.equal(second.status, 0, second.stderr);
+
+		const after = statSync(accounts);
+
+		assert.equal(after.ino, before.ino, "the file was replaced");
+		assert.equal(after.mtimeMs, before.mtimeMs, "the file was rewritten");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a lock left by a dead process older than ten seconds is taken over and the change is written", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-shared-file-"));
+
+	try {
+		const script = makeSharedWriter(dir);
+		const stateHome = join(dir, "state");
+		const accounts = join(stateHome, "pi-chains", "accounts.json");
+		const lockPath = `${accounts}.lock`;
+
+		mkdirSync(lockPath, { recursive: true });
+		utimesSync(lockPath, new Date(Date.now() - 30_000), new Date(Date.now() - 30_000));
+
+		const run = await runSharedWriter(script, stateHome, ["used", "codex-a", "1", String(Date.now() + 3_600_000), "", ""]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(storedSharedFileOf(accounts).accounts?.["codex-a"] !== undefined, "the mark stands in the file");
+		assert.equal(existsSync(lockPath), false, "the taken-over lock was released");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("while another process holds a fresh lock a change is written after about two seconds and the lock is left standing", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-shared-file-"));
+
+	try {
+		const script = makeSharedWriter(dir);
+		const stateHome = join(dir, "state");
+		const accounts = join(stateHome, "pi-chains", "accounts.json");
+		const lockPath = `${accounts}.lock`;
+
+		mkdirSync(lockPath, { recursive: true });
+
+		const run = await runSharedWriter(script, stateHome, ["used", "codex-a", "1", String(Date.now() + 3_600_000), "", ""]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(run.elapsedMs >= 1500 && run.elapsedMs < 10_000, `the change took ${run.elapsedMs}ms`);
+		assert.ok(storedSharedFileOf(accounts).accounts?.["codex-a"] !== undefined, "the mark stands in the file");
+		assert.ok(existsSync(lockPath), "the other holder's lock was left standing");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("no lock folder is left behind when writing the shared file fails", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-chains-shared-file-"));
+
+	try {
+		const script = makeSharedWriter(dir);
+		const stateHome = join(dir, "state");
+		const accounts = join(stateHome, "pi-chains", "accounts.json");
+
+		// The accounts path itself is a folder, so replacing it with the written file fails.
+		mkdirSync(accounts, { recursive: true });
+
+		const run = await runSharedWriter(script, stateHome, ["used", "codex-a", "1", String(Date.now() + 3_600_000), "", ""]);
+
+		assert.notEqual(run.status, 0, "the write was expected to fail");
+		assert.equal(existsSync(`${accounts}.lock`), false, "no lock folder is left behind");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

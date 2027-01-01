@@ -9111,14 +9111,67 @@ test("two sessions in different pi processes write to the same routing log, and 
 		assert.deepEqual(falls.map((line) => line.from?.account).sort((left, right) => String(left).localeCompare(String(right))), ["claude-bridge", "codex-a"]);
 		assert.equal(new Set(falls.map((line) => line.session)).size, 2, "both falls name one session, so a line was lost or copied");
 
-		// Each fall's mark line is in the log too. (A count would also catch a mark set twice when
-		// the two processes' accounts writes race, which the log rightly records each time.)
+		// Each fall's mark line is in the log too. (A count would also catch a mark set twice if a
+		// process wrote its mark without the shared file's lock after waiting two seconds for it,
+		// which the log rightly records each time.)
 		for (const fall of falls) {
 			assert.ok(
 				lines.some((line) => line.event === "mark_set" && line.from?.account === fall.from?.account),
 				`no mark_set line for ${fall.from?.account}`,
 			);
 		}
+	} finally {
+		rmSync(workspace.dir, { recursive: true, force: true });
+	}
+});
+
+test("two sessions in different pi processes marking logins used up at once both leave their marks in the shared file", async () => {
+	const workspace = makeWorkspace({
+		chainsFile: JSON.stringify({
+			work: chainFor(limitFor("codex-a")),
+			scout: chainFor(limitFor("claude-bridge")),
+		}),
+		failures: {
+			"codex-a/terra": limitFor("codex-a").message,
+			"claude-bridge/opus": limitFor("claude-bridge").message,
+		},
+	});
+
+	try {
+		const lockPath = `${accountsPath(workspace)}.lock`;
+
+		// Hold the shared file's lock before either session starts: a session that respects the
+		// lock waits at this folder instead of writing its mark, and its two-second wait runs
+		// from its refusal, after its first request. Without the lock both marks land while it
+		// stands, and the read below catches them.
+		mkdirSync(lockPath, { recursive: true });
+
+		const running = runPiTogetherIn(workspace, [
+			{ args: ["-p", "--model", "chain/work", "say hello"] },
+			{ args: ["-p", "--model", "chain/scout", "say hello"] },
+		]);
+
+		await waitForTestCondition("both sessions made their first request", () =>
+			existsSync(join(workspace.dir, "requests-0.jsonl")) && existsSync(join(workspace.dir, "requests-1.jsonl")),
+		);
+
+		// Give each refusal time to reach its mark write, where the lock is waited on.
+		await sleep(300);
+
+		const marksWhileLocked = readMarks(accountsPath(workspace));
+
+		rmSync(lockPath, { recursive: true, force: true });
+
+		const [work, scout] = await running;
+
+		assert.equal(work.requests.at(-1)?.model, "sol", `the work session reached ${JSON.stringify(work.requests)}`);
+		assert.equal(scout.requests.at(-1)?.model, "flash", `the scout session reached ${JSON.stringify(scout.requests)}`);
+		assert.deepEqual(Object.keys(marksWhileLocked), [], "a mark was written while the lock was held");
+
+		// Read back after both processes have finished: each session's mark stands in the
+		// shared file, and no lock folder is left beside it.
+		assert.deepEqual(Object.keys(readMarks(accountsPath(workspace))).sort(), ["claude-bridge", "codex-a"]);
+		assert.equal(existsSync(lockPath), false, "no lock folder is left beside the shared file");
 	} finally {
 		rmSync(workspace.dir, { recursive: true, force: true });
 	}
