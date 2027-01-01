@@ -2,7 +2,7 @@
 /**
  * pi-chains-usage: how much of each login is used, in plain words or as one JSON document.
  *
- *   pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]
+ *   pi-chains-usage [--json] [--no-wait] [--refresh] [--except <provider>]... [--agent-dir <folder>]... [login ...]
  *
  * With no login named it answers for every login the reader finds — Claude, OpenCode
  * Go, Gemini, Muse Code, every Codex seat, every OpenRouter login and every Token
@@ -21,12 +21,19 @@
  * finds one no check has reported yet. `--refresh` asks for a
  * check now even when the saved numbers are less than a minute old; a provider that
  * answered "too many requests" is still left alone until the time it named, however
- * it is asked. `--agent-dir` names the
+ * it is asked. `--except <provider>` (repeatable) leaves a provider out entirely, by
+ * the provider id an answer carries (`claude`, `gemini`, `muse`, and so on): a login of
+ * such a provider is neither checked nor listed, whether it was asked for by name or as
+ * one of every login, and nothing is asked or run for it — no request, no Keychain read,
+ * no `agy` or `muse`, no key command. A provider with no login, or one the reader does
+ * not know, is no error. It holds for the detached check `--no-wait` leaves behind.
+ * `--agent-dir` names the
  * pi folder(s) holding logins and models files, repeatable; the default is pi's
  * agent folder (`PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`), as the
  * extension reads it.
  *
- * Plain output names each login, its windows with percent used and reset time, and
+ * Plain output names each login, its windows with percent used and reset time, its
+ * note and unused resets under its windows where it carries them, and
  * when the numbers were checked; a failed or signed-out last check says so plainly
  * beside the last good numbers it kept. `--json` prints the pi-chains-usage/1
  * document instead (see README.md for every field). A check that fails is data in
@@ -48,7 +55,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { findKnownLogins, getUsage } from "../lib/usage/reader.mjs";
 
-const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--agent-dir <folder>]... [login ...]`;
+const USAGE = `Usage: pi-chains-usage [--json] [--no-wait] [--refresh] [--except <provider>]... [--agent-dir <folder>]... [login ...]`;
 
 /** The title each provider's login carries in plain words, by provider id. */
 const TITLES = {
@@ -75,7 +82,7 @@ const WINDOW_LABELS = {
  * names asked for. Returns the print problem when a flag is not one of them.
  */
 const parseArgs = (argv) => {
-	const parsed = { json: false, wait: true, refresh: false, checkOnly: false, agentDirs: [], logins: [] };
+	const parsed = { json: false, wait: true, refresh: false, checkOnly: false, agentDirs: [], logins: [], exceptProviders: [] };
 
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
@@ -90,6 +97,23 @@ const parseArgs = (argv) => {
 			parsed.checkOnly = true;
 		} else if (arg === "--help" || arg === "-h") {
 			parsed.help = true;
+		} else if (arg === "--except") {
+			const provider = argv[index + 1];
+
+			if (provider === undefined) {
+				return { problem: "--except needs a provider" };
+			}
+
+			parsed.exceptProviders.push(provider);
+			index += 1;
+		} else if (arg.startsWith("--except=")) {
+			const provider = arg.slice("--except=".length);
+
+			if (provider.length === 0) {
+				return { problem: "--except needs a provider" };
+			}
+
+			parsed.exceptProviders.push(provider);
 		} else if (arg === "--agent-dir") {
 			const dir = argv[index + 1];
 
@@ -130,6 +154,10 @@ const spawnBackgroundCheck = (parsed) => {
 
 	if (parsed.refresh) {
 		args.push("--refresh");
+	}
+
+	for (const provider of parsed.exceptProviders) {
+		args.push("--except", provider);
 	}
 
 	for (const dir of parsed.agentDirs) {
@@ -189,6 +217,9 @@ const stateWordOf = (state) => (state === "signed-out" ? "signed out" : state);
 /** A dollar amount as plain words, to the cent. */
 const dollarsText = (amount) => `$${Number(amount).toFixed(2)}`;
 
+/** Provider text as one plain line: a line break in it folds to a space, so it cannot leave the two-space indent every line under a login carries. */
+const oneLineOf = (text) => text.replaceAll(/\s*\r?\n\s*/g, " ");
+
 /** Token Harbor's free allowance apart from its Pass window, in plain words: whether it is spent, and when it comes back. */
 const freeAllowanceLineOf = (freeAllowance, nowMs) =>
 	`  free allowance: ${freeAllowance.spent === true ? "spent" : freeAllowance.spent === false ? "not spent" : "spent unknown"}${
@@ -231,6 +262,21 @@ const loginLinesOf = (login, nowMs) => {
 
 	if (login.freeAllowance !== null) {
 		lines.push(freeAllowanceLineOf(login.freeAllowance, nowMs));
+	}
+
+	// A Codex seat's note (Codex's own words where a limit is reached) and its unused
+	// resets, under its windows: each reset with its title and when it expires, as the
+	// windows show their resets.
+	if (login.note !== null) {
+		lines.push(`  note: ${oneLineOf(login.note)}`);
+	}
+
+	for (const credit of login.resetCredits) {
+		lines.push(
+			`  reset: ${oneLineOf(credit.title)} · expires ${
+				credit.expiresAt === null ? "not given" : labelOf(Date.parse(credit.expiresAt), nowMs)
+			}`,
+		);
 	}
 
 	if (login.windows.length === 0 && login.balance === null && login.freeAllowance === null) {
@@ -310,6 +356,7 @@ const main = async () => {
 
 	const document = await getUsage({
 		logins: parsed.logins,
+		exceptProviders: parsed.exceptProviders,
 		wait: parsed.wait,
 		refresh: parsed.refresh,
 		startChecks: parsed.checkOnly || parsed.wait,

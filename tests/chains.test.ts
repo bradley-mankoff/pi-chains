@@ -507,12 +507,19 @@ type ReaderDocument = {
 const startReaderStandIn = async (options?: {
 	claudeFiveHourPercent?: number;
 	claudeRefuseFirstCheck?: boolean;
-}): Promise<{ port: number; paths: Array<string>; close: () => Promise<void> }> => {
+}): Promise<{
+	port: number;
+	paths: Array<string>;
+	requests: Array<{ method: string | undefined; path: string }>;
+	close: () => Promise<void>;
+}> => {
 	const paths: Array<string> = [];
+	const requests: Array<{ method: string | undefined; path: string }> = [];
 	let claudeChecks = 0;
 
 	const server: Server = createServer((request, response) => {
 		paths.push(request.url ?? "");
+		requests.push({ method: request.method, path: request.url ?? "" });
 		const now = Date.now();
 
 		const send = (body: unknown): void => {
@@ -536,6 +543,8 @@ const startReaderStandIn = async (options?: {
 				seven_day_opus: { utilization: 88, resets_at: new Date(now + 3 * 24 * HOUR_MS).toISOString() },
 				seven_day_sonnet: null,
 			});
+		} else if (request.url === "/codex-resets") {
+			send({ credits: [] });
 		} else if (request.url === "/codex") {
 			send({
 				plan_type: "plus",
@@ -557,6 +566,7 @@ const startReaderStandIn = async (options?: {
 	return {
 		port: address.port,
 		paths,
+		requests,
 		close: async () => {
 			server.closeAllConnections();
 			await new Promise<void>((resolve) => {server.close(() => resolve());});
@@ -581,6 +591,7 @@ const runUsageCommand = async (workspace: Workspace, port: number, login: string
 		PI_CODING_AGENT_DIR: workspace.agentDir,
 		PI_CHAINS_CLAUDE_USAGE_URL: `http://127.0.0.1:${port}/claude`,
 		PI_CHAINS_CODEX_USAGE_URL: `http://127.0.0.1:${port}/codex`,
+		PI_CHAINS_CODEX_RESET_CREDITS_URL: `http://127.0.0.1:${port}/codex-resets`,
 		PI_CHAINS_SECURITY_PROGRAM: securityProgram,
 		PI_CHAINS_AGY_PROGRAM: join(workspace.dir, "no-agy-program"),
 		PI_CHAINS_MUSE_PROGRAM: join(workspace.dir, "no-muse-program"),
@@ -1077,6 +1088,8 @@ const launchPiIn = (workspace: Workspace, args: Array<string>, options: Options 
 	// keep their real addresses, which the fixture provider's fetch stand-in answers.
 	env.PI_CHAINS_CLAUDE_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/claude` : "http://127.0.0.1:0/claude";
 	env.PI_CHAINS_CODEX_USAGE_URL = options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/codex` : "http://127.0.0.1:0/codex";
+	env.PI_CHAINS_CODEX_RESET_CREDITS_URL =
+		options.readerStandInPort !== undefined ? `http://127.0.0.1:${options.readerStandInPort}/codex-resets` : "http://127.0.0.1:0/codex-resets";
 	env.PI_CHAINS_OPENROUTER_USAGE_URL = "http://127.0.0.1:0/openrouter";
 	env.PI_CHAINS_SECURITY_PROGRAM = join(workspace.dir, "security-stand-in");
 	env.PI_CHAINS_AGY_PROGRAM = workspace.agyProgram ?? join(workspace.dir, "no-agy-program");
@@ -11177,6 +11190,13 @@ test("after a hand-picked Codex answer whose numbers come in headers, the usage 
 		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
 		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
 		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		assert.equal(standIn.requests.filter((request) => request.path === "/codex-resets").length, 1);
+
+		for (const request of standIn.requests) {
+			assert.equal(request.method, "GET", `the reader stand-in received a ${request.method ?? "?"} at ${request.path}`);
+			assert.ok(!request.path.includes("consume"), `a request went to a spending path: ${request.path}`);
+		}
+
 		const beforeAnswer = Date.now();
 		// Picked by hand in print mode: no Chain routed it and no screen shows a footer.
 		const run = runPiIn(workspace, ["-p", "--model", "codex-a/terra", "say hello"]);
@@ -11230,6 +11250,13 @@ test("after a Codex answer whose numbers come only in the WebSocket event, the u
 		const seeded = await runUsageCommand(workspace, standIn.port, "codex-a");
 		assert.equal(readerWindowOf(seeded, "codex:codex-a", "five_hour").percentUsed, 10);
 		assert.equal(standIn.paths.filter((path) => path === "/codex").length, 1);
+		assert.equal(standIn.requests.filter((request) => request.path === "/codex-resets").length, 1);
+
+		for (const request of standIn.requests) {
+			assert.equal(request.method, "GET", `the reader stand-in received a ${request.method ?? "?"} at ${request.path}`);
+			assert.ok(!request.path.includes("consume"), `a request went to a spending path: ${request.path}`);
+		}
+
 		const beforeAnswer = Date.now();
 		const run = runPiIn(workspace, ["-p", "--model", "chain/work", "say hello"]);
 		const afterAnswer = Date.now();
