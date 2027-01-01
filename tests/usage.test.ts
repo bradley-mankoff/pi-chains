@@ -44,6 +44,9 @@ const SECRET_TH_KEY = "SECRET-TH-KEY";
 const SECRET_TH_SECOND_KEY = "SECRET-TH-SECOND-KEY";
 const SECRET_TH_CMD_KEY = "SECRET-TH-CMD-KEY";
 const SECRET_TH_ENV_KEY = "SECRET-TH-ENV-KEY";
+const SECRET_PROXY_GO_KEY = "SECRET-PROXY-GO-KEY";
+const SECRET_PROXY_OR_KEY = "SECRET-PROXY-OR-KEY";
+const SECRET_GO_ENV_ONLY_KEY = "SECRET-GO-ENV-ONLY-KEY";
 
 /** The pinned "now" every test starts from: 2026-10-23 midday, as in the captured replies below. */
 const T0 = Date.parse("2026-10-23T12:00:00.000Z");
@@ -571,6 +574,11 @@ const addModelProviders = (workspace: Workspace, providers: JsonObject): void =>
 	writeFileSync(modelsPath, JSON.stringify({ ...parsed, providers: { ...parsed.providers, ...providers } }));
 };
 
+/** Write a workspace's models-store.json (pi's stored catalogue), as pi's last fetch would leave it. */
+const writeModelsStore = (workspace: Workspace, store: JsonObject): void => {
+	writeFileSync(join(workspace.agentDir, "models-store.json"), JSON.stringify(store));
+};
+
 /** Codex's captured reply with its two windows' slots swapped: the weekly length stands in the primary slot and the five-hour length in the secondary. */
 const codexSwappedBody = (): JsonObject => {
 	const body = structuredClone(codexBody);
@@ -587,6 +595,15 @@ const codexSwappedBody = (): JsonObject => {
 
 /** OpenRouter's credits reply with dollar amounts set. */
 const openRouterReplyOf = (totalCredits: number, totalUsage: number): JsonObject => ({ data: { total_credits: totalCredits, total_usage: totalUsage } });
+
+/** The stand-in service answering OpenRouter well beside bothGood's other providers. */
+const openRouterGoodReply = (request: IncomingMessage, response: ServerResponse): void => {
+	if (request.url === "/openrouter") {
+		sendJson(response, 200, openRouterReplyOf(20, 4));
+	} else {
+		bothGood(request, response);
+	}
+};
 
 /** Token Harbor's captured allowance reply with the free allowance's spent flag and percent set. */
 const tokenHarborReplyOf = (freeSpent: boolean, freePercent: number): JsonObject => {
@@ -638,6 +655,9 @@ const holdsNoSecret = (text: string): boolean =>
 		SECRET_TH_SECOND_KEY,
 		SECRET_TH_CMD_KEY,
 		SECRET_TH_ENV_KEY,
+		SECRET_PROXY_GO_KEY,
+		SECRET_PROXY_OR_KEY,
+		SECRET_GO_ENV_ONLY_KEY,
 	].some((secret) => text.includes(secret));
 
 test("the command prints both logins in plain words and as the documented JSON schema", async () => {
@@ -3783,6 +3803,287 @@ test("an OpenCode Go login whose key stands only in OPENCODE_API_KEY is reported
 	);
 	assert.equal(seen.find((request) => request.path === "/opencode")?.authorization, `Bearer ${SECRET_GO_KEY}`);
 	assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+});
+
+test("an OpenCode Go login sent to another address in models.json is not listed or checked, wherever its key stands", async () => {
+	const proxyBaseUrl = "https://proxy.example.com/opencode-go";
+	const storedCatalogue = { "opencode-go": { models: [{ baseUrl: "https://opencode.ai/inference/go/" }] } };
+
+	// Its key stands only in models.json, beside the address that sends it elsewhere:
+	// pi's stored catalogue still listing OpenCode Go's own address does not rescue it.
+	{
+		const workspace = makeWorkspace();
+
+		removeAuthEntry(workspace, "opencode-go");
+		addModelProviders(workspace, {
+			"opencode-go": {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				apiKey: SECRET_PROXY_GO_KEY,
+				models: [{ id: "glm-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(bothGood);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh"]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(
+			documentOf(run.stdout).logins.every((login) => login.provider !== "opencode-go"),
+			"the login sent elsewhere was listed",
+		);
+		assert.equal(
+			seen.filter((request) => request.path === "/opencode").length,
+			0,
+			"the stand-in service received a request for the login sent elsewhere",
+		);
+		assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+	}
+
+	// Its key stands in auth.json, with the same address in models.json.
+	{
+		const workspace = makeWorkspace();
+
+		addModelProviders(workspace, {
+			"opencode-go": {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				models: [{ id: "glm-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(bothGood);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh"]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(
+			documentOf(run.stdout).logins.every((login) => login.provider !== "opencode-go"),
+			"the login sent elsewhere was listed",
+		);
+		assert.equal(
+			seen.filter((request) => request.path === "/opencode").length,
+			0,
+			"the stand-in service received a request for the login sent elsewhere",
+		);
+	}
+
+	// Its key stands only in OPENCODE_API_KEY, with the same address in models.json.
+	{
+		const workspace = makeWorkspace();
+
+		removeAuthEntry(workspace, "opencode-go");
+		addModelProviders(workspace, {
+			"opencode-go": {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				models: [{ id: "glm-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(bothGood);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh"], { OPENCODE_API_KEY: SECRET_GO_KEY });
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(
+			documentOf(run.stdout).logins.every((login) => login.provider !== "opencode-go"),
+			"the login sent elsewhere was listed",
+		);
+		assert.equal(
+			seen.filter((request) => request.path === "/opencode").length,
+			0,
+			"the stand-in service received a request for the login sent elsewhere",
+		);
+	}
+});
+
+test("an OpenRouter login sent to another address in models.json is not listed or checked, except by its own sk-or- key in auth.json", async () => {
+	const proxyBaseUrl = "https://proxy.example.com/openrouter";
+	const storedCatalogue = { openrouter: { models: [{ baseUrl: "https://openrouter.ai/api/v1" }] } };
+
+	// Its key stands only in models.json, beside the address that sends it elsewhere.
+	{
+		const workspace = makeWorkspace();
+
+		addModelProviders(workspace, {
+			openrouter: {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				apiKey: SECRET_PROXY_OR_KEY,
+				models: [{ id: "or-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(openRouterGoodReply);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh"]);
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(
+			documentOf(run.stdout).logins.every((login) => login.provider !== "openrouter"),
+			"the login sent elsewhere was listed",
+		);
+		assert.equal(
+			seen.filter((request) => request.path === "/openrouter").length,
+			0,
+			"the stand-in service received a request for the login sent elsewhere",
+		);
+		assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+	}
+
+	// Its key stands only in OPENROUTER_API_KEY, with the same address in models.json.
+	{
+		const workspace = makeWorkspace();
+
+		addModelProviders(workspace, {
+			openrouter: {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				models: [{ id: "or-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(openRouterGoodReply);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh"], { OPENROUTER_API_KEY: SECRET_PROXY_OR_KEY });
+
+		assert.equal(run.status, 0, run.stderr);
+		assert.ok(
+			documentOf(run.stdout).logins.every((login) => login.provider !== "openrouter"),
+			"the login sent elsewhere was listed",
+		);
+		assert.equal(
+			seen.filter((request) => request.path === "/openrouter").length,
+			0,
+			"the stand-in service received a request for the login sent elsewhere",
+		);
+	}
+
+	// Its own stored key in auth.json begins sk-or-, so it still counts whatever its address.
+	{
+		const workspace = makeWorkspace();
+
+		addAuthEntries(workspace, {
+			openrouter: { type: "api_key", key: SECRET_OR_KEY },
+		});
+		addModelProviders(workspace, {
+			openrouter: {
+				baseUrl: proxyBaseUrl,
+				api: "openai-completions",
+				models: [{ id: "or-test" }],
+			},
+		});
+		writeModelsStore(workspace, storedCatalogue);
+
+		const { port, seen } = await startStandIn(openRouterGoodReply);
+		const run = await runUsage(workspace, port, T0, ["--json", "--refresh", "openrouter"]);
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const [login] = documentOf(run.stdout).logins;
+
+		assert.equal(login.id, "openrouter:openrouter");
+		assert.equal(login.check.state, "good");
+		assert.equal(login.balance?.remaining, 16);
+		assert.equal(seen.find((request) => request.path === "/openrouter")?.authorization, `Bearer ${SECRET_OR_KEY}`);
+		assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+	}
+});
+
+test("an OpenCode Go login under another name with a login entry but no key is signed out, and OPENCODE_API_KEY is never sent for it", async () => {
+	const workspace = makeWorkspace();
+
+	addAuthEntries(workspace, {
+		"go-two": { type: "api_key" },
+	});
+	addModelProviders(workspace, {
+		"go-two": {
+			baseUrl: "https://opencode.ai/inference/go/",
+			api: "openai-completions",
+			models: [{ id: "glm-test-2" }],
+		},
+	});
+
+	const { port, seen } = await startStandIn(bothGood);
+	const run = await runUsage(workspace, port, T0, ["--json", "--refresh", "opencode-go"], { OPENCODE_API_KEY: SECRET_GO_ENV_ONLY_KEY });
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const logins = documentOf(run.stdout).logins;
+	const first = logins.find((login) => login.id === "opencode-go");
+	const second = logins.find((login) => login.id === "opencode-go:go-two");
+
+	assert.ok(first !== undefined && second !== undefined, "both logins stand");
+	assert.equal(first.check.state, "good");
+	assert.equal(second.check.state, "signed-out");
+	assert.equal(second.check.reason, "no OpenCode Go key in pi's auth.json or model list");
+	assert.deepEqual(second.windows, []);
+	assert.equal(seen.filter((request) => request.path === "/opencode" && request.authorization === `Bearer ${SECRET_GO_ENV_ONLY_KEY}`).length, 0);
+	assert.equal(seen.filter((request) => request.path === "/opencode" && request.authorization === `Bearer ${SECRET_GO_KEY}`).length, 1);
+	assert.ok(holdsNoSecret(run.stdout), "the JSON output holds a planted credential");
+});
+
+test("an OpenCode Go login on its older zen address is listed and checked, under the built-in name and under another", async () => {
+	for (const baseUrl of ["https://opencode.ai/zen/go/v1", "https://opencode.ai/zen/go"]) {
+		const workspace = makeWorkspace();
+
+		removeAuthEntry(workspace, "opencode-go");
+		addModelProviders(workspace, {
+			"opencode-go": {
+				baseUrl,
+				api: "openai-completions",
+				apiKey: SECRET_GO_KEY,
+				models: [{ id: "glm-test" }],
+			},
+		});
+
+		const { port, seen } = await startStandIn(bothGood);
+		const run = await runUsage(workspace, port, T0, ["--json", "opencode-go"]);
+
+		assert.equal(run.status, 0, run.stderr);
+
+		const [login] = documentOf(run.stdout).logins;
+
+		assert.equal(login.id, "opencode-go");
+		assert.equal(login.check.state, "good");
+		assert.deepEqual(
+			login.windows.map((window) => [window.id, window.percentUsed]),
+			[
+				["five_hour", 0],
+				["weekly", 4],
+				["monthly", 72],
+			],
+		);
+		assert.equal(seen.find((request) => request.path === "/opencode")?.authorization, `Bearer ${SECRET_GO_KEY}`);
+	}
+
+	const workspace = makeWorkspace();
+	const secondKey = "SECRET-GO-TWO-KEY";
+
+	addAuthEntries(workspace, {
+		"go-two": { type: "api_key", key: secondKey },
+	});
+	addModelProviders(workspace, {
+		"go-two": {
+			baseUrl: "https://opencode.ai/zen/go",
+			api: "openai-completions",
+			models: [{ id: "glm-test-2" }],
+		},
+	});
+
+	const { port, seen } = await startStandIn(bothGood);
+	const run = await runUsage(workspace, port, T0, ["--json", "opencode-go"]);
+
+	assert.equal(run.status, 0, run.stderr);
+
+	const second = documentOf(run.stdout).logins.find((login) => login.id === "opencode-go:go-two");
+
+	assert.ok(second !== undefined, "the login on the older address under another name was not listed");
+	assert.equal(second.check.state, "good");
+	assert.ok(seen.some((request) => request.path === "/opencode" && request.authorization === `Bearer ${secondKey}`));
+	assert.ok(!run.stdout.includes(secondKey), "the second login's key reached the output");
 });
 
 test("a Codex reset time past the calendar JavaScript can name is kept with its reset unknown, and the command still answers", async () => {
