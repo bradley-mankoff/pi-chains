@@ -3930,6 +3930,75 @@ test("a Codex resets request that hangs leaves the check good, the last resets i
 	assertOnlyListingGets(seen);
 });
 
+test("a hanging Codex resets listing beside the upsell reply leaves the check failed and the next check on time", async () => {
+	const workspace = makeWorkspace();
+	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
+
+	addAuthEntries(workspace, {
+		"openai-codex": { type: "oauth", access: tokenA, accountId: "acct-a", expires: T0 + 7 * 24 * 3_600_000 },
+	});
+
+	let usageBody: JsonObject = codexBody;
+	let resetsHang = false;
+
+	const { port, seen } = await startStandIn((request, response) => {
+		if (request.url === "/codex-resets" && resetsHang) {
+			return;
+		}
+
+		if (request.url === "/codex") {
+			sendJson(response, 200, usageBody);
+		} else if (request.url === "/codex-resets") {
+			sendJson(response, 200, codexResetCreditsBody);
+		} else {
+			bothGood(request, response);
+		}
+	});
+
+	const seeded = await runUsage(workspace, port, T0, ["--json", "codex"]);
+
+	assert.equal(seeded.status, 0, seeded.stderr);
+
+	const seededLogin = documentOf(seeded.stdout).logins[0];
+
+	// The upsell reply names no window by length, so the check fails for want of windows;
+	// beside it the resets listing never answers. The fetch limit is raised well past a
+	// minute's wait, so a failed check stamped when the grace ran out instead of when its
+	// usage reply arrived would still read fresh just over a minute after this check began,
+	// and the ask at T0+151 s would find it fresh and check nothing.
+	usageBody = codexUpsellBody;
+	resetsHang = true;
+
+	const hung = await runUsage(workspace, port, T0 + 90_000, ["--json", "codex"], { PI_CHAINS_USAGE_TEST_TIMEOUT_MS: "20000" });
+
+	assert.equal(hung.status, 0, hung.stderr);
+
+	const hungLogin = documentOf(hung.stdout).logins[0];
+
+	assert.equal(hungLogin.check.state, "failed");
+	assert.equal(hungLogin.check.reason, "the Codex reply had no usage windows");
+	assert.deepEqual(hungLogin.windows, seededLogin.windows, "the last saved windows did not stand beside the failed check");
+	assert.equal(hungLogin.note, "Your workspace is out of credits. Add credits to continue using Codex.");
+	assert.deepEqual(hungLogin.resetCredits, seededLogin.resetCredits, "the last known resets did not stay in place");
+	assert.ok(
+		hungLogin.check.checkedAt !== undefined && Math.abs(Date.parse(hungLogin.check.checkedAt) - (T0 + 90_000)) < 500,
+		`the failed check was stamped ${hungLogin.check.checkedAt}, not when its reply arrived`,
+	);
+	assert.equal(requestsAt(seen, "/codex"), 2);
+
+	usageBody = codexBody;
+	resetsHang = false;
+
+	// Just over a minute after the hung check began (T0+90 s): on time means a check now.
+	const next = await runUsage(workspace, port, T0 + 151_000, ["--json", "codex"]);
+
+	assert.equal(next.status, 0, next.stderr);
+	assert.equal(documentOf(next.stdout).logins[0].check.state, "good");
+	assert.equal(requestsAt(seen, "/codex"), 3, "the hanging resets request held the next check back");
+	assert.ok(nearTime(documentOf(next.stdout).logins[0].windows[0].checkedAt, T0 + 151_000));
+	assertOnlyListingGets(seen);
+});
+
 test("a hanging Codex resets listing does not hold back the usage reading or overwrite a newer answer", async () => {
 	const workspace = makeWorkspace();
 	const tokenA = codexTokenOf("a-seat@example.com", SECRET_CODEX_A);
