@@ -20,7 +20,7 @@
   },
   "scripts": {
     "lint": "oxlint extensions/ lib/ tests/ bin/",
-    "test": "node --experimental-strip-types --no-warnings --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --no-warnings --test --test-concurrency=2 tests/*.test.ts"
   },
   "devDependencies": {
     "@cloudflare/oxlint-config": "0.2.0",
